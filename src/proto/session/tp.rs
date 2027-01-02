@@ -11,6 +11,7 @@ use crate::proto::params::{
     DEFAULT_ACK_THRESHOLD, DEFAULT_MAX_ACK_DELAY_MS, MultipathParameter, RoleParameter,
     TransportParameters, ZMUX_MAX_RECORD_SIZE,
 };
+use std::time::Duration;
 
 /// Saturated at `u32::MAX`: sizes and counts whose larger values change
 /// nothing for this endpoint (a record, a preamble, an acknowledgement
@@ -37,6 +38,20 @@ impl TransportParameters {
 }
 
 impl Config {
+    pub(super) fn local_ack_threshold(&self) -> u64 {
+        u64::from(narrow(self.replay_parameters().map_or(
+            DEFAULT_ACK_THRESHOLD,
+            TransportParameters::ack_threshold_or_default,
+        )))
+    }
+
+    pub(super) fn local_ack_delay(&self) -> Duration {
+        Duration::from_millis(self.replay_parameters().map_or(
+            DEFAULT_MAX_ACK_DELAY_MS,
+            TransportParameters::max_ack_delay_or_default,
+        ))
+    }
+
     pub(super) fn local_stream_windows(&self) -> [u64; 3] {
         self.replay_parameters().map_or(
             [self.windows.initial_stream_receive_window; 3],
@@ -92,7 +107,7 @@ pub(super) struct TpValues {
     /// `initial_max_streams_bidi`.
     pub(super) streams_bidi: u64,
     /// Idle timeout on this endpoint, or the peer's advertised limit.
-    pub(super) max_idle_timeout: Option<std::time::Duration>,
+    pub(super) max_idle_timeout: Option<Duration>,
     /// The nonce of `zmux_role` auto.
     pub(super) role_nonce: Option<u64>,
     /// `zmux_multipath` (the local one as the session sends it: its locator
@@ -127,7 +142,7 @@ impl TpValues {
             max_idle_timeout: tp
                 .max_idle_timeout
                 .filter(|&ms| ms != 0)
-                .map(std::time::Duration::from_millis),
+                .map(Duration::from_millis),
             role_nonce: match tp.zmux_role {
                 Some(RoleParameter::Auto { nonce }) => Some(nonce),
                 _ => None,
@@ -201,6 +216,10 @@ impl TpValues {
     /// `zmux_max_ack_delay` in milliseconds, or its default.
     pub(super) fn max_ack_delay(&self) -> u64 {
         u64::from(self.max_ack_delay)
+    }
+
+    pub(super) fn ack_delay(&self) -> Duration {
+        Duration::from_millis(self.max_ack_delay())
     }
 
     /// Max Lanes L of `zmux_max_lanes`, 1 when absent.

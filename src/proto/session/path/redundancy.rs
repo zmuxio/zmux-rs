@@ -6,10 +6,15 @@
 //! write opportunity, go ahead of its other stream data, and are bounded
 //! by the copy bytes outstanding, counted by the ledger.
 
+use std::num::NonZeroUsize;
 use std::time::Duration;
 
-use crate::proto::session::output::Records;
-use crate::proto::session::pipes::{Attachment, OutPipe, QueuedCopy, SentFrame};
+mod queue;
+use queue::QueuedCopy;
+pub(in crate::proto::session) use queue::{CopyQueue, CopyStore};
+
+use crate::proto::session::output::{Copied, Records};
+use crate::proto::session::pipes::{Attachment, OutPipe, SentFrame};
 use crate::proto::session::stream::SendPart;
 use crate::proto::session::tier::Gate;
 use crate::proto::session::{Redundancy, Scheduler, SessionCore, StreamKey};
@@ -72,7 +77,7 @@ impl ReplicaBudget {
 }
 
 impl SessionCore {
-    fn replicas_enabled(&self) -> bool {
+    pub(super) fn replicas_enabled(&self) -> bool {
         self.config.datagram.copy_budget_percent != 0
     }
 
@@ -161,46 +166,20 @@ pub(in crate::proto::session) fn independent_fates(a: &Attachment, b: &Attachmen
     matches!((a.replica_domain(), b.replica_domain()), (Some(x), Some(y)) if x != y)
 }
 
-/// The policy that schedules a direction.
-fn policy_of<'a>(send: &'a SendPart, session: &'a Scheduler) -> &'a Scheduler {
-    send.mp().scheduler.as_ref().unwrap_or(session)
-}
-
 /// Whether a stream direction's chunks are sent redundantly: its own
 /// `set_redundant` setting, else the session's `redundancy` (urgency 0 to
-/// 2). Never under `session-affinity`, whose tiers are a single pipe.
-pub(in crate::proto::session) fn redundant(
-    send: &SendPart,
-    session: Redundancy,
-    policy: &Scheduler,
-) -> bool {
-    !matches!(policy_of(send, policy), Scheduler::SessionAffinity)
-        && send
-            .mp()
-            .redundant
-            .unwrap_or(session == Redundancy::Urgent && send.priority.urgency() <= 2)
-}
-
-/// Whether the first chunk after an idle period is copied for a stream
-/// direction: unless `redundancy` is off or the direction's redundancy is
-/// turned off.
-fn idle_copied(send: &SendPart, session: Redundancy, policy: &Scheduler) -> bool {
-    !matches!(policy_of(send, policy), Scheduler::SessionAffinity)
-        && send.mp().redundant.unwrap_or(session != Redundancy::Off)
+/// 2).
+pub(in crate::proto::session) fn redundant(send: &SendPart, session: Redundancy) -> bool {
+    send.mp()
+        .redundant
+        .unwrap_or(session == Redundancy::Urgent && send.priority.urgency() <= 2)
 }
 
 impl SessionCore {
-    /// Whether a stream direction's chunks are sent redundantly.
     pub(in crate::proto::session) fn redundant(&self, send: &SendPart) -> bool {
-        redundant(
-            send,
-            self.config.scheduling.redundancy,
-            &self.config.scheduling.scheduler,
-        )
+        redundant(send, self.config.scheduling.redundancy)
     }
 
-    /// The two pipes of `tier` under `gate` with the smallest `ETA_p(len)`,
-    /// `except` left out, the earliest first.
     fn earliest_two(
         &self,
         gate: &Gate,
@@ -217,7 +196,7 @@ impl SessionCore {
             let Some(o) = a.out().filter(|_| Some(a.id()) != except) else {
                 return;
             };
-            let x = (self.eta(a, o, len), a.id());
+            let x = (self.eta(o, len), a.id());
             if earlier(x, best[0]) {
                 best = [Some(x), best[0]];
             } else if earlier(x, best[1]) {
@@ -263,13 +242,7 @@ impl SessionCore {
         if !gate.admits(original) {
             return None;
         }
-        let next = self.next_replica_tier(original.send_tier());
-        self.atts
-            .iter()
-            .filter(|a| self.replica_eligible(original, a, next))
-            .filter_map(|a| a.out().map(|o| (self.eta(a, o, len), a.id())))
-            .min_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.cmp(&b.1)))
-            .map(|(_, id)| id)
+        self.earliest_two(gate, original.send_tier(), len, Some(writer))[0]
     }
 
     /// The bound on the copy bytes outstanding: `max(spread_chunk`,
@@ -318,73 +291,96 @@ impl SessionCore {
         let Some(send) = self.streams.send(key) else {
             return;
         };
-        let redundant = self.redundant(send);
-        let (end, fin) = if redundant {
+        let urgent = self.redundant(send);
+        let active = matches!(self.policy_for(key), Scheduler::SessionAffinity);
+        let (end, fin) = if urgent {
             (off + n, fin)
-        } else if idle > 0
-            && idle_copied(
-                send,
-                self.config.scheduling.redundancy,
-                &self.config.scheduling.scheduler,
-            )
+        } else if !active
+            && idle > 0
+            && send
+                .mp()
+                .redundant
+                .unwrap_or(self.config.scheduling.redundancy != Redundancy::Off)
         {
             (off + idle, fin && idle == n)
         } else {
             return;
         };
-        let Some(gate) = gate else {
+        let Some(gate) = gate.filter(|g| self.att(pipe).is_some_and(|a| g.admits(a))) else {
             return;
         };
-        // The other pipe of the pair; in a tier whose only usable pipe has
-        // lanes, the pair is its lane 0 and its copy lane. A lane of the same pipe shares its fate:
-        // never for the copy after an idle period.
-        let (target, lane) = match self.copy_target(gate, pipe, end - off) {
-            Some(t) => (t, 0),
-            None if redundant => match self.copy_lane_for(gate, pipe, end - off) {
-                Some(n) => (pipe, n),
-                None => return,
-            },
-            None => return,
-        };
-        let outstanding = self.ledger().map_or(0, |l| l.copies());
-        if outstanding + (end - off) > self.copy_bound() || end - off > self.replica_room() {
-            return;
-        }
-        if let Some(send) = self.streams.send_mut(key) {
-            send.mp_mut().copy(off, end);
-        }
-        // Copies whose data was acknowledged meanwhile leave the queue
-        // first.
-        while let Some(c) = self.out_ref(target).and_then(|o| o.next_copy(lane))
-            && self.copy_done(&c)
+        let charge = (end - off).max(u64::from(fin));
+        if charge == 0
+            || off == 0 && end < send.base
+            || self.ledger().map_or(0, |l| l.copies()) + charge > self.copy_bound()
+            || end - off > self.replica_room()
         {
-            self.out_mut(target).expect("present").pop_copy(lane);
+            return;
         }
-        let c = QueuedCopy::new(pipe, key, off, end, fin);
-        let o = self.out_mut(target).expect("present");
-        // Finished copies behind an unfinished one leave the queue too,
-        // whenever it doubles: amortized constant work per copy, and a
-        // queue no longer than its copies with data left (times two).
-        let len = o.queue_copy(lane, c);
-        if len >= 16 && len.is_power_of_two() {
-            let mut q = o.take_copies(lane);
-            q.retain(|c| !self.copy_done(c));
-            self.out_mut(target)
-                .expect("present")
-                .restore_copies(lane, q);
+        let other = if active {
+            None
+        } else {
+            self.copy_target(gate, pipe, end - off)
+        };
+        let (target, lane) = if let Some(id) = other {
+            (id, 0)
+        } else if urgent
+            && self.tx_lane == 0
+            && let Some(n) = self.copy_lane_for(pipe)
+        {
+            (pipe, n)
+        } else {
+            return;
+        };
+        let m = self
+            .streams
+            .send_mut(key)
+            .expect("sending direction")
+            .mp_mut();
+        m.copy(off, end);
+        if fin {
+            m.copy_fin = Some(off);
+        }
+        let copy = |id, lane| QueuedCopy::new(super::PipeId(id).lane(lane), key, off, end, fin);
+        self.queue_copy(copy(target, lane));
+        let unknown = |o: &OutPipe| self.route_service(o).rate == 0.0;
+        if urgent || target == pipe || !self.out_ref(pipe).is_some_and(unknown) {
+            return;
+        }
+        // Nothing tells the pipes apart yet. The same data on each of them
+        // does within a round trip, and the fastest one leaves no hole.
+        let tier = self.att(pipe).map(Attachment::send_tier);
+        let others: Vec<_> = self
+            .atts
+            .iter()
+            .filter(|a| gate.admits(a) && Some(a.send_tier()) == tier)
+            .filter(|a| a.id() != pipe && a.id() != target)
+            .filter(|a| {
+                a.out()
+                    .is_some_and(|o| o.oldest_unacked_eliciting().is_none() && unknown(o))
+            })
+            .map(Attachment::id)
+            .collect();
+        for id in others {
+            self.queue_copy(copy(id, 0));
         }
     }
 
-    /// The copy lane of pipe `pipe` when it is the only usable pipe of its
-    /// tier under `gate` and has lanes:
-    /// the lowest-numbered lane without a bound direction, or none while a
-    /// lane is opened for the purpose.
-    fn copy_lane_for(&mut self, gate: &Gate, pipe: u64, len: u64) -> Option<u64> {
-        if !self.out_ref(pipe).is_some_and(OutPipe::lanes_offered) {
-            return None;
-        }
-        let tier = self.att(pipe)?.send_tier();
-        if tier > gate.last() || self.earliest_two(gate, tier, len, None) != [Some(pipe), None] {
+    fn queue_copy(&mut self, copy: QueuedCopy) {
+        let target = copy.target;
+        let index = self.att_index(target.pipe.0).expect("selected pipe");
+        let writer = self.atts.at_mut(index).out_mut().unwrap();
+        let writer = writer.copies_mut(target.lane.0).unwrap();
+        let send = self.streams.send_mut(copy.key).expect("sending direction");
+        self.mp.as_deref_mut().unwrap().queued_copies.push(
+            writer,
+            &mut send.mp_mut().queued_copies,
+            copy,
+        );
+    }
+
+    fn copy_lane_for(&mut self, pipe: u64) -> Option<u64> {
+        if !self.out_ref(pipe)?.lanes_offered() {
             return None;
         }
         let found = self
@@ -392,26 +388,110 @@ impl SessionCore {
             .lanes_mut()
             .and_then(crate::proto::session::pipes::OutLanes::find_copy_lane);
         if found.is_none() {
-            // A lane opened for the purpose (one already opening becomes
-            // it once confirmed).
+            // Confirmation alone does not reserve a lane.
             self.request_lane(pipe);
-            if let Some(l) = self.out_mut(pipe).and_then(OutPipe::lanes_mut) {
-                l.want_copy_lane();
-            }
         }
         found
     }
 
-    /// Whether a queued copy has nothing left to send: its bytes are
-    /// acknowledged or no longer held, and its FIN acknowledged or not
-    /// owed.
+    /// Unlink completed copies before another writer inspects the lane.
+    pub(in crate::proto::session) fn prune_copies(&mut self, key: StreamKey) {
+        self.unlink_copies(key, Self::copy_done);
+    }
+
+    /// Retirement drops every queued range, including unacknowledged data.
+    pub(super) fn discard_copies(&mut self, key: StreamKey) {
+        self.unlink_copies(key, |_, _| true);
+    }
+
+    fn unlink_copies(&mut self, key: StreamKey, remove: impl Fn(&Self, &QueuedCopy) -> bool) {
+        let mut next = self
+            .streams
+            .send(key)
+            .and_then(|s| s.mp.as_deref()?.queued_copies.first);
+        while let Some(id) = next {
+            #[cfg(test)]
+            super::sched::tests::COPY_VISITS.set(super::sched::tests::COPY_VISITS.get() + 1);
+            let copy = self.mp().queued_copies.get(id);
+            next = copy.next_for_stream();
+            if remove(self, &copy) {
+                self.unlink_copy(id, copy);
+            }
+        }
+    }
+
+    fn unlink_copy(&mut self, id: NonZeroUsize, copy: QueuedCopy) {
+        let target = copy.target;
+        let index = self.att_index(target.pipe.0).expect("queued copy target");
+        let out = self.atts.at_mut(index).out_mut().unwrap();
+        let writer = out.copies_mut(target.lane.0).expect("queued copy lane");
+        let stream = &mut self
+            .streams
+            .send_mut(copy.key)
+            .expect("queued direction")
+            .mp_mut()
+            .queued_copies;
+        self.mp
+            .as_deref_mut()
+            .unwrap()
+            .queued_copies
+            .remove(writer, stream, id);
+        if target.lane.0 != 0 && writer.is_empty() {
+            out.lanes_mut().unwrap().release_copy_lane();
+        }
+    }
+
+    fn next_copy(&self, pipe: u64, lane: u64) -> Option<(NonZeroUsize, QueuedCopy)> {
+        let id = self.out_ref(pipe)?.copies(lane)?.first?;
+        Some((id, self.mp().queued_copies.get(id)))
+    }
+
+    fn cancel_copy(&mut self, c: QueuedCopy) {
+        if self.copy_waits_elsewhere(&c) {
+            return;
+        }
+        if let Some(send) = self.streams.send_mut(c.key) {
+            let m = send.mp_mut();
+            m.uncopy(c.off, c.end);
+            if c.fin {
+                m.copy_fin = None;
+            }
+            self.streams.touch(c.key);
+        }
+    }
+
+    /// Whether another pipe still has to send the data of `c`, which is
+    /// unlinked.
+    fn copy_waits_elsewhere(&self, c: &QueuedCopy) -> bool {
+        let first = self
+            .streams
+            .send(c.key)
+            .and_then(|s| s.mp.as_deref()?.queued_copies.first);
+        let copy = |id| self.mp().queued_copies.get(id);
+        std::iter::successors(first, |&id| copy(id).next_for_stream())
+            .map(copy)
+            .any(|other| other.off < c.end && c.off < other.end)
+    }
+
     fn copy_done(&self, c: &QueuedCopy) -> bool {
-        let Some(send) = self.streams.send(c.key()) else {
+        let Some(send) = self.streams.send(c.key) else {
             return true;
         };
-        let fin = c.fin() && !send.mp().fin_acked && send.cold().reset.is_none();
-        let end = c.end().min(send.offset).min(send.owed_end());
-        !fin && send.first_unacked(c.off()) >= end
+        let fin = c.fin && !send.mp().fin_acked && send.cold().reset.is_none();
+        let end = c.end.min(send.offset).min(send.owed_end());
+        !fin && send.first_unacked(c.off) >= end
+    }
+
+    // When the aggregate queue reaches the mark, a control or copy
+    // lane can still spend its own remaining space on replicas.
+    pub(in crate::proto::session) fn copy_room(&self, id: u64, lane: u64) -> Option<u64> {
+        let o = self.out_ref(id)?;
+        if !o.gated() || !o.backlog_bound() || !o.copies_queued(lane) {
+            return None;
+        }
+        let queued = o.lanes()?.queued_on(lane)?;
+        let mark = self.notsent_lowat(super::PipeId(id));
+        (queued < mark).then(|| mark - queued)
     }
 
     /// Whether copies wait for lane `lane` of pipe `id`.
@@ -430,56 +510,61 @@ impl SessionCore {
         if !self.copies_queued(id, lane) {
             return true;
         }
-        if !self.replicas_enabled() {
+        if !self.replicas_enabled()
+            || !self
+                .gate()
+                .is_some_and(|g| self.att(id).is_some_and(|a| g.admits(a)))
+        {
             self.drop_copies(id);
             return true;
         }
-        while let Some(c) = self.out_ref(id).and_then(|o| o.next_copy(lane)) {
+        while let Some((slot, c)) = self.next_copy(id, lane) {
             if self.copy_done(&c) {
-                self.out_mut(id).expect("present").pop_copy(lane);
-                continue;
-            }
-            let eligible = match (self.att(c.source()), self.att(id)) {
-                (Some(_), Some(target)) if c.source() == id => {
-                    self.gate().is_some_and(|g| g.admits(target))
-                }
-                (Some(source), Some(target)) => {
-                    let next = self.next_replica_tier(source.send_tier());
-                    self.replica_eligible(source, target, next)
-                }
-                _ => false,
-            };
-            if !eligible {
-                self.out_mut(id).expect("present").pop_copy(lane);
-                if let Some(send) = self.streams.send_mut(c.key()) {
-                    send.mp_mut().uncopy(c.off(), c.end());
-                }
+                self.unlink_copy(slot, c);
                 continue;
             }
             let send = self
                 .streams
-                .send(c.key())
+                .send(c.key)
                 .expect("a copy with data left has its stream");
             // An acknowledged prefix is not sent again; the frame at offset
             // 0 carries the whole preamble.
-            let start = match send.first_unacked(c.off()) {
+            let start = match send.first_unacked(c.off).min(c.end) {
                 s if s < send.base => 0,
                 s => s,
             };
-            let fin = c.fin() && !send.mp().fin_acked && send.cold().reset.is_none();
-            let end = c.end().min(send.owed_end());
-            let budget_end = start.saturating_add(self.replica_room()).min(end);
+            let fin = c.fin && !send.mp().fin_acked && send.cold().reset.is_none();
+            let end = c.end.min(send.owed_end());
+            let gap_end = send
+                .mp()
+                .acked
+                .within(start, end)
+                .next()
+                .map_or(end, |(a, _)| a);
+            let mut budget_end = start.saturating_add(self.replica_room()).min(gap_end);
+            if let Some(left) = self.pace_left
+                && self.out_ref(id).is_some_and(OutPipe::gated)
+            {
+                if left == 0 || start < send.base && left < send.base - start {
+                    return false;
+                }
+                budget_end = budget_end.min(start.saturating_add(left));
+            }
+            if start < send.base && budget_end < send.base {
+                self.drop_copies(id);
+                return true;
+            }
             if budget_end == start && start < end {
                 self.drop_copies(id);
                 return true;
             }
             let Ok((n, _)) = self.write_copy(
-                c.key(),
+                c.key,
                 start,
                 budget_end,
                 fin && budget_end == end,
                 w,
-                true,
+                Copied::Extra,
             ) else {
                 return false;
             };
@@ -491,12 +576,15 @@ impl SessionCore {
                 *copy = true;
             }
             self.mp_mut().counters.bytes_redundant += n;
+            if n > 0 {
+                self.mp_mut().repairs_mut().note_copy(id, c.key);
+            }
             let o = self.out_mut(id).expect("present");
             o.redundant(n);
             if n == 0 || start + n >= end {
-                o.pop_copy(lane);
+                self.unlink_copy(slot, c);
             } else {
-                o.copy_sent_to(lane, start + n);
+                self.mp_mut().queued_copies.advance(slot, start + n);
             }
         }
         true
@@ -508,27 +596,20 @@ impl SessionCore {
         let copy_lane = self
             .out_ref(id)
             .and_then(OutPipe::lanes)
-            .and_then(crate::proto::session::pipes::OutLanes::copy_lane);
+            .and_then(crate::proto::session::pipes::OutLanes::queued_lane);
         for lane in std::iter::once(0).chain(copy_lane) {
-            let Some(o) = self.out_mut(id) else {
-                return;
-            };
-            let mut copies = o.take_copies(lane);
-            for c in copies.drain(..) {
-                if let Some(send) = self.streams.send_mut(c.key()) {
-                    send.mp_mut().uncopy(c.off(), c.end());
-                }
-            }
-            // The queue keeps its capacity.
-            if let Some(o) = self.out_mut(id) {
-                o.restore_copies(lane, copies);
+            while let Some((slot, c)) = self.next_copy(id, lane) {
+                self.unlink_copy(slot, c);
+                self.cancel_copy(c);
             }
         }
     }
 
     /// Pipe `id` became suspect, failed or started draining: its queued
-    /// copies are dropped, its idle copy and its revalidation end.
+    /// copies are dropped, its trials, its idle copy and its revalidation
+    /// end.
     pub(in crate::proto::session) fn unsettle(&mut self, id: u64) {
+        self.reset_trials(id);
         self.drop_copies(id);
         if let Some(o) = self.out_mut(id) {
             o.end_idle_copy();
@@ -570,7 +651,7 @@ mod tests {
     fn clearing_the_stream_setting_follows_the_session_again() {
         let mut send = SendPart::with_buf(0, SendBuf::default());
         send.priority = Priority::new(1, false).unwrap_or(Priority::WIRE_DEFAULT);
-        let urgent = |s: &SendPart, r| redundant(s, r, &Scheduler::Affinity);
+        let urgent = |s: &SendPart, r| redundant(s, r);
         // Unset: urgency 1 under "urgent" is redundant, under "off" not.
         assert!(urgent(&send, Redundancy::Urgent));
         assert!(!urgent(&send, Redundancy::Off));

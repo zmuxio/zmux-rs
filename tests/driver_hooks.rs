@@ -65,8 +65,8 @@ impl Pick for LeastUnsent {
         let best = pipes
             .iter()
             .enumerate()
-            .filter(|(_, p)| p.writable && p.eligible)
-            .min_by_key(|(_, p)| p.unsent)
+            .filter(|(_, p)| p.writable && p.accepts_new_data)
+            .min_by_key(|(_, p)| p.bytes_ahead)
             .or_else(|| pipes.iter().enumerate().next())
             .map(|(i, _)| i);
         // One chunk per answer, so that the policy keeps being asked.
@@ -149,7 +149,7 @@ async fn sink() -> (SocketAddr, Listener) {
 /// Sends `len` bytes (below [`STILL_WINDOW`]) over two pipes, both attached
 /// first, with a custom policy; the client's statistics and the policy
 /// afterwards.
-async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<LeastUnsent>) {
+async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionDiagnostics, Arc<LeastUnsent>) {
     assert!((len as u64) < STILL_WINDOW);
     let spare = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let policy = Arc::new(LeastUnsent {
@@ -188,13 +188,14 @@ async fn custom_transfer(mode: Mode, len: usize) -> (zmux::SessionStats, Arc<Lea
         .await
         .expect("the transfer completes")
         .unwrap();
-    let stats = client.stats();
+    let stats = client.diagnostics();
+    assert_eq!(client.stats().pipes.failed, 0);
     assert!(
         client.close_reason().is_none(),
         "{:?}",
         client.close_reason()
     );
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     (stats, policy)
 }
 
@@ -210,7 +211,7 @@ async fn custom_policy_answers_are_applied() {
         0,
         "applied {answers} of {total} ({} calls, {} penalties)",
         policy.calls.load(Ordering::Relaxed),
-        stats.penalties
+        stats.slowdown_penalties
     );
 }
 
@@ -223,7 +224,6 @@ async fn a_panicking_policy_falls_back() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_slow_policy_trips_no_timer() {
     let (stats, _) = custom_transfer(Mode::Sleep, 2 << 20).await;
-    assert_eq!(stats.pipe_failures, 0, "{stats:?}");
     assert!(stats.scheduler_answers > 0);
 }
 
@@ -333,7 +333,7 @@ async fn window_transfer(approve: bool, panic: bool) -> (u64, u64) {
     writer.await.unwrap();
     let growth = receiver.adapter().window_growth();
     slot.lock().unwrap().take();
-    sender.close(zmux::VarInt::ZERO, b"").await;
+    let _ = sender.close(zmux::VarInt::ZERO, b"").await;
     receiver.closing().await;
     (growth, calls.load(Ordering::SeqCst))
 }
@@ -453,7 +453,7 @@ async fn a_pending_window_answer_does_not_hold_the_tracer_back() {
     }
     writer.abort();
     drain.abort();
-    sender.close(zmux::VarInt::ZERO, b"").await;
+    let _ = sender.close(zmux::VarInt::ZERO, b"").await;
     receiver.closing().await;
 }
 
@@ -495,10 +495,10 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
     }
     send.finish().unwrap();
     send.stopped().unwrap();
-    let stats = client.stats();
+    let stats = client.diagnostics();
     assert!(stats.scheduler_answers > 0, "{stats:?}");
     assert!(policy.refused.load(Ordering::SeqCst));
-    client.close(zmux::VarInt::ZERO, b"");
+    let _ = client.close(zmux::VarInt::ZERO, b"");
     drop(listener);
 
     // The predicate on the blocking receiver's hook thread.
@@ -564,7 +564,7 @@ fn blocking_driver_runs_hooks_outside_the_lock() {
     assert!(receiver.adapter().window_growth() > 0);
     assert!(blocked.load(Ordering::SeqCst));
     slot.lock().unwrap().take();
-    sender.close(zmux::VarInt::ZERO, b"");
+    let _ = sender.close(zmux::VarInt::ZERO, b"");
     receiver.closing().unwrap();
     drop(rt);
 }

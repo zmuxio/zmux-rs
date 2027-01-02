@@ -39,6 +39,7 @@ pub const JOIN_READ_BOUND: usize = 2 * 65_535 + 64;
 const JOIN_PIPE_ITEM: u64 = 5;
 const FRAMES_ITEM: u64 = 6;
 const JOIN_DECISION_ITEM: u64 = 7;
+const REPLACES_ITEM: u64 = 10;
 
 /// The join keys of one usable Suite in one epoch.
 pub(in crate::proto::session) struct SuiteKeys {
@@ -788,9 +789,9 @@ impl SessionCore {
     }
 
     fn other_usable(&self, id: u64) -> bool {
-        self.atts.iter().any(|a| {
-            a.id() != id && !a.held() && !a.failed() && a.out().is_some_and(|o| o.usable(true))
-        })
+        self.atts
+            .iter()
+            .any(|a| a.id() != id && Self::delivers(a) && a.out().is_some_and(OutPipe::may_carry))
     }
 
     /// Writes the Hello of a prepared local join under `plan`, with a first batch while no
@@ -855,8 +856,19 @@ impl SessionCore {
         } else {
             item.encode()
         };
-        // The unit without its frames and padding: the join pipe and the key share.
-        let item_len = item_size(item.len()) + key_share_item_len(group, true);
+        let mut replaces = Vec::new();
+        if let Some(old) = a.replaces() {
+            seal::put_varint(&mut replaces, old);
+        }
+        // The unit without its frames and padding: the join pipe, the key share and the
+        // attachment it replaces.
+        let item_len = item_size(item.len())
+            + key_share_item_len(group, true)
+            + if replaces.is_empty() {
+                0
+            } else {
+                item_size(replaces.len())
+            };
         let stream = framing == Framing::ByteStream;
         let unit = |plain: usize| {
             join_hello_len(
@@ -898,13 +910,16 @@ impl SessionCore {
             .min(floor_room(w, usize::from(overhead)));
         let padding = self.join_padding_item(id, plan, w, room);
         let zeros = vec![0; padding.unwrap_or(0)];
-        let mut items: Vec<(u64, &[u8])> = Vec::with_capacity(3);
+        let mut items: Vec<(u64, &[u8])> = Vec::with_capacity(4);
         if padding.is_some() {
             items.push((PADDING_ITEM, &zeros));
         }
         items.push((JOIN_PIPE_ITEM, &item));
         if !batch.is_empty() {
             items.push((FRAMES_ITEM, &batch));
+        }
+        if !replaces.is_empty() {
+            items.push((REPLACES_ITEM, &replaces));
         }
         let payload = encode_payload(&items);
         let extra = padding.map_or(0, item_size);
@@ -1146,6 +1161,7 @@ impl SessionCore {
         if let Some(a) = self.att_mut(id) {
             a.set_mode(mode);
         }
+        self.settle_stalls();
         if let Some(p) = self.inp_mut(id) {
             if sealed {
                 p.set_framing(Framing::Records, max, now);
@@ -1356,7 +1372,7 @@ impl SessionCore {
         let refuse = (want_in && carrier.inbound.is_none())
             || (want_out && carrier.outbound.is_none())
             || carrier.looped
-            || !self.room_predicted(false, want_in, want_out);
+            || self.peer_slot(join.payload.replaces()).is_err();
         let decision = [u8::from(refuse)];
         let framing = carrier
             .outbound
@@ -1424,7 +1440,7 @@ impl SessionCore {
         join: &mut PeerJoin,
         setup: Option<crate::proto::listener::CarrierId>,
     ) -> Vec<crate::proto::listener::CarrierId> {
-        let limit = self.config.multipath.pending_peer_joins.get();
+        let limit = self.config.multipath.limits().peer_join_limit();
         let pending = &mut self.mp_mut().join_control.get_or_insert_default().pending.0;
         pending.retain(|p| p.token.strong_count() != 0);
         let evict = (pending.len() + 1).saturating_sub(limit);
@@ -1548,19 +1564,21 @@ impl SessionCore {
             || (want_in && carrier.inbound.is_none())
             || (want_out && carrier.outbound.is_none())
             || carrier.looped
-            || !self.room_predicted(false, want_in, want_out)
         {
             return self.refuse_confirmed(id, ConfirmedJoin::Refused, now);
         }
-        // Before it displaces another attachment.
+        // The slots may have changed since the Reply.
+        let Ok(replaces) = self.peer_slot(join.payload.replaces()) else {
+            return self.refuse_confirmed(id, ConfirmedJoin::Refused, now);
+        };
         if let Err(e) = self.admit_join_carrier(id, payment) {
             return self.refuse_confirmed(id, ConfirmedJoin::Unfunded(e), now);
         }
-        if !self.room_for_join(false, want_in, want_out, now) {
-            return self.refuse_confirmed(id, ConfirmedJoin::Refused, now);
-        }
         let seq = self.next_att_seq();
         let mut att = Attachment::accepted(id, j.fate_group, seq);
+        if let Some(old) = replaces {
+            att.replace(old);
+        }
         att.fund(funding.unwrap());
         if carrier.sources.send.route.is_some() || carrier.sources.receive.route.is_some() {
             self.mp_mut()
@@ -1597,14 +1615,20 @@ impl SessionCore {
             );
         }
         self.insert_attachment(att);
+        // Until the activation hook returns the pipe serves nothing, not
+        // even the end of a suspension.
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let activating = self.config.hooks.before_active.is_some();
+        #[cfg(any(not(any(feature = "tokio", feature = "blocking")), loom))]
+        let activating = false;
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if activating && let Some(o) = self.out_mut(id) {
+            o.hold_active();
+        }
         // A Hello with Status 2: the hold is reported once the pipe is
         // active, at the activation release when the host holds it for
         // activation (a Join refused there reports none).
-        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-        let report_hold = self.config.hooks.before_active.is_none();
-        #[cfg(any(not(any(feature = "tokio", feature = "blocking")), loom))]
-        let report_hold = true;
-        if report_hold {
+        if !activating {
             self.report_hold(id);
         }
         self.stats.pipes_added += 1;
@@ -1754,10 +1778,7 @@ impl SessionCore {
             if left == 0 {
                 break;
             }
-            let room = self.streams.send_flow().room().min(
-                self.retransmit_budget()
-                    .saturating_sub(self.mp().retained()),
-            );
+            let room = self.streams.send_flow().room().min(self.retained_room(id));
             let Some((stream, frame, new, first)) = self
                 .streams
                 .get(key)
@@ -1805,6 +1826,7 @@ impl SessionCore {
                     len: frame.data.len() as u64,
                     fin: false,
                     copy: false,
+                    trial: false,
                 },
                 now,
             );
@@ -1854,7 +1876,12 @@ impl SessionCore {
     ) {
         let now = self.join_clock(now);
         if self.expire_join(pipe.0, now).is_none() {
-            self.fail_attachment(pipe.0, PipeFailure::Carrier(error.into()), now);
+            let error = error.into();
+            #[cfg(all(feature = "tokio", not(loom)))]
+            if self.terminal_failure(pipe, Some(&error), now) {
+                return;
+            }
+            self.fail_attachment(pipe.0, PipeFailure::Carrier(error), now);
             self.after_pipe_change(now);
         }
     }

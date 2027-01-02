@@ -159,6 +159,53 @@ const _: () = {
     assert!(size_of::<Option<SessionError>>() == 80);
 };
 
+/// Collected at the adapter boundary. Never walk a transport error's
+/// source chain while the session lock is held.
+#[cfg(all(feature = "tokio", not(loom)))]
+#[derive(Debug, Clone)]
+pub(super) struct ConnectionError {
+    pub(super) cause: CarrierError,
+    pub(super) retry_after: Option<std::time::Duration>,
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl ConnectionError {
+    pub(super) fn new(cause: CarrierError) -> Self {
+        Self {
+            retry_after: crate::control::CarrierRetryAfter::find(&cause),
+            cause,
+        }
+    }
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl fmt::Display for ConnectionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.cause.0.fmt(f)
+    }
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl std::error::Error for ConnectionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.cause.source()
+    }
+}
+
+#[cfg(all(feature = "tokio", not(loom)))]
+impl CarrierError {
+    /// Tags a typed transport failure observed on a multiplexed stream.
+    /// A reset of just that stream must remain untagged.
+    #[must_use]
+    pub fn connection(error: io::Error) -> Self {
+        io::Error::new(error.kind(), ConnectionError::new(error.into())).into()
+    }
+
+    pub(super) fn connection_error(&self) -> Option<&ConnectionError> {
+        io_cause(&self.0).downcast_ref()
+    }
+}
+
 impl CarrierError {
     /// The kind of the failure.
     #[must_use]
@@ -276,6 +323,28 @@ pub(crate) fn io_cause(mut e: &io::Error) -> &(dyn std::error::Error + 'static) 
     }
 }
 
+/// A close or shutdown that left output of the streams behind.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct DrainError {
+    /// The stream data the application wrote and no carrier took. 0 when
+    /// only the end of a stream was not sent, a stream was left open at a
+    /// shutdown, or a carrier failed while taking data.
+    pub unsent_bytes: u64,
+}
+
+impl fmt::Display for DrainError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "session drain incomplete: {} bytes of stream data were not sent",
+            self.unsent_bytes
+        )
+    }
+}
+
+impl std::error::Error for DrainError {}
+
 /// Why a session ended. The first failure wins through termination.
 ///
 /// A session ending due to an idle, handshake or resume timeout maps to
@@ -286,10 +355,10 @@ pub(crate) fn io_cause(mut e: &io::Error) -> &(dyn std::error::Error + 'static) 
 #[non_exhaustive]
 pub enum SessionError {
     /// Reliable output was abandoned or its handoff was not confirmed.
-    DrainIncomplete,
+    DrainIncomplete(DrainError),
     /// A terminal error accompanied by an incomplete or unconfirmed drain.
     /// The original terminal error is also available through the error source.
-    WithDrainIncomplete(Box<Self>),
+    WithDrainIncomplete(Box<Self>, DrainError),
     /// `CONNECTION_CLOSE` type 0x1d, sent by either application.
     ApplicationClosed {
         /// The application error code.
@@ -431,8 +500,8 @@ impl SessionError {
             | Self::TransportClosed { remote, .. }
             | Self::IdleTimeout { remote }
             | Self::ResumeFailed { remote, .. } => *remote,
-            Self::WithDrainIncomplete(cause) => cause.is_remote(),
-            Self::DrainIncomplete
+            Self::WithDrainIncomplete(cause, _) => cause.is_remote(),
+            Self::DrainIncomplete(_)
             | Self::HandshakeTimeout
             | Self::HandshakeFailed(_)
             | Self::ResumeTimeout { .. }
@@ -478,12 +547,12 @@ impl SessionError {
     /// The [`io::ErrorKind`] of the termination.
     fn kind(&self) -> io::ErrorKind {
         match self {
-            Self::WithDrainIncomplete(cause) => cause.kind(),
+            Self::WithDrainIncomplete(cause, _) => cause.kind(),
             Self::TransportClosed {
                 code: TransportErrorCode::CONNECTION_REFUSED,
                 ..
             } => io::ErrorKind::ConnectionRefused,
-            Self::DrainIncomplete
+            Self::DrainIncomplete(_)
             | Self::ApplicationClosed { .. }
             | Self::TransportClosed { .. }
             | Self::IdleTimeout { .. }
@@ -528,8 +597,8 @@ impl fmt::Display for SessionError {
                 f.write_str(")")
             }
             Self::IdleTimeout { remote } => write!(f, "idle timeout ({})", side(*remote)),
-            Self::WithDrainIncomplete(cause) => write!(f, "{cause} ({})", Self::DrainIncomplete),
-            Self::DrainIncomplete => f.write_str("session drain incomplete"),
+            Self::WithDrainIncomplete(cause, drain) => write!(f, "{cause} ({drain})"),
+            Self::DrainIncomplete(drain) => drain.fmt(f),
             Self::HandshakeTimeout => f.write_str("handshake timeout"),
             Self::HandshakeFailed(_) => f.write_str("carrier handshake failed"),
             Self::ResumeTimeout { last } => {
@@ -558,7 +627,7 @@ impl std::error::Error for SessionError {
     /// [`SessionError::HandshakeFailed`].
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
-            Self::WithDrainIncomplete(cause) => Some(cause.as_ref()),
+            Self::WithDrainIncomplete(cause, _) => Some(cause.as_ref()),
             Self::ResumeTimeout { last: Some(l) } | Self::PipesLost { last: Some(l) } => Some(l),
             Self::HandshakeFailed(e) => e.source(),
             _ => None,
@@ -658,7 +727,7 @@ pub enum StreamError {
     /// the stream never opened; the session is unaffected.
     PreambleTooLarge {
         /// The largest preamble the stream may carry: the peer's Maximum Preamble Size, at
-        /// most 4096 bytes and the carrier record floor less 32 (8160).
+        /// most [`Config::max_preamble`](crate::Config::max_preamble).
         max: u64,
     },
     /// This direction was already closed locally (finished, reset or
@@ -765,7 +834,7 @@ pub enum OpenError {
     /// The preamble, with room for a PRIORITY and a GREASE TLV, is larger
     /// than the limit known now: the peer's Maximum Preamble Size (before
     /// its parameters, the remembered one or the 1024-byte floor), at most
-    /// 4096 bytes and the record floor less 32.
+    /// [`Config::max_preamble`](crate::Config::max_preamble).
     PreambleTooLarge {
         /// The largest preamble the session takes now.
         max: u64,

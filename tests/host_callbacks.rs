@@ -164,7 +164,8 @@ fn a_panicking_reject_policy_closes_on_the_std_driver() {
         panic!("the policy");
     }));
     limits.limits.handshake_timeout = Some(Duration::from_secs(5));
-    let l = b::Listener::new(config(), limits, None).expect("valid listener configuration");
+    let l = b::Listener::new(config(), limits, zmux::blocking::ListenerHooks::default())
+        .expect("valid listener configuration");
     // An unknown Locator: whichever join of no session.
     let (x, y) = std::os::unix::net::UnixStream::pair().unwrap();
     let (x2, y2) = (x.try_clone().unwrap(), y.try_clone().unwrap());
@@ -454,8 +455,12 @@ fn a_join_finished_on_an_ended_session_starts_no_pipe_thread() {
         }
     }
     let c = Arc::new(config());
-    let l = b::Listener::new(c.clone(), ListenerConfig::default(), None)
-        .expect("valid listener configuration");
+    let l = b::Listener::new(
+        c.clone(),
+        ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .expect("valid listener configuration");
     let (x, y) = UnixStream::pair().unwrap();
     let (l2, y2) = (l.clone(), y.try_clone().unwrap());
     std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::adapter::PipeHint::default()));
@@ -507,8 +512,12 @@ fn a_join_finished_on_an_ended_session_starts_no_pipe_thread() {
 fn paired_join_on_the_std_driver() {
     use std::os::unix::net::UnixStream;
     let c = Arc::new(config());
-    let l = b::Listener::new(c.clone(), ListenerConfig::default(), None)
-        .expect("valid listener configuration");
+    let l = b::Listener::new(
+        c.clone(),
+        ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .expect("valid listener configuration");
     let (x, y) = UnixStream::pair().unwrap();
     let (l2, y2) = (l.clone(), y.try_clone().unwrap());
     std::thread::spawn(move || l2.handle_pipe(served(y, y2), b::adapter::PipeHint::default()));
@@ -572,7 +581,7 @@ fn paired_join_on_the_std_driver() {
     recv.read_exact(&mut got).unwrap();
     assert_eq!(&got, b"hello");
     let srv = echo.join().unwrap();
-    s.close(VarInt::ZERO, b"");
+    let _ = s.close(VarInt::ZERO, b"");
     let end = std::time::Instant::now() + Duration::from_secs(10);
     while closed.load(Ordering::SeqCst) < 2 && std::time::Instant::now() < end {
         std::thread::sleep(Duration::from_millis(5));
@@ -744,8 +753,12 @@ fn served(r: std::os::unix::net::UnixStream, w: std::os::unix::net::UnixStream) 
 #[test]
 fn the_std_listener_refuses_carriers_it_could_not_bound() {
     use std::os::unix::net::UnixStream;
-    let l = b::Listener::new(config(), ListenerConfig::default(), None)
-        .expect("valid listener configuration");
+    let l = b::Listener::new(
+        config(),
+        ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .expect("valid listener configuration");
     let (_x, y) = UnixStream::pair().unwrap();
     let y2 = y.try_clone().unwrap();
     assert_eq!(
@@ -774,8 +787,12 @@ fn the_std_listener_refuses_at_its_memory_limit() {
     let mut limits = ListenerConfig::default();
     limits.memory_budget = Some(zmux::MemoryBudget::new(Some(1)));
     let config = Arc::new(config());
-    let listener =
-        b::Listener::new(config.clone(), limits, None).expect("valid listener configuration");
+    let listener = b::Listener::new(
+        config.clone(),
+        limits,
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .expect("valid listener configuration");
     let (client, peer) = UnixStream::pair().unwrap();
     let peer_writer = peer.try_clone().unwrap();
     let accepted = listener.clone();

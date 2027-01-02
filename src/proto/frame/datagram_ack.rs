@@ -79,6 +79,11 @@ impl<'a> DatagramAck<'a> {
         Ok(frame)
     }
 
+    /// The encoded size of the ranges after the first.
+    pub(crate) fn pairs_len(self) -> usize {
+        self.pairs.len()
+    }
+
     /// The reported ranges. Iteration takes time proportional to their count.
     pub fn ranges(self) -> impl Iterator<Item = (u64, u64)> + 'a {
         let first = self.largest - self.first_range;

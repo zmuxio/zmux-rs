@@ -348,7 +348,7 @@ async fn stream_churn(tcp_carrier: bool, seed: u64) {
             );
         }
     }
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     drop(client);
     drop(server);
     watchdog(10, "server loop", served).await.unwrap();

@@ -9,7 +9,6 @@ use crate::blocking::CarrierOpener;
 use crate::blocking::control::Candidate;
 #[cfg(feature = "tokio")]
 use crate::control::Candidate;
-use crate::driver::capacity_change::OpenerLifetime;
 
 use super::vectors::cache_vectors;
 
@@ -20,7 +19,7 @@ fn config(max: usize) -> (CarrierCacheConfig, cache_vectors::VectorClock) {
     let clock = cache_vectors::VectorClock::new(wall);
     let mut config = CarrierCacheConfig::default().with_wall_clock(move || wall.into());
     config.clock_domain = crate::ClockDomain::with_source(clock.clone());
-    config.backoff = Backoff::new(Duration::from_mins(1), Duration::from_mins(1));
+    config.backoff = Backoff::new(Duration::from_secs(60), Duration::from_secs(60));
     config.backoff.jitter = 0.0;
     config.recovery_sample = || 1.0;
     config.max_entries = NonZeroUsize::new(max);
@@ -82,7 +81,7 @@ fn evicted(events: &mut tokio::sync::broadcast::Receiver<CooldownEvent>) -> Vec<
 #[test]
 fn e1_e14_n_plus_one_evicts_the_oldest_silently() {
     let (cache, _) = new_cache(3);
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
     for name in ["a", "b", "c", "d"] {
         report(&cache, name, CacheOutcome::Usable);
     }
@@ -125,7 +124,7 @@ fn e3_diagnostics_are_not_uses() {
 #[test]
 fn e4_e14_cooling_eviction_publishes_and_forgets() {
     let (cache, _) = new_cache(1);
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
     report(&cache, "a", CacheOutcome::Failed);
     let retry_at = cache.score("a", KIND, "").cooldown.unwrap().retry_at;
     report(&cache, "b", CacheOutcome::Usable);
@@ -156,7 +155,9 @@ fn e5a_in_flight_entry_is_pinned() {
     for name in ["a", "b", "c"] {
         report(&cache, name, CacheOutcome::Usable);
     }
-    let permit = cache.begin("a", &candidate, false, None).unwrap();
+    let permit = cache
+        .begin("a", &candidate, StartKind::Ordinary, None)
+        .unwrap();
     check(&cache);
     report(&cache, "d", CacheOutcome::Usable);
     assert_eq!(resident(&cache), ["a", "c", "d"]);
@@ -172,7 +173,9 @@ fn e5b_all_pinned_is_soft_and_release_converges() {
         .into_iter()
         .map(|name| {
             report(&cache, name, CacheOutcome::Usable);
-            cache.begin(name, &candidate, false, None).unwrap()
+            cache
+                .begin(name, &candidate, StartKind::Ordinary, None)
+                .unwrap()
         })
         .collect();
     report(&cache, "d", CacheOutcome::Usable);
@@ -182,10 +185,8 @@ fn e5b_all_pinned_is_soft_and_release_converges() {
     let mut permits = permits.into_iter();
     let a = permits.next().unwrap();
     let start = a.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
     drop(a);
-    drop(host);
     // The released key is the most recent use; the oldest unpinned goes.
     assert_eq!(resident(&cache), ["a", "b", "c"]);
     assert_eq!(cache.stats().evictions, 1);
@@ -292,7 +293,7 @@ fn snapshot(rows: &[(&str, i64)]) -> Vec<u8> {
 #[test]
 fn e7a_import_keeps_the_newest_evidence_silently() {
     let (cache, _) = new_cache(2);
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
     cache
         .import(&snapshot(&[("t1", 30), ("t3", 10), ("t2", 20)]))
         .unwrap();
@@ -358,7 +359,9 @@ fn e10_an_empty_entry_is_removed_uncounted() {
     let (cache, _) = new_cache(10);
     report(&cache, "b", CacheOutcome::Usable);
     // An attempt that never started leaves an empty entry, removed uncounted.
-    let permit = cache.begin("empty", &candidate(), false, None).unwrap();
+    let permit = cache
+        .begin("empty", &candidate(), StartKind::Ordinary, None)
+        .unwrap();
     drop(permit);
     assert_eq!(resident(&cache), ["b"]);
     assert_eq!(cache.stats().evictions, 0);
@@ -406,4 +409,82 @@ fn e15_import_resource_limits() {
     let (cache, _) = new_cache(4096);
     assert_eq!(cache.import(&padded), Err(CarrierCacheError::Limit));
     assert_eq!(cache.stats(), CarrierCacheStats::default());
+}
+
+#[test]
+fn network_changed_lets_each_candidate_be_tried_once() {
+    let (cache, clock) = new_cache(8);
+    let wait = Duration::from_secs(60);
+    report(&cache, "a", CacheOutcome::Failed);
+    let later = cache.owner_clock().mono + wait;
+    cache.entries().use_entry(&key("b")).defer_until(later);
+    let retry_at = cache.score("a", KIND, "").cooldown.unwrap().retry_at;
+    cache.network_changed();
+    let score = cache.score("a", KIND, "");
+    assert!(score.cooldown.is_none());
+    assert_eq!(score.cooldown_level, 1);
+    assert!(score.weight > 0.0);
+    let candidate = candidate();
+    let attempt = || {
+        let permit = cache
+            .begin("a", &candidate, StartKind::Ordinary, None)
+            .unwrap();
+        permit.start_handle().start().unwrap();
+        permit
+    };
+    let failed = |permit: &AttemptPermit| {
+        let start = permit.start_handle();
+        start.handshake(CacheOutcome::Failed, None);
+    };
+    // One that the first call let start says nothing about the network after
+    // the second, which does not end it: another try after the least wait.
+    let permit = attempt();
+    cache.network_changed();
+    assert!(!permit.start_handle().progress().stopped);
+    failed(&permit);
+    assert!(cache.score("a", KIND, "").cooldown.is_none());
+    drop(permit);
+    assert!(matches!(
+        cache.begin("a", &candidate, StartKind::Ordinary, None),
+        Err(RetryAdmission::Cooling)
+    ));
+    clock.advance(cache.0.config.recovery_backoff.min);
+    // One that precedes the wait's end leaves the wait as it was.
+    let permit = attempt();
+    failed(&permit);
+    let score = cache.score("a", KIND, "");
+    assert_eq!(score.cooldown.unwrap().retry_at, retry_at);
+    assert_eq!(score.cooldown_level, 1);
+    drop(permit);
+    // The time the peer asked for still holds.
+    assert!(matches!(
+        cache.begin("b", &candidate, StartKind::Ordinary, None),
+        Err(RetryAdmission::PeerRetry)
+    ));
+}
+
+#[test]
+fn an_explicit_backoff_and_a_short_drop_policy_combine() {
+    let policy = ShortDropPolicy {
+        drops: NonZeroUsize::new(2).unwrap(),
+        wait: Duration::from_secs(300),
+        ..ShortDropPolicy::default()
+    };
+    let (config, _) = config(8);
+    let backoff = config.backoff;
+    let config = config.with_short_drop_resilience(policy);
+    assert_eq!(config.backoff, backoff);
+    let cache = CarrierCache::new(config.clone()).unwrap();
+    let left = |cache: &CarrierCache| {
+        let cooldown = cache.score("a", KIND, "").cooldown;
+        cooldown.map(|cooldown| cooldown.nominal_wait)
+    };
+    report(&cache, "a", CacheOutcome::ShortDrop);
+    assert_eq!(left(&cache), Some(Duration::from_secs(60)));
+    report(&cache, "a", CacheOutcome::ShortDrop);
+    assert_eq!(left(&cache), Some(Duration::from_secs(300)));
+    // What the cache wrote it reads back.
+    let restored = CarrierCache::new(config).unwrap();
+    restored.import(&cache.export().unwrap()).unwrap();
+    assert_eq!(left(&restored), Some(Duration::from_secs(300)));
 }

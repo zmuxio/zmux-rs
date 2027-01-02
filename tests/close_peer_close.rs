@@ -207,7 +207,7 @@ async fn fail_write_before_reading(peer_closes: bool) -> SessionError {
         let mut stream = client.open_uni(None).await.unwrap();
         gate.armed.store(true, Ordering::SeqCst);
         if peer_closes {
-            server.close(VarInt::from_u32(9), b"peer close").await;
+            let _ = server.close(VarInt::from_u32(9), b"peer close").await;
         }
         // The application write may be buffered or may observe the carrier failure.
         let _ = stream.write_all(b"trigger write failure").await;
@@ -321,7 +321,7 @@ async fn tokio_close(mut p: Pair, server_closes: bool) {
         .unwrap();
     let closer = closer.clone();
     let closing = tokio::spawn(async move {
-        closer.close(VarInt::from_u32(42), b"done").await;
+        let _ = closer.close(VarInt::from_u32(42), b"done").await;
     });
     let e = r.read_to_end(1 << 10).await.unwrap_err();
     let _ = w.finish();
@@ -362,7 +362,7 @@ async fn tokio_silent(kind: Kind) {
     tokio::time::timeout(WATCHDOG, async {
         let mut p = tokio_pair(kind, config).await;
         p.silence.deaf.store(true, Ordering::SeqCst);
-        p.server
+        let _ = p.server
             .close(VarInt::from_u32(42), b"done")
             .await;
         assert_eq!(p.server.info().state, SessionState::Closing);
@@ -434,7 +434,7 @@ async fn a_shutdown_that_never_completes_is_aborted() {
             zmux::Session::start(zmux::PipeIo::new(b), zmux::Role::Server, config),
         )
         .unwrap();
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         aborted.await.expect("the stalled shutdown was aborted");
         client.closed().await;
     })
@@ -547,8 +547,12 @@ fn blocking_pair(
     zmux::blocking::Session,
     zmux::blocking::Listener,
 ) {
-    let l = zmux::blocking::Listener::new(config.clone(), zmux::ListenerConfig::default(), None)
-        .expect("valid listener configuration");
+    let l = zmux::blocking::Listener::new(
+        config.clone(),
+        zmux::ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .expect("valid listener configuration");
     let (a, b) = tcp_pair();
     let ca = blocking_carrier(a, lifetime, &Arc::new(Silence::default()));
     let cb = blocking_carrier(b, lifetime, silence);
@@ -597,7 +601,7 @@ fn blocking_close(
         e => panic!("{e:?}"),
     }
     assert!(remaining.blocking_recv().is_none());
-    closing.join().unwrap();
+    let _ = closing.join().unwrap();
 }
 
 #[test]
@@ -624,7 +628,7 @@ fn a_blocking_silent_peer_leaves_the_linger_as_the_bound() {
         let (_client, server, listener) = blocking_pair(config, &lifetime, &silence);
         let _retained = lifetime.retain();
         silence.deaf.store(true, Ordering::SeqCst);
-        server.close(VarInt::from_u32(42), b"done");
+        let _ = server.close(VarInt::from_u32(42), b"done");
         assert_eq!(server.info().state, SessionState::Closing);
         clock.advance(LINGER);
         server.closed().unwrap();

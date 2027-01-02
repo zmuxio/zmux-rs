@@ -225,7 +225,8 @@ impl Relay {
         let p = self.begin_join(x, opts).await;
         eventually(10, "relayed pipe active", || {
             p.stats()
-                .is_some_and(|i| i.outbound == Some(OutboundState::Active) && !i.in_probation)
+                .send
+                .is_some_and(|s| s.state == OutboundState::Active && !s.on_probation)
         })
         .await;
         p
@@ -247,8 +248,8 @@ impl Relay {
     }
 
     async fn close(self) {
-        self.xr.close(VarInt::ZERO, b"").await;
-        self.ry.close(VarInt::ZERO, b"").await;
+        let _ = self.xr.close(VarInt::ZERO, b"").await;
+        let _ = self.ry.close(VarInt::ZERO, b"").await;
         let handles: Vec<_> = self.splices.lock().unwrap().drain(..).collect();
         for h in handles {
             let _ = watchdog(10, "splices end", h).await;
@@ -260,12 +261,9 @@ impl Relay {
 }
 
 fn failed(p: &Pipe) -> bool {
-    p.stats().is_none_or(|i| {
-        matches!(
-            i.outbound,
-            Some(OutboundState::Failed | OutboundState::Closed) | None
-        )
-    })
+    p.stats()
+        .send
+        .is_none_or(|s| matches!(s.state, OutboundState::Failed | OutboundState::Closed))
 }
 
 /// Echoes `len` bytes on a new nested stream.
@@ -409,10 +407,11 @@ fn relay_events_at_random_points_of_a_bulk_transfer() {
             stop.store(true, Ordering::SeqCst);
             let rounds = watchdog(60, "bulk transfer", transfer).await.unwrap();
             assert!(rounds > 0);
-            let reinjected = n.x.stats().bytes_reinjected + n.y.stats().bytes_reinjected;
+            let reinjected =
+                n.x.diagnostics().bytes_reinjected + n.y.diagnostics().bytes_reinjected;
             assert!(reinjected > 0, "the nested session reinjected");
             steady.close().await;
-            n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "relay events").await;
@@ -472,14 +471,14 @@ fn a_stalled_downstream_fails_the_relayed_pipe_and_every_hop_releases_its_credit
             eventually(10, "credit released", || {
                 relay.rx.debug_tables().held_bytes == 0
                     && relay.ry.debug_tables().held_bytes == 0
-                    && relay.rx.stats().streams_active == 0
-                    && relay.ry.stats().streams_active == 0
+                    && relay.rx.stats().streams.active == 0
+                    && relay.ry.stats().streams.active == 0
             })
             .await;
             stop.store(true, Ordering::SeqCst);
             watchdog(60, "bulk transfer", transfer).await.unwrap();
             relay.close().await;
-            n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "stall").await;
@@ -568,7 +567,7 @@ fn cancelling_a_splice_in_a_limiter_wait_refunds_its_unsent_bytes() {
                 settled.first_carrier_bytes
             );
             watchdog(10, "direct pipe still works", echo(&n.x, &n.y, 32, 0)).await;
-            n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 20, "cancelled splice").await;

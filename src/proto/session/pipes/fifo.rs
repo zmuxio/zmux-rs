@@ -335,7 +335,11 @@ impl FrameLog {
             if let Some(&(
                 pos,
                 SentFrame::Stream {
-                    key: k, off, len, ..
+                    key: k,
+                    off,
+                    len,
+                    trial: false,
+                    ..
                 },
             )) = self.get(i)
                 && pos > floor
@@ -722,6 +726,10 @@ impl<T: Entry> SampleStore<T> {
 }
 
 impl SampleStore<Batch> {
+    #[allow(
+        clippy::large_types_passed_by_value,
+        reason = "the store takes the batch over"
+    )]
     pub(super) fn push_back(&mut self, b: Batch) {
         self.push(b, |old, mut b| {
             if old.lane != b.lane {
@@ -773,6 +781,7 @@ mod tests {
                     off,
                     len: 10,
                     copy: false,
+                    trial: false,
                     fin: false,
                 },
             ));

@@ -270,14 +270,8 @@ mod contract_cases {
             assert_eq!(settled.first_carrier_bytes, 5);
             assert_eq!(settled.pending_bytes, 0);
             assert_eq!(settled.native_count, 0);
-            assert_eq!(
-                hop.rb
-                    .observation()
-                    .datagram_stats()
-                    .record
-                    .replicas_accepted,
-                0
-            );
+            let datagrams = hop.rb.diagnostics().datagrams;
+            assert_eq!(datagrams.in_records.replicas_accepted, 0);
             assert_eq!(limiter.0.load(Ordering::Relaxed), 5);
             control.abort(VarInt::ZERO);
             watchdog(10, "splice result", relay).await.unwrap();

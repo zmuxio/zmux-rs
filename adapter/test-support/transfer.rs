@@ -53,7 +53,7 @@ pub(crate) async fn transfer(from: &Session, to: &Session, n: usize, len: usize)
             eprintln!(
                 "{side}: {:?}, pipes {:?}",
                 session.stats(),
-                session.observation().pipe_stats()
+                session.snapshot().pipes
             );
         }
         panic!("transfer of {n} x {len} bytes did not finish");

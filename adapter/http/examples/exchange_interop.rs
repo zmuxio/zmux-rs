@@ -144,7 +144,7 @@ async fn client(o: ExchangeOptions) -> Result<(), Error> {
         return Err(format!("echo: {} of {n} bytes, or a different hash", got.len()).into());
     }
     eprintln!("echoed {n} bytes");
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(5), session.closing()).await;
     Ok(())
 }

@@ -19,11 +19,11 @@ use std::time::{Duration, Instant};
 
 use bytes::{BufMut, Bytes, BytesMut};
 
-use super::datagram::{DatagramDrop, DatagramRoute, ReplicaDegradation};
-use super::pipes::{Channel, InState};
+use super::datagram::{DatagramDrop, DatagramRoute, ReplicaDegradation, SendSlot};
+use super::pipes::{Channel, InState, PipeHalf};
 use super::shape_accounts::Payment;
 use super::shaping::{DatagramView, RuntimeReason, UnitPlan};
-use super::{CoreEvent, PipeId, SessionCore, State, StreamKey};
+use super::{CoreEvent, OutDatagram, PipeId, SessionCore, State, StreamKey};
 use crate::proto::frame::{DatagramPrefix, FrameType, channel};
 use crate::proto::payload::Flow;
 
@@ -43,6 +43,8 @@ pub enum NativeDatagramResult {
     Accepted,
     /// The carrier returned an error.
     Rejected,
+    /// The carrier returned an error, and the unit is larger than its room.
+    TooLarge,
     /// The unit reached its deadline before the carrier took it.
     Expired,
     /// The channel was shut down before it took the unit.
@@ -64,6 +66,8 @@ pub struct NativeDatagramOutcome {
     observation: Option<super::shape::ObservationDispatch>,
     replica: bool,
     generation: Option<u64>,
+    /// An original that a record may carry if the channel refuses its size.
+    original: Option<OutDatagram>,
     /// Deadline for submission when one applies.
     pub expiry: Option<Instant>,
     #[cfg(all(feature = "tokio", not(loom)))]
@@ -160,6 +164,7 @@ impl NativeDatagram {
                 observation: None,
                 replica,
                 generation,
+                original: None,
                 expiry,
                 #[cfg(all(feature = "tokio", not(loom)))]
                 handoff: None,
@@ -170,7 +175,8 @@ impl NativeDatagram {
 
 impl SessionCore {
     /// Records a native channel on `pipe`. The structural capacity and writable
-    /// room both include the encoded routing prefix. The driver calls it again whenever
+    /// room both include the encoded routing prefix. With no known hard limit
+    /// (`None`), only the negotiated frame limit applies. The driver calls it again whenever
     /// it learns a new maximum, and owns the channel's I/O: it sends what
     /// [`SessionCore::poll_channel`] returns and passes what arrives to
     /// [`SessionCore::receive_channel_datagram`].
@@ -183,7 +189,7 @@ impl SessionCore {
         &mut self,
         pipe: PipeId,
         prefix: impl Into<channel::Prefix>,
-        capacity: usize,
+        capacity: impl Into<Option<usize>>,
         room: usize,
     ) {
         if pipe == PipeId(0) && self.config.enable_datagrams {
@@ -193,10 +199,11 @@ impl SessionCore {
             return;
         };
         let prefix = prefix.into();
+        let capacity = capacity.into();
         let new = Channel {
             prefix,
             capacity,
-            room: room.min(capacity),
+            room: capacity.map_or(room, |limit| room.min(limit)),
         };
         if o.channel() == Some(new) {
             return;
@@ -293,15 +300,17 @@ impl SessionCore {
                 return true;
             }
             let found = match pending.map(|(key, _)| key) {
-                Some(NativeUnit::Original(tag)) => self.reserved_native_original(pipe.0, tag),
+                Some(NativeUnit::Original(tag)) => self
+                    .reserved_native_original(pipe.0, tag)
+                    .map(SendSlot::head),
                 Some(NativeUnit::Replica(_)) => None,
-                None => self.next_datagram_flow(route).map(|(i, _)| i),
+                None => self.next_datagram_flow(route).map(|(slot, _)| slot),
             };
-            if let Some(i) = found {
-                if self.send_delay_drop(i) {
+            if let Some(slot) = found {
+                if self.send_delay_drop(slot) {
                     self.clear_native_plan(pipe.0);
                 } else {
-                    self.native_original(pipe, ch, i, out);
+                    self.native_original(pipe, ch, slot, out);
                     if planned {
                         return true;
                     }
@@ -334,11 +343,11 @@ impl SessionCore {
         &mut self,
         pipe: PipeId,
         ch: Channel,
-        i: usize,
+        slot: SendSlot,
         out: &mut Vec<NativeDatagram>,
     ) {
-        let packet = self.dgram().send.get(i).expect("selected flow head");
-        let Some(prefix) = self.next_datagram_prefix(packet.flow) else {
+        let packet = self.dgram().send.get(slot).expect("selected datagram");
+        let Some(prefix) = self.datagram_prefix(packet) else {
             return;
         };
         let key = NativeUnit::Original(packet.tag);
@@ -349,7 +358,7 @@ impl SessionCore {
             return;
         };
         self.dgram_mut().send.protect(stream, len, false);
-        let packet = self.take_send_datagram(i).expect("selected flow head");
+        let packet = self.take_send_datagram(slot).expect("selected datagram");
         let generation = self.shape_instance(pipe.0);
         let mut datagram = NativeDatagram::new(
             ch.prefix,
@@ -363,9 +372,10 @@ impl SessionCore {
         datagram.outcome.observation =
             self.observe_dispatch(pipe.0, datagram.outcome.wire_len as u64);
         #[cfg(all(feature = "tokio", not(loom)))]
-        let datagram = datagram.with_splice_handoff(packet.handoff.clone());
-        out.push(datagram);
+        let mut datagram = datagram.with_splice_handoff(packet.handoff.clone());
         self.datagram_dispatched(DatagramRoute::Native(pipe.0), &packet);
+        datagram.outcome.original = (!packet.require_native).then_some(packet);
+        out.push(datagram);
     }
 
     fn native_replica(
@@ -376,7 +386,7 @@ impl SessionCore {
         out: &mut Vec<NativeDatagram>,
     ) -> bool {
         let route = DatagramRoute::Native(pipe.0);
-        let Some((i, copy)) = self.next_datagram_replica_for(route, sequence) else {
+        let Some(copy) = self.next_datagram_replica_for(route, sequence) else {
             return false;
         };
         let prefix = copy.prefix;
@@ -396,7 +406,7 @@ impl SessionCore {
             #[cfg(all(feature = "tokio", not(loom)))]
             let datagram = datagram.with_splice_handoff(handoff);
             out.push(datagram);
-            self.dispatch_datagram_replica(route, i);
+            self.dispatch_datagram_replica(route);
         }
         true
     }
@@ -545,7 +555,7 @@ impl SessionCore {
                 .and_then(|packets| packets.front())
                 .filter(|packet| self.datagram_flow_open(packet.flow))
                 .and_then(|packet| {
-                    let prefix = self.next_datagram_prefix(packet.flow)?;
+                    let prefix = self.datagram_prefix(packet)?;
                     Some(prefix.encoded_len() + packet.data.len())
                 }),
             NativeUnit::Replica(sequence) => self
@@ -634,20 +644,24 @@ impl SessionCore {
         }
     }
 
-    /// Completes one native carrier handoff. A refusal does not retry the dispatch.
-    #[allow(
-        clippy::needless_pass_by_value,
-        reason = "consumes the one-time channel handoff token"
-    )]
+    /// Completes one native carrier handoff. An original that the carrier
+    /// refused for its size returns to the queue if a record may carry it.
+    /// No other refusal is retried.
     pub fn channel_done(
         &mut self,
         pipe: PipeId,
-        outcome: NativeDatagramOutcome,
-        result: NativeDatagramResult,
+        mut outcome: NativeDatagramOutcome,
+        mut result: NativeDatagramResult,
         now: Instant,
     ) {
         self.tick(now);
         let was_full = self.datagram_queue_full();
+        if result == NativeDatagramResult::TooLarge
+            && outcome.expiry.is_some_and(|at| at <= self.now)
+        {
+            result = NativeDatagramResult::Expired;
+        }
+        let mut returned = false;
         if outcome.replica {
             self.dgram_mut()
                 .copies
@@ -662,6 +676,11 @@ impl SessionCore {
             self.dgram_mut()
                 .send
                 .unprotect(stream, outcome.queue_bytes, false);
+            if result == NativeDatagramResult::TooLarge
+                && let Some(packet) = outcome.original.take()
+            {
+                returned = self.return_datagram(packet, outcome.sequence);
+            }
         }
         self.datagram_room_returned(was_full);
         self.channel_kick();
@@ -682,6 +701,9 @@ impl SessionCore {
             .stats
             .native
             .finish(outcome.replica, accepted, outcome.bytes);
+        if accepted {
+            self.datagram_bytes_moved(pipe.0, PipeHalf::Outbound, outcome.bytes);
+        }
         #[cfg(all(feature = "tokio", not(loom)))]
         if accepted {
             self.member_bytes(pipe, true, outcome.wire_len as u64);
@@ -690,8 +712,13 @@ impl SessionCore {
             let (shape, original, replica) = match result {
                 NativeDatagramResult::Rejected => (
                     RuntimeReason::CarrierRejected,
-                    DatagramDrop::CarrierRejected,
+                    DatagramDrop::Carrier,
                     ReplicaDegradation::CarrierRejected,
+                ),
+                NativeDatagramResult::TooLarge => (
+                    RuntimeReason::CarrierRejected,
+                    DatagramDrop::TooLarge,
+                    ReplicaDegradation::Size,
                 ),
                 NativeDatagramResult::Expired => (
                     RuntimeReason::ApplicationExpired,
@@ -700,7 +727,7 @@ impl SessionCore {
                 ),
                 NativeDatagramResult::Cancelled | NativeDatagramResult::Unresolved => (
                     RuntimeReason::Cancelled,
-                    DatagramDrop::CarrierCancelled,
+                    DatagramDrop::Carrier,
                     ReplicaDegradation::CarrierCancelled,
                 ),
                 NativeDatagramResult::Accepted => unreachable!("accepted"),
@@ -708,6 +735,8 @@ impl SessionCore {
             self.note_shape_reason(shape);
             if outcome.replica {
                 self.dgram_mut().stats.replica_degradation.count(replica, 1);
+            } else if returned {
+                self.discard_oversized_datagram_heads();
             } else {
                 self.count_datagram_drop(original, 1);
             }
@@ -755,6 +784,7 @@ impl SessionCore {
             self.count_dropped(1);
             return;
         }
+        self.receive_progress(pipe.0, now);
         let gates = self.receive_gates();
         let d = match channel::decode_frame(frame, &gates, self.features.carrier_datagram_padding) {
             Ok(d) => d,
@@ -783,7 +813,18 @@ impl SessionCore {
         if !self.features.carrier_datagrams {
             return None;
         }
-        self.out_ref(pipe)?.channel().filter(|c| c.capacity > 0)
+        let ch = self.out_ref(pipe)?.channel()?;
+        let capacity = match ch.capacity {
+            Some(0) => return None,
+            Some(limit) => limit,
+            None => crate::util::usize_sat(self.peer_tp.as_ref()?.max_datagram_frame_size())
+                .saturating_add(ch.prefix.id().map_or(0, crate::proto::varint::len)),
+        };
+        Some(Channel {
+            prefix: ch.prefix,
+            capacity,
+            room: ch.room.min(capacity),
+        })
     }
 
     /// Current payload capacity of eligible outgoing paths for this session.
@@ -810,6 +851,9 @@ impl SessionCore {
             self.dgram_mut().path = path;
             self.events
                 .push_back(CoreEvent::DatagramPathChanged { path });
+        }
+        if !self.dgram().send.is_empty() {
+            self.discard_oversized_datagram_heads();
         }
     }
 

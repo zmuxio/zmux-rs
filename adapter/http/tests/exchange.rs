@@ -193,7 +193,7 @@ async fn finish(
     base: Snapshot,
     ready: Snapshot,
 ) {
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(15), client.closing()).await;
     drop(client);
     wait_for_resources(
@@ -333,7 +333,7 @@ fn an_overflowing_handshake_deadline_allows_an_http1_exchange() {
         .await
         .unwrap();
         echo(&client, 1024, 7).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         srv.listener.close();
     });
 }
@@ -372,7 +372,7 @@ fn held_requests_outlive_the_setup_deadline() {
             0,
             "held requests were cut"
         );
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     });
 }
 
@@ -489,6 +489,27 @@ fn a_carrier_without_a_psk_is_refused() {
     );
 }
 
+/// Both ends that ask for it run a carrier without a PSK, here with a fixed
+/// instance and the path as it is.
+#[test]
+fn a_carrier_without_a_psk_runs_when_both_ends_allow_it() {
+    run(30, || async {
+        let options = quick()
+            .with_psk(Vec::new())
+            .with_allow_insecure(true)
+            .with_instance("node-1")
+            .with_cache_bust(false);
+        let srv = server(options.clone()).await;
+        let pipe = zmux_http::dial_exchange(&srv.addr, &options).unwrap();
+        let client = Session::start(pipe, zmux::Role::Client, Config::default())
+            .await
+            .unwrap();
+        echo(&client, 64 << 10, 1).await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
+        shut_down(srv).await;
+    });
+}
+
 /// A client with another PSK gets no result: its requests go to the
 /// fallback (404 without one) and the carrier fails at the deadline, with nothing left behind
 /// on either side.
@@ -547,7 +568,7 @@ fn a_close_without_a_server_ends_the_carrier() {
         tokio::task::spawn_blocking(move || drop(server_rt))
             .await
             .unwrap();
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::time::timeout(Duration::from_secs(15), client.closing()).await;
         drop(client);
         // The server's runtime was joined. Check the remaining client tasks.
@@ -710,7 +731,7 @@ fn an_exchange_pipe_reports_its_backlog() {
             while !client
                 .pipes()
                 .iter()
-                .any(|p| p.stats().is_some_and(|st| st.queued_bytes.is_some()))
+                .any(|p| p.stats().send.unwrap().bytes_queued.at().is_some())
             {
                 echo(&client, 4096, 7).await;
             }

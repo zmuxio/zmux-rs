@@ -349,31 +349,21 @@ fn since_last_traffic_counts_traffic_frames_only() {
         &|_| {},
     );
     let since = |n: &Net, end: usize| {
-        n.ends[end]
-            .pipe_info(PipeId::new(0))
-            .unwrap()
-            .since_last_traffic
-            .unwrap()
+        let stats = n.ends[end].pipe_stats(PipeId::new(0)).unwrap();
+        stats.last_traffic_at.map(|at| stats.at - at)
     };
     let pings = ping_times(&mut n, 0, 5000);
     assert!(pings.len() >= 4);
-    assert!(
-        since(&n, A) >= Duration::from_millis(4900),
-        "{:?}",
-        since(&n, A)
-    );
-    assert!(since(&n, B) >= Duration::from_millis(4900));
+    assert_eq!((since(&n, A), since(&n, B)), (None, None), "only probes");
     let k = n.ends[A].open(Dir::Bidi).unwrap();
     n.ends[A].write(k, b"traffic").unwrap();
     ping_times(&mut n, 0, 100);
-    assert!(
-        since(&n, A) <= Duration::from_millis(100),
-        "{:?}",
-        since(&n, A)
-    );
-    assert!(since(&n, B) <= Duration::from_millis(100));
+    for end in [A, B] {
+        let since = since(&n, end).unwrap();
+        assert!(since <= Duration::from_millis(100), "{since:?}");
+    }
     ping_times(&mut n, 0, 3000);
-    assert!(since(&n, A) >= Duration::from_millis(2900));
+    assert!(since(&n, A).unwrap() >= Duration::from_millis(2900));
 }
 
 /// A shaper that delays every record and counts its plans.
@@ -432,7 +422,7 @@ fn probes_are_shaped_and_a_delay_is_no_stall() {
         plans.load(Ordering::Relaxed) - p0 >= pings,
         "probes not shaped"
     );
-    let info = n.ends[A].pipe_info(PipeId::new(0)).unwrap();
+    let info = n.ends[A].pipe_diagnostics(PipeId::new(0)).unwrap();
     assert_eq!(info.suspect_count, 0, "{info:?}");
     assert!(n.ends[A].error().is_none());
 }
@@ -577,7 +567,10 @@ fn quiet_answers_stay_on_the_probed_pair_and_probe_back() {
         b1.2 - b0.2
     );
     assert_eq!(
-        n.ends[A].pipe_info(PipeId::new(id)).unwrap().suspect_count,
+        n.ends[A]
+            .pipe_diagnostics(PipeId::new(id))
+            .unwrap()
+            .suspect_count,
         0
     );
 }
@@ -741,9 +734,13 @@ fn a_shaping_delay_keeps_acknowledgements_in_time() {
     let pings = pings_in(&mut n, 0, 60_000);
     assert!(pings <= PING_STORM_LIMIT, "{pings} PIPE_PING in a minute");
     for end in [A, B] {
-        let info = n.ends[end].pipe_info(PipeId::new(0)).unwrap();
-        assert_eq!(info.suspect_count, 0, "suspected under a 2 s shaping delay");
-        let srtt = info.smoothed_rtt.unwrap();
+        let info = n.ends[end].pipe_stats(PipeId::new(0)).unwrap();
+        let suspected = n.ends[end].pipe_diagnostics(PipeId::new(0)).unwrap();
+        assert_eq!(
+            suspected.suspect_count, 0,
+            "suspected under a 2 s shaping delay"
+        );
+        let srtt = info.rtt.smoothed.get().unwrap();
         assert!(srtt < Duration::from_millis(500), "smoothed RTT {srtt:?}");
     }
     assert!(n.ends[A].error().is_none() && n.ends[B].error().is_none());
@@ -767,13 +764,18 @@ fn a_long_round_trip_is_learned_despite_suspicion() {
         f.delay = Duration::from_secs(2);
     }
     ping_times(&mut n, 0, 30_000);
-    let suspected = |n: &Net| n.ends[A].pipe_info(PipeId::new(0)).unwrap().suspect_count;
+    let suspected = |n: &Net| {
+        n.ends[A]
+            .pipe_diagnostics(PipeId::new(0))
+            .unwrap()
+            .suspect_count
+    };
     let s0 = suspected(&n);
     let pings = pings_in(&mut n, 0, 60_000);
     assert!(pings <= PING_STORM_LIMIT, "{pings} PIPE_PING in a minute");
     assert_eq!(suspected(&n), s0, "suspected at every probe");
-    let info = n.ends[A].pipe_info(PipeId::new(0)).unwrap();
-    let srtt = info.smoothed_rtt.unwrap();
+    let info = n.ends[A].pipe_stats(PipeId::new(0)).unwrap();
+    let srtt = info.rtt.smoothed.get().unwrap();
     assert!(
         srtt >= Duration::from_secs(1),
         "smoothed RTT {srtt:?} on a 4 s path"

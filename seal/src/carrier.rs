@@ -3,6 +3,7 @@
 
 use std::future::Future;
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use zmux::__private::CarrierSetup;
@@ -19,6 +20,7 @@ fn timed_out() -> io::Error {
 pub(crate) trait Carrier: Sized + Send {
     fn framing(&self) -> Framing;
     fn kind(&self) -> Option<CarrierKind>;
+    fn variant(&self) -> Option<Arc<str>>;
     /// The carrier's own write overhead.
     fn overhead(&self) -> u16;
     fn read(&mut self, into: &mut Vec<u8>) -> impl Future<Output = io::Result<usize>> + Send;
@@ -85,6 +87,9 @@ impl Carrier for zmux::PipeIo {
     fn kind(&self) -> Option<CarrierKind> {
         self.carrier()
     }
+    fn variant(&self) -> Option<Arc<str>> {
+        self.variant().cloned()
+    }
     fn overhead(&self) -> u16 {
         self.write_overhead()
     }
@@ -146,6 +151,9 @@ impl Carrier for zmux::blocking::PipeIo {
     }
     fn kind(&self) -> Option<CarrierKind> {
         self.carrier()
+    }
+    fn variant(&self) -> Option<Arc<str>> {
+        self.variant().cloned()
     }
     fn overhead(&self) -> u16 {
         self.write_overhead()

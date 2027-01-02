@@ -76,7 +76,7 @@ async fn connect_and_serve() {
     assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
     assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     round_trip(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         SessionError::ApplicationClosed { remote: true, .. }
@@ -226,7 +226,7 @@ async fn application_subprotocols() {
         let server = listener.accept().await.unwrap();
         assert_eq!(client.info().protocol.as_deref(), expect);
         assert_eq!(server.info().protocol.as_deref(), expect);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     }
@@ -435,8 +435,8 @@ async fn connect_over_tls() {
         Some(ticket::ID)
     );
     round_trip(&hosted, &accepted).await;
-    hosted.close(zmux::VarInt::ZERO, b"").await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = hosted.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -586,7 +586,7 @@ async fn a_second_connection_joins() {
         .unwrap()
         .unwrap();
     round_trip(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     serving.abort();
 }
 
@@ -692,7 +692,7 @@ async fn a_refused_request_reaches_the_fallback_with_every_byte() {
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -746,7 +746,7 @@ async fn an_admission_decides_on_the_request_head() {
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -866,7 +866,7 @@ async fn trusted_intermediaries_report_the_source() {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }
 
@@ -922,7 +922,7 @@ async fn wss_with_the_feature() {
     .unwrap();
     let server = listener.accept().await.unwrap();
     round_trip(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.abort();
 }
@@ -1083,7 +1083,7 @@ async fn a_deferred_decision_on_the_first_message_accepts_or_takes_over() {
     );
     let ip = std::net::IpAddr::from([127, 0, 0, 1]);
     assert_eq!(per_source.lock().unwrap()[&ip], 2);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -1223,7 +1223,7 @@ fn tls_candidate(
     options: &zmux_websocket::Options,
 ) -> zmux::control::Candidate {
     if shared {
-        let connect = move || {
+        let connect = move |_| {
             let tls = tls_connect(connector.clone(), addr, held.clone());
             async move {
                 let conn = zmux_rustls::TlsConnection::client(tls.await?, "localhost");
@@ -1233,7 +1233,7 @@ fn tls_candidate(
         };
         zmux_websocket::candidate(connect, url, options)
     } else {
-        let connect = move || {
+        let connect = move |_| {
             let tls = tls_connect(connector.clone(), addr, held.clone());
             async move { Ok((tls.await?, zmux::CarrierInfo::new().with_encrypted())) }
         };
@@ -1273,7 +1273,7 @@ async fn a_candidate_declares_each_connection() {
         let undeclared = zmux_websocket::candidate(
             {
                 let connector = connector.clone();
-                move || {
+                move |_| {
                     let tls = tls_connect(connector.clone(), addr, None);
                     async move { Ok((tls.await?, zmux::CarrierInfo::new())) }
                 }
@@ -1297,7 +1297,7 @@ async fn a_candidate_declares_each_connection() {
                 bound.then_some(ticket::ID)
             );
             round_trip(&client, &server).await;
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
         listener.close();
         serving.await.unwrap();

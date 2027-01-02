@@ -2,7 +2,7 @@
 name = "zmux-testcert"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 license = "Apache-2.0"
 description = "Self-signed certificates for the tests, benchmarks and scripted peers of the workspace"

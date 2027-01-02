@@ -332,6 +332,7 @@ impl SessionCore {
         }
         self.rx = pipe;
         self.rx_lane = li;
+        self.receive_progress(pipe, now);
         let mut input = message.as_ref();
         let source = InputSpan::new(message, segment.backing);
         self.drain_reader(&mut reader, &mut input, now, false, Some(&source), account);
@@ -385,8 +386,12 @@ impl SessionCore {
         let Some(mut reader) = p.take_reader(li) else {
             return data.len();
         };
+        let fresh = p.brings_bytes(li, data.len());
         self.rx = pipe;
         self.rx_lane = li;
+        if fresh {
+            self.receive_progress(pipe, now);
+        }
         let mut input = data;
         self.drain_reader(&mut reader, &mut input, now, retain, source, true);
         let ended = self
@@ -399,7 +404,7 @@ impl SessionCore {
         };
         if retain && let Some(p) = self.inp_mut(pipe) {
             // The driver holds an incomplete record (for `pipe_ended`).
-            p.set_partial(li, used < data.len());
+            p.set_partial(li, data.len() - used);
         }
         self.stats.bytes_received += if retain { used } else { data.len() } as u64;
         used
@@ -653,10 +658,7 @@ impl SessionCore {
                 | Frame::StopSending(_)
                 | Frame::Datagram(_)
         ) {
-            self.note_traffic(id, now);
-            if let Some(o) = self.out_mut(id) {
-                o.data_arrived(now);
-            }
+            self.note_traffic(id, super::PipeHalf::Inbound, now);
         }
         let ty = frame.frame_type().0;
         if self.mp.is_some() {
@@ -915,7 +917,7 @@ impl SessionCore {
             }
         }
         self.stats.streams_opened_remote += 1;
-        if self.shape.is_some() || self.shape_pending.is_some() {
+        if self.shaped() {
             self.shape_stream(super::shaping::EventKind::StreamOpen, id, dir == Dir::Bidi);
         }
         let key = self.streams.insert_peer(id, di(dir), s);
@@ -1170,17 +1172,12 @@ impl SessionCore {
         // the end became known: data held beyond a gap (multipath) wakes
         // nobody until the gap fills.
         let readable = r.contig > contig || new_final || complete;
-        let received = r.received;
         self.streams
             .replace_protected_history(previous_history, protected_history);
         self.credit_received(buffered, fresh_buffered, fresh_consumed);
         if trimmed > 0 {
             self.credit_consumed(trimmed);
         }
-        if new_final {
-            self.end_tuning(key);
-        }
-        self.autotune_data(key, received, fresh, increase > 0, now);
         if parsed || discard {
             self.streams.check_stream_credit(key);
         }
@@ -1324,7 +1321,6 @@ impl SessionCore {
         let protected_history = r.protected_history();
         self.streams
             .replace_protected_history(previous_history, protected_history);
-        self.end_tuning(key);
         self.credit_received(0, 0, lost);
         self.credit_consumed(dropped);
         self.notify_readable(key);
@@ -1411,7 +1407,12 @@ impl SessionCore {
         self.charge_dup()
     }
 
-    fn on_stream_data_blocked(&mut self, id: u64, limit: u64, ty: u64) -> Result<(), Error> {
+    pub(super) fn on_stream_data_blocked(
+        &mut self,
+        id: u64,
+        limit: u64,
+        ty: u64,
+    ) -> Result<(), Error> {
         let key = match self.lookup(id, Part::Recv, ty)? {
             Lookup::Stream { key, .. } => key,
             Lookup::Discarded => return Ok(()),
@@ -1438,7 +1439,7 @@ impl SessionCore {
             self.charge_dup()?;
         }
         let r = self.streams.recv_mut(key).expect("receiving stream");
-        r.tuner.out_of_credit(limit);
+        r.usage.ran_out();
         r.cold_mut().blocked_seen = r.cold().blocked_seen.max(Some(limit));
         if limit == r.limit {
             self.streams.check_stream_credit(key);
@@ -1521,7 +1522,7 @@ impl SessionCore {
 
     fn on_qx_ping(&mut self, p: QxPing, ty: u64, now: Instant) -> Result<(), Error> {
         if p.response {
-            if self.ping.largest_sent.is_none_or(|s| p.sequence > s) {
+            if p.sequence >= self.ping.next_seq {
                 return Err(violation(
                     T::PROTOCOL_VIOLATION,
                     ty,
@@ -1543,10 +1544,16 @@ impl SessionCore {
                 self.ping.rttvar = Some(rttvar);
                 self.single_ping_sample(sample, now);
                 self.srtt = Some(srtt);
-                self.session_rtt_sampled(now);
+                let pipe = self.ping.pipe;
+                if let Some(a) = self.att_mut(pipe)
+                    && a.out().is_some_and(|o| !o.est().sampled)
+                {
+                    a.pinged_rtt(sample, sent, now);
+                }
                 self.ping.answered += 1;
                 self.ping.latest = Some(sample);
                 self.ping.latest_at = Some(now);
+                self.session_rtt_sampled(now);
                 self.events
                     .push_back(CoreEvent::PingAnswered { rtt: sample });
             }
@@ -1681,6 +1688,7 @@ impl SessionCore {
         pipe: u64,
     ) -> Result<(), Error> {
         if !self.features.same_family {
+            self.datagram_bytes_moved(pipe, super::PipeHalf::Inbound, d.data.len() as u64);
             self.dgram_mut().counters.received += 1;
             let Some(data) = self.received_packet(d.data) else {
                 return Ok(());
@@ -1703,7 +1711,8 @@ impl SessionCore {
         } else {
             crate::proto::frame::DatagramChannelKind::Record
         };
-        self.note_datagram_arrival(pipe, channel, sequence, payload.len());
+        self.note_datagram_arrival(pipe, channel, sequence);
+        self.datagram_bytes_moved(pipe, super::PipeHalf::Inbound, payload.len() as u64);
         if !fresh {
             return Ok(());
         }
@@ -1825,7 +1834,7 @@ impl SessionCore {
         if n > 0 {
             super::debit(&mut self.dgram_mut().stream_bytes, capacity);
             self.count_dropped(n);
-            self.refresh_stream_datagram_expiry(key);
+            self.settle_stream_datagram_expiry(key);
         }
     }
 
@@ -2021,7 +2030,7 @@ impl SessionCore {
     }
 
     /// Queues a stream datagram within the stream's own two bounds, the
-    /// count ([`DatagramConfig::stream_queue`]) and the bytes
+    /// optional count ([`DatagramConfig::stream_queue`]) and the bytes
     /// ([`super::DatagramConfig::stream_receive_bytes`]): the stream's oldest datagrams
     /// make room until both hold, each counted as dropped; one larger than
     /// the bytes alone is kept alone within the session total.
@@ -2066,19 +2075,31 @@ impl SessionCore {
                 expires,
             },
         );
-        if expires.is_some() {
-            self.refresh_stream_datagram_expiry(key);
+        if let Some(at) = expires {
+            let next = q.expiry.map_or(at, |due| due.min(at));
+            self.set_stream_datagram_expiry(key, Some(next));
         }
         if was_empty {
             self.events.push_back(CoreEvent::StreamDatagram(key));
         }
     }
 
-    pub(super) fn refresh_stream_datagram_expiry(&mut self, key: StreamKey) {
+    /// A datagram left the queue. Its expiry may stay behind as the queue's:
+    /// the next one is searched when that passes, not for every departure.
+    pub(super) fn settle_stream_datagram_expiry(&mut self, key: StreamKey) {
+        if self
+            .streams
+            .datagrams(key)
+            .is_some_and(|q| q.queue.is_empty())
+        {
+            self.set_stream_datagram_expiry(key, None);
+        }
+    }
+
+    fn set_stream_datagram_expiry(&mut self, key: StreamKey, next: Option<Instant>) {
         let Some(queue) = self.streams.datagram_slot(key).and_then(Option::as_mut) else {
             return;
         };
-        let next = queue.queue.iter().filter_map(|packet| packet.expires).min();
         let previous = std::mem::replace(&mut queue.expiry, next);
         if previous == next {
             return;
@@ -2118,6 +2139,7 @@ impl SessionCore {
                 true
             });
             queue.queue.reclaim();
+            let next = queue.queue.iter().filter_map(|packet| packet.expires).min();
             let expired = (before - queue.queue.len()) as u64;
             queue.counts.dropped_recv += expired;
             queue.counts.expired_recv += expired;
@@ -2127,7 +2149,7 @@ impl SessionCore {
             super::debit(&mut self.dgram_mut().stream_bytes, capacity);
             self.dgram_mut().stats.receive_drops.deadline += expired;
             self.count_dropped(expired);
-            self.refresh_stream_datagram_expiry(key);
+            self.set_stream_datagram_expiry(key, next);
         }
     }
 
@@ -2167,6 +2189,7 @@ impl SessionCore {
                 Dir::Uni => uni,
             };
         }
+        self.streams.sync_waiting(key);
         self.schedule(key);
         self.retry_credit_wait(key);
     }

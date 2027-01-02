@@ -130,7 +130,7 @@ async fn write_through_on_a_message_carrier() {
     let (_s, mut recv) = server.accept_bi().await.unwrap();
     let got = recv.read_to_end(8 << 20).await.unwrap();
     assert_eq!(got, expect);
-    writer.await.unwrap().close(zmux::VarInt::ZERO, b"").await;
+    let _ = writer.await.unwrap().close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A writer that takes batches of messages, counting its calls.
@@ -229,7 +229,7 @@ async fn a_batch_of_messages_is_one_write_call() {
                 "no call held several messages: {calls:?}"
             );
         }
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();

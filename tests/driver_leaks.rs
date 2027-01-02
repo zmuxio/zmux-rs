@@ -55,7 +55,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             let (mut send, _recv) = client.open_bi(None).await.unwrap();
             send.write_all(b"x").await.unwrap();
             match i % 3 {
-                0 => client.close(zmux::VarInt::ZERO, b"").await,
+                0 => drop(client.close(zmux::VarInt::ZERO, b"").await),
                 1 => drop((client, send)),
                 _ => server.abort(1u32.into(), b"bye"),
             }
@@ -91,7 +91,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             let _ = recv.read_to_end(usize::MAX).await;
             assert!(resources().hooks > hooks, "a hook task runs");
             if i.is_multiple_of(2) {
-                receiver.close(zmux::VarInt::ZERO, b"").await;
+                let _ = receiver.close(zmux::VarInt::ZERO, b"").await;
             } else {
                 // The last handle gone closes the session.
                 drop((receiver, recv, s2));
@@ -140,10 +140,10 @@ fn tasks_and_threads_end_with_their_sessions() {
             match i {
                 0 => controller.close(),
                 1 => handle.release().unwrap(),
-                _ => client.close(zmux::VarInt::ZERO, b"").await,
+                _ => drop(client.close(zmux::VarInt::ZERO, b"").await),
             }
             handle.done().await;
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
         drop(listener);
     });
@@ -184,7 +184,7 @@ fn tasks_and_threads_end_with_their_sessions() {
             std::thread::sleep(Duration::from_millis(1));
         }
         if i.is_multiple_of(2) {
-            client.close(zmux::VarInt::ZERO, b"");
+            let _ = client.close(zmux::VarInt::ZERO, b"");
             drop(server);
         } else {
             drop(client);
@@ -227,7 +227,7 @@ fn tasks_and_threads_end_with_their_sessions() {
     recv.read_to_end(usize::MAX).unwrap();
     w.join().unwrap();
     assert!(resources().hooks > hooks, "a hook thread runs");
-    sender.close(zmux::VarInt::ZERO, b"");
+    let _ = sender.close(zmux::VarInt::ZERO, b"");
     receiver.closing().unwrap();
     drop((receiver, recv));
     settle("hook threads", hooks, || resources().hooks);

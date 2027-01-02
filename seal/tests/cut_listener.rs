@@ -33,7 +33,6 @@ fn listener(config: Config, budget: MemoryBudget) -> Listener {
     .unwrap();
     let mut options = ListenerConfig::default();
     options.limits.max_pending = Some(1);
-    options.limits.max_pending_per_source = 2;
     options.limits.first_record_timeout = LIMIT;
     options.limits.pending_join_timeout = LIMIT;
     options.limits.handshake_timeout = Some(LIMIT);

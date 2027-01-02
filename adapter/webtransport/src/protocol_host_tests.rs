@@ -189,7 +189,7 @@ fn serve_request(
         .unwrap();
     let listener = listener.clone();
     let options = options.clone();
-    tokio::spawn(async move { crate::admit(request, entry, &listener, &options).await })
+    tokio::spawn(async move { Box::pin(crate::admit(request, entry, &listener, &options)).await })
 }
 
 #[tokio::test]

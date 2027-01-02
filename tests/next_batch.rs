@@ -310,7 +310,7 @@ fn datagram_record(sequence: u64, flow: Flow, payload: &[u8]) -> Vec<u8> {
 #[test]
 fn next_batch_e1_duplicates_and_window_are_shared_by_records_and_native() {
     let mut config = config();
-    config.datagram.dedup_window = 64;
+    config.datagram.dedup_window = Some(64);
     config.enable_datagrams = true;
     let mut pair = CorePair::new(config.clone(), config);
     for to in [&mut pair.a, &mut pair.b] {
@@ -403,10 +403,10 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
             assert_eq!(request.first_batch, zmux::JoinFirstBatch::default());
             assert_eq!(
                 request.auth_generation,
-                server.membership().capacity().auth_generation
+                server.snapshot().capacity.auth_generation
             );
             assert_eq!(server.pipes().len(), 1);
-            let capacity = server.membership().capacity();
+            let capacity = server.snapshot().capacity;
             assert_eq!(capacity.authorizing_peer_joins, 1);
             assert_eq!(capacity.pending_peer_joins, 0);
             assert_eq!(capacity.local_carriers, 2);
@@ -427,7 +427,7 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                         .revoke_join_authorization
                 );
                 assert_eq!(
-                    server.membership().capacity().auth_generation,
+                    server.snapshot().capacity.auth_generation,
                     request.auth_generation + u64::from(revoke)
                 );
                 assert!(matches!(
@@ -435,7 +435,7 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                     Err(zmux::SessionPolicyError::Conflict { .. })
                 ));
                 assert_eq!(
-                    server.membership().capacity().auth_generation,
+                    server.snapshot().capacity.auth_generation,
                     request.auth_generation + u64::from(revoke)
                 );
             }
@@ -463,7 +463,7 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                 policy.revoke_join_authorization = true;
                 server.membership().set_session_policy(policy).unwrap();
                 assert_eq!(
-                    server.membership().capacity().auth_generation,
+                    server.snapshot().capacity.auth_generation,
                     request.auth_generation + 1
                 );
                 assert!(pipe.closed().await.is_ok());
@@ -473,7 +473,7 @@ async fn next_batch_h_rust_driver_rechecks_revocation_and_reports_denial() {
                 assert!(pipe.wait_joined().await.is_err());
                 assert_eq!(server.pipes().len(), 1);
             }
-            assert_eq!(server.membership().capacity().authorizing_peer_joins, 0);
+            assert_eq!(server.snapshot().capacity.authorizing_peer_joins, 0);
             assert_eq!(server.security().epoch(), Some(0));
         }
     })
@@ -499,7 +499,7 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
             })
     }
 
-    tokio::time::timeout(Duration::from_hours(1), async {
+    tokio::time::timeout(Duration::from_secs(3600), async {
         for cancel in [false, true] {
             let mut config = Config::multipath(PipeAuth {
                 end_to_end: true,
@@ -521,14 +521,11 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
             let server = listener.accept().await.unwrap();
             client.security().advance_epoch().unwrap();
             loop {
-                let snapshot = client.membership().capacity();
+                let changed = client.membership().changed();
                 if client.security().epoch().unwrap() > 0 {
                     break;
                 }
-                client
-                    .membership()
-                    .capacity_changed(snapshot.observed)
-                    .await;
+                changed.await;
             }
 
             let (entered, request) = oneshot::channel();
@@ -552,7 +549,7 @@ async fn next_batch_h_attempt_completes_once_at_confirmation_or_cancellation() {
                 ))
                 .unwrap();
             let mut change =
-                ChangeRequest::new(&client.membership().capacity(), Duration::from_secs(60));
+                ChangeRequest::new(&client.snapshot().capacity, Duration::from_secs(60));
             change.min_epoch = 1;
             change.add.push(MemberSpec {
                 candidate: None,
@@ -1198,7 +1195,9 @@ fn next_batch_e5_reports_arrival_once_and_does_not_elicit_ack() {
     );
     let evidence = |pair: &CorePair| {
         pair.a
-            .datagram_feedback(P0, DatagramChannelKind::Record)
+            .pipe_diagnostics(P0)
+            .unwrap()
+            .datagrams_in_records
             .unwrap()
     };
     let awaiting = evidence(&pair);
@@ -1206,22 +1205,14 @@ fn next_batch_e5_reports_arrival_once_and_does_not_elicit_ack() {
         (awaiting.tracking, awaiting.awaiting, awaiting.arrived),
         (1, 1, 0)
     );
-    assert_eq!(awaiting.sample_source, None);
+    assert_eq!(awaiting.round_trip.at(), None);
     pair.pump();
-    let quality = pair
-        .a
-        .datagram_feedback(P0, DatagramChannelKind::Record)
-        .unwrap();
+    let quality = evidence(&pair);
     assert_eq!(
         (quality.awaiting, quality.arrived, quality.samples),
         (0, 1, 1)
     );
-    assert_eq!(quality.sampled_at, Some(pair.now));
-    assert_eq!(quality.sample_age, Some(Duration::ZERO));
-    assert_eq!(
-        quality.sample_source,
-        Some(zmux::DatagramEvidenceSource::DatagramAck)
-    );
+    assert_eq!(quality.round_trip.at(), Some(pair.now));
 
     let highest = (1 << 62) - 1;
     let ack = DatagramAck::new(0, DatagramChannelKind::Record, 0, highest, highest, &[]).unwrap();
@@ -1232,10 +1223,7 @@ fn next_batch_e5_reports_arrival_once_and_does_not_elicit_ack() {
     frame.encode(&mut bytes[1..]).unwrap();
     assert!(Frame::decode(&bytes[1..], &Gates::NONE).is_err());
     pair.a.receive_in_place(P0, &bytes, pair.now);
-    assert_eq!(
-        pair.a.datagram_feedback(P0, DatagramChannelKind::Record),
-        Some(quality)
-    );
+    assert_eq!(evidence(&pair), quality);
     pair.now = sent_at + Duration::from_secs(10);
     pair.a.handle_timeout(pair.now);
     let expired = evidence(&pair);
@@ -1248,10 +1236,10 @@ fn next_batch_e5_reports_arrival_once_and_does_not_elicit_ack() {
         ),
         (1, 0, 0, 1)
     );
-    pair.now += Duration::from_millis(5);
-    pair.a.handle_timeout(pair.now);
-    assert_eq!(evidence(&pair).samples, 0);
-    assert_eq!(evidence(&pair).report_rtt, None);
+    let round_trip = expired.round_trip;
+    assert_eq!(round_trip.get(), Some(Duration::from_millis(5)));
+    let life = round_trip.valid_until().unwrap() - round_trip.at().unwrap();
+    assert!(life >= Duration::from_secs(10), "{life:?}");
 }
 
 #[cfg(all(unix, feature = "blocking"))]
@@ -1273,8 +1261,12 @@ fn next_batch_h_blocking_driver_rejects_a_superseded_policy() {
         end_to_end: true,
         ..Default::default()
     });
-    let listener =
-        blocking::Listener::new(config.clone(), zmux::ListenerConfig::default(), None).unwrap();
+    let listener = blocking::Listener::new(
+        config.clone(),
+        zmux::ListenerConfig::default(),
+        blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let (near, far) = UnixStream::pair().unwrap();
     let acceptor = listener.clone();
     let bootstrap = std::thread::spawn(move || {
@@ -1335,7 +1327,7 @@ fn next_batch_f_an_idle_writer_still_arms_the_datagram_deadline() {
     let mut pair = CorePair::attached(config.clone(), config);
     // The carrier temporarily has no native capacity.
     for core in [&mut pair.a, &mut pair.b] {
-        core.set_pipe_channel(P0, None, 0, 0);
+        core.set_pipe_channel(P0, None, 1200, 0);
     }
     pair.pump();
     let deadline = pair.now + Duration::from_millis(1);
@@ -1456,7 +1448,15 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
     net.advance(zmux::__private::params::DEFAULT_MAX_ACK_DELAY_MS);
     net.step(usize::MAX);
 
-    let sent = |net: &MpNet<(), ()>, pipe| net.ends[B].pipe_info(pipe).unwrap().bytes_sent;
+    let sent = |net: &MpNet<(), ()>, pipe| {
+        net.ends[B]
+            .pipe_stats(pipe)
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .bytes_sent
+    };
     let after_primary = [sent(&net, P0), sent(&net, alternate)];
     assert!(
         after_primary
@@ -1474,7 +1474,17 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
     // The next redundant snapshot therefore covers a trailing reliable
     // ACK-only record on the other endpoint, even with no native traffic.
     let acknowledged = |net: &MpNet<(), ()>| {
-        pipes.map(|pipe| net.ends[A].pipe_info(pipe).unwrap().bytes_acked.unwrap())
+        pipes.map(|pipe| {
+            net.ends[A]
+                .pipe_stats(pipe)
+                .unwrap()
+                .send
+                .as_ref()
+                .unwrap()
+                .bytes_acked
+                .get()
+                .unwrap()
+        })
     };
     let premature = acknowledged(&net);
     net.advance(50);
@@ -1495,7 +1505,13 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
         "the late reliable ACK must change the prematurely sampled cut"
     );
 
-    let reliable_rx = net.ends[B].pipe_info(P0).unwrap().bytes_received;
+    let reliable_rx = net.ends[B]
+        .pipe_stats(P0)
+        .unwrap()
+        .receive
+        .as_ref()
+        .unwrap()
+        .bytes_received;
     let native = datagram_record(0, Flow::Session, b"native");
     net.ends[B].receive_channel_datagram(P0, &native[1..], net.now);
     assert_eq!(
@@ -1503,7 +1519,13 @@ fn bound_setup_waits_for_redundant_reliable_ack() {
         Some(Bytes::from_static(b"native")),
     );
     assert_eq!(
-        net.ends[B].pipe_info(P0).unwrap().bytes_received,
+        net.ends[B]
+            .pipe_stats(P0)
+            .unwrap()
+            .receive
+            .as_ref()
+            .unwrap()
+            .bytes_received,
         reliable_rx
     );
     assert_eq!(acknowledged(&net), settled);
@@ -1517,7 +1539,8 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
 
     // The native original holds one entry and 4 bytes while its copy is
     // planned: room for exactly one copy beside it.
-    for (packet_limit, byte_limit) in [(2, 512), (64, 8)] {
+    let pair = 2 * (4 + SessionCore::DATAGRAM_COSTS.0);
+    for (packet_limit, byte_limit) in [(2, 4096), (64, pair)] {
         let mut cfg = Config::multipath(PipeAuth {
             psk: Some(zmux::JoinSecret::new(*b"0123456789abcdef0123456789abcdef")),
             end_to_end: true,
@@ -1526,7 +1549,7 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
         cfg.enable_datagrams = true;
         cfg.scheduling.probation = None;
         cfg.security.epoch_policy = EpochPolicy::MANUAL;
-        cfg.datagram.send_queue = packet_limit;
+        cfg.datagram.send_queue = std::num::NonZeroUsize::new(packet_limit);
         cfg.datagram.send_bytes = std::num::NonZeroUsize::new(byte_limit).unwrap();
 
         let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
@@ -1576,8 +1599,8 @@ fn g4_a_native_replica_keeps_its_copy_queue_charge_until_completion() {
     }
 }
 
-/// One `datagram_send_bytes` bound for originals and the
-/// copies waiting for dispatch, not one each.
+/// One `datagram_send_bytes` bound for originals and copies. A copy waiting
+/// for dispatch gives way to an original, a submitted one does not.
 #[test]
 fn g4_originals_and_copies_share_the_send_byte_bound() {
     use std::num::NonZeroU8;
@@ -1591,7 +1614,8 @@ fn g4_originals_and_copies_share_the_send_byte_bound() {
     cfg.enable_datagrams = true;
     cfg.scheduling.probation = None;
     cfg.security.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram.send_bytes = std::num::NonZeroUsize::new(8).unwrap();
+    cfg.datagram.send_bytes =
+        std::num::NonZeroUsize::new(2 * (4 + SessionCore::DATAGRAM_COSTS.0)).unwrap();
 
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
@@ -1615,38 +1639,42 @@ fn g4_originals_and_copies_share_the_send_byte_bound() {
         copies: Some(DatagramCopyPolicy::Duplicate(NonZeroU8::new(2).unwrap())),
         ..Default::default()
     };
-    // An original submitted natively and its copy waiting for dispatch: 8
-    // bytes held, the whole bound.
+    let accepted = zmux::__private::session::NativeDatagramResult::Accepted;
+    let (mut originals, mut replicas) = (Vec::new(), Vec::new());
     core.try_send_datagram(Bytes::from_static(b"four"), options, true, net.now)
         .unwrap();
-    let mut originals = Vec::new();
     assert!(core.poll_channel(P0, &mut originals, net.now));
-    assert_eq!(originals.len(), 1);
-    assert_eq!(core.datagram_stats().replica_degradation.budget, 0);
-    // The copy's bytes count: a further original does not fit, and no
-    // queued original can make room for it.
+    assert!(core.poll_channel(alternate, &mut replicas, net.now));
+    assert_eq!((originals.len(), replicas.len()), (1, 1));
+    // Both natively submitted, they fill the bound until their outcome.
     assert_eq!(
         core.try_send_datagram(Bytes::from_static(b"five"), options, true, net.now),
         Err(zmux::__private::session::DatagramError::Dropped(
             zmux::__private::session::DatagramDrop::QueueOverflow
         ))
     );
-    // The copy dispatched natively still holds its bytes until its outcome.
-    let mut replicas = Vec::new();
-    assert!(core.poll_channel(alternate, &mut replicas, net.now));
-    assert_eq!(replicas.len(), 1);
     let original = originals.pop().unwrap().outcome;
-    core.channel_done(
-        P0,
-        original,
-        zmux::__private::session::NativeDatagramResult::Accepted,
-        net.now,
-    );
-    // 4 bytes free: an original fits, its copy (another 4) does not.
+    core.channel_done(P0, original, accepted, net.now);
+    // One entry is free: an original fits, its copy does not.
     core.try_send_datagram(Bytes::from_static(b"six!"), options, true, net.now)
         .unwrap();
     assert!(core.poll_channel(P0, &mut originals, net.now));
     assert_eq!(core.datagram_stats().replica_degradation.budget, 1);
+    let original = originals.pop().unwrap().outcome;
+    core.channel_done(P0, original, accepted, net.now);
+    let replica = replicas.pop().unwrap().outcome;
+    core.channel_done(alternate, replica, accepted, net.now);
+    // A submitted original and its waiting copy fill the bound too, but the
+    // copy makes room.
+    core.try_send_datagram(Bytes::from_static(b"more"), options, true, net.now)
+        .unwrap();
+    assert!(core.poll_channel(P0, &mut originals, net.now));
+    assert_eq!(core.datagram_stats().replica_degradation.budget, 1);
+    assert!(!core.datagram_queue_full());
+    core.try_send_datagram(Bytes::from_static(b"last"), options, true, net.now)
+        .unwrap();
+    assert_eq!(core.datagram_stats().replica_degradation.budget, 2);
+    assert_eq!(core.stats().datagrams.dropped_sending, 1);
 }
 
 /// A record-path original already written is no longer held: its copy
@@ -1710,7 +1738,7 @@ fn g4_copy_drops_count_copies_by_category() {
     cfg.enable_datagrams = true;
     cfg.scheduling.probation = None;
     cfg.security.epoch_policy = EpochPolicy::MANUAL;
-    cfg.datagram.copy_limit = NonZeroU8::new(3).unwrap();
+    cfg.datagram.copy_limit = NonZeroU8::new(3);
     let mut net = mp_net::MpNet::<(), ()>::new(cfg.clone(), cfg, ());
     for (end, locator) in [(mp_net::A, b"a"), (mp_net::B, b"b")] {
         net.ends[end].set_locator(locator).unwrap();
@@ -1726,10 +1754,10 @@ fn g4_copy_drops_count_copies_by_category() {
         .unwrap();
     let mut originals = Vec::new();
     assert!(core.poll_channel(P0, &mut originals, net.now));
-    let stats = core.stats();
-    assert_eq!(stats.datagram_copy_path_dropped, 2);
-    assert_eq!(stats.datagram_copy_budget_dropped, 0);
-    assert_eq!(stats.datagram_copy_independence_dropped, 0);
+    let datagrams = core.diagnostics().datagrams;
+    assert_eq!(datagrams.copies_skipped_for_path, 2);
+    assert_eq!(datagrams.copies_skipped_for_budget, 0);
+    assert_eq!(datagrams.copies_skipped_for_independence, 0);
 }
 
 /// A copy dispatched to a carrier that then refuses or
@@ -1786,9 +1814,15 @@ fn g4_a_dispatched_copy_the_carrier_refuses_is_a_path_drop() {
         let mut replicas = Vec::new();
         assert!(core.poll_channel(alternate, &mut replicas, net.now));
         assert_eq!(replicas.len(), 1);
-        assert_eq!(core.stats().datagram_copy_path_dropped, i as u64);
+        assert_eq!(
+            core.diagnostics().datagrams.copies_skipped_for_path,
+            i as u64
+        );
         let copy = replicas.pop().unwrap().outcome;
         core.channel_done(alternate, copy, result, net.now);
-        assert_eq!(core.stats().datagram_copy_path_dropped, i as u64 + 1);
+        assert_eq!(
+            core.diagnostics().datagrams.copies_skipped_for_path,
+            i as u64 + 1
+        );
     }
 }

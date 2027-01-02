@@ -8,9 +8,10 @@ use std::time::{Duration, Instant};
 use super::Queue;
 use bytes::Bytes;
 
-use super::datagram::{DatagramDrop, ResolvedDatagramOptions};
+use super::datagram::{DatagramDrop, ResolvedDatagramOptions, SendSlot};
 use super::recv_store::{ReceiveQueue, ReceiveStore};
 
+use super::pipes::OutState;
 use super::stream::{
     GoAwayFail, LocalReset, RecvPart, RecvState, SendOutcome, SendPart, SendState, Stream,
     StreamKey,
@@ -19,9 +20,9 @@ use super::streams::Stopped;
 use super::tp::TpValues;
 use super::{
     CoreEvent, DatagramError, DatagramSendOptions, OpenError, OutDatagram, PacketRepresentation,
-    SendPolicy, SessionCore, SessionError, StreamError, di, dir_of_index,
+    PipeError, PipeId, SendPolicy, SessionCore, SessionError, StreamError, di, dir_of_index,
 };
-use crate::proto::frame::{Dir, Priority};
+use crate::proto::frame::{DatagramPrefix, Dir, Priority};
 use crate::proto::meter::Count;
 use crate::proto::payload::{AppTlvs, GreaseTlv, WirePreamble};
 use crate::proto::{ApplicationErrorCode, VarInt, varint};
@@ -30,15 +31,9 @@ use crate::util::usize_sat;
 /// The preamble limit before the peer's parameters without remembered
 /// ones.
 const MIN_PREAMBLE_FLOOR: u64 = 1024;
-/// This endpoint's own limit on the preambles it sends.
-pub(super) const MAX_LOCAL_PREAMBLE: u64 = 4096;
 
-/// What a preamble leaves of the carrier record floor for the STREAM frame header and the
-/// record's own: the one margin of every language, so the
-/// bound is 8160.
-const PREAMBLE_MARGIN: usize = 32;
-
-/// Smallest per-stream window or send buffer.
+/// Smallest per-stream window or send buffer: with less, a write would
+/// wait before a whole record can be filled.
 const MIN_STREAM_WINDOW: u64 = 16 * 1024;
 
 /// A source range pinned for an application read or a relay. The
@@ -1194,6 +1189,11 @@ impl SessionCore {
         self.sync_holder(key);
         self.schedule(key);
         self.sync_credit(key);
+        if n > 0 && self.streams.send_flow().buffered == n as u64 {
+            // Without a usable pipe no acknowledgement follows that would
+            // check the floor.
+            self.floor_report();
+        }
     }
 
     /// Registers a writer that waits for room; it is woken once
@@ -1585,6 +1585,7 @@ impl SessionCore {
             written: false,
         });
         send.state = SendState::ResetSent;
+        self.prune_copies(key);
         self.drop_unsent(key, dropped);
         self.unschedule(key);
         self.schedule(key);
@@ -1623,6 +1624,7 @@ impl SessionCore {
         });
         let after = send.flight();
         send.state = SendState::ResetSent;
+        self.prune_copies(key);
         self.drop_unsent(key, unsent);
         self.flight_change(before, after);
         self.unschedule(key);
@@ -2057,6 +2059,7 @@ impl SessionCore {
         let fin =
             r.buf.is_empty() && r.cold().reset.is_none() && r.final_size == Some(r.read_offset);
         self.credit_consumed(n as u64);
+        self.tune_read(key, n as u64);
         self.streams.check_stream_credit(key);
         if fin {
             self.end_read(key);
@@ -2131,7 +2134,6 @@ impl SessionCore {
         else {
             return;
         };
-        self.end_tuning(key);
         self.credit_consumed(dropped);
         if stop_pending {
             self.streams.queue_ctrl(key);
@@ -2413,6 +2415,7 @@ impl SessionCore {
         }
         if s.local && s.id.is_none() && preamble {
             s.extra_mut().peer_priority = Some(priority);
+            self.check_opening_grant(key);
             return Ok(());
         }
         if !self.features.priority {
@@ -2454,7 +2457,7 @@ impl SessionCore {
         let limit = self.preamble_limit();
         // Room for the GREASE TLV of the first preamble: the test hook's,
         // or the largest random one (an 8-byte type and 8 bytes of value).
-        let grease = (!self.grease_tlv_used).then(|| {
+        let grease = self.first_grease.map(|_| {
             configured!(
                 None::<(u64, Vec<u8>)>,
                 self.config.test_hooks.grease_tlv.clone()
@@ -2488,15 +2491,13 @@ impl SessionCore {
 
     /// The largest preamble a local stream may send now: the peer's
     /// Maximum Preamble Size, or before its parameters the assumed set's
-    /// (remembered, or the 1024-byte floor every zmux endpoint advertises); at
-    /// most [`MAX_LOCAL_PREAMBLE`] and whole in one record of the carrier record floor, which
-    /// every pipe's records hold: a preamble that passes fits any pipe,
-    /// now or later.
+    /// (remembered, or 1024 bytes, which hold until they arrive); at most
+    /// [`Config::max_preamble`](super::Config::max_preamble), which is whole in one record
+    /// of the carrier record floor: a preamble that passes fits any pipe, now or later.
     pub(super) fn preamble_limit(&self) -> u64 {
         self.send_tp()
             .map_or(MIN_PREAMBLE_FLOOR, TpValues::preamble)
-            .min(MAX_LOCAL_PREAMBLE)
-            .min((super::RECORD_FLOOR - PREAMBLE_MARGIN) as u64)
+            .min(self.config.max_preamble)
     }
 
     /// The stream's preamble: the peer's for a peer stream, the one it was
@@ -2739,16 +2740,10 @@ impl SessionCore {
         };
         let may_evict = wait == crate::DatagramWait::MemoryOnly;
         if !may_evict {
-            let d = self.dgram();
-            if !self.packet_fits(None, 0, 0, len)
-                || (key.is_some() && !self.packet_fits(key, 0, 0, len))
-            {
-                return Err(DatagramError::Dropped(DatagramDrop::QueueOverflow));
-            }
-            if !self.packet_fits(None, d.held_send_items(), d.held_send_bytes(), len)
+            if !self.packet_fits(None, self.dgram().firm_charge(), len)
                 || key.is_some_and(|k| {
-                    let (items, bytes) = self.stream_send_charge(k);
-                    !self.packet_fits(key, items, bytes, len)
+                    let held = self.stream_send_charge(k);
+                    !self.packet_fits(key, held, len)
                 })
             {
                 self.dgram_mut().counters.byte_wait = true;
@@ -2843,15 +2838,36 @@ impl SessionCore {
             return Err(DatagramError::TooLarge { max });
         }
         self.check_datagram_admission(options, allowed)?;
+        self.check_datagram_size_now(None, options.require_native, len)
+            .map_err(|(now, reason)| self.refuse_datagram_size(now, reason))?;
         Ok(options)
     }
 
-    /// The largest DATAGRAM frame the peer negotiated: its frame and record
-    /// size parameters, whatever the current carriers' records.
-    fn peer_datagram_frame_limit(&self) -> Option<usize> {
-        let peer = self.peer_tp.as_ref()?;
-        let bytes = peer.max_datagram_frame_size().min(peer.max_record_size());
-        (bytes > 0).then(|| usize_sat(bytes))
+    /// Whether a path takes `len` bytes as it is, with the Sequence they would
+    /// get. Otherwise the largest payload that one takes at every width of the
+    /// Sequence, and why a larger one cannot leave.
+    fn check_datagram_size_now(
+        &self,
+        flow: Option<(u64, u64)>,
+        require_native: bool,
+        len: usize,
+    ) -> Result<(), (Option<usize>, DatagramDrop)> {
+        let (data, reason) = self.datagram_data_now(super::datagram::Media::of(require_native));
+        let prefix = self.next_datagram_prefix(flow);
+        let payload = |prefix: Option<usize>| data.and_then(|data| data.checked_sub(prefix?));
+        if payload(prefix.map(DatagramPrefix::encoded_len)).is_some_and(|max| len <= max) {
+            return Ok(());
+        }
+        Err((payload(prefix.map(DatagramPrefix::reserved_len)), reason))
+    }
+
+    fn refuse_datagram_size(&mut self, max: Option<usize>, reason: DatagramDrop) -> DatagramError {
+        if reason == DatagramDrop::NoNativePath {
+            return self.drop_datagram_admission(reason);
+        }
+        DatagramError::TooLarge {
+            max: max.unwrap_or(0),
+        }
     }
 
     pub(super) fn structural_datagram_frame_limit(&self) -> Option<usize> {
@@ -2991,12 +3007,10 @@ impl SessionCore {
             return Ok(PacketRepresentation::Capsule);
         }
         let fallback = policy == SendPolicy::PreferDatagram && !options.require_native;
-        // Capsule fallback follows the limit a DATAGRAM can actually be sent
-        // with (structural_datagram_frame_limit, as for try_send_datagram): the
-        // peer's frame size capped by the carriers' record limit (TLS), so
-        // a datagram the hop cannot carry becomes a capsule, not a drop.
+        // What a datagram can carry now on any path, so a packet the hop
+        // cannot carry becomes a capsule, not a drop.
         let frame = self
-            .peer_datagram_frame_limit()
+            .max_datagram_frame()
             .filter(|_| self.features.same_family);
         let Some(frame) = frame else {
             return if fallback && self.peer_tp.is_some() {
@@ -3007,21 +3021,24 @@ impl SessionCore {
         };
         self.check_datagram_sequence()?;
         let candidate = self.stream_datagram_candidate(key, context)?;
-        let max = self
-            .structural_datagram_frame_limit()
-            .map_or(frame, |path| path.min(frame));
-        let max = self.datagram_payload_limit(max, Some(candidate));
-        if max.is_none_or(|max| largest > max) {
+        if options.require_native && !self.features.carrier_datagrams {
+            return Err(self.drop_datagram_admission(DatagramDrop::NoNativePath));
+        }
+        let limit = self.datagram_payload_limit(frame, Some(candidate));
+        // Nothing above the limit fits a path.
+        let len = if limit.is_some_and(|limit| largest <= limit) {
+            largest
+        } else {
+            usize::MAX
+        };
+        let fits = self.check_datagram_size_now(Some(candidate), options.require_native, len);
+        if let Err((now, reason)) = fits {
             return if fallback {
                 Ok(PacketRepresentation::Capsule)
             } else {
-                Err(DatagramError::TooLarge {
-                    max: max.unwrap_or(0),
-                })
+                // `None` is below every size.
+                Err(self.refuse_datagram_size(now.min(limit), reason))
             };
-        }
-        if options.require_native && !self.features.carrier_datagrams {
-            return Err(self.drop_datagram_admission(DatagramDrop::NoNativePath));
         }
         let (stream_id, context) = candidate;
         Ok(PacketRepresentation::Datagram { stream_id, context })
@@ -3063,9 +3080,7 @@ impl SessionCore {
         if !allowed {
             return Err(self.drop_datagram_admission(DatagramDrop::Limiter));
         }
-        let data = self
-            .back_datagram(data, plan)
-            .inspect_err(|_| self.packet_refused())?;
+        let data = self.back_datagram(data, plan)?;
         self.pin_datagram_flow(Some(key), Some(candidate))?;
         self.evict_for_packet(Some(key), data.len());
         self.dispatch_funded(Some(candidate), data, options);
@@ -3247,7 +3262,7 @@ impl SessionCore {
                 self.dispatch_funded(grant.flow, data, grant.options);
                 return;
             }
-            self.count_datagram_drop(DatagramDrop::ClosedFlow, 1);
+            self.count_datagram_drop(DatagramDrop::FlowClosed, 1);
         }
         drop(grant);
         self.datagram_room_returned(was_full);
@@ -3259,6 +3274,7 @@ impl SessionCore {
         data: super::Chunk,
         options: ResolvedDatagramOptions,
     ) {
+        self.evict_copies(data.len());
         let packet = self.outgoing_datagram(flow, data, options);
         let turn = self.streams.next_send_turn();
         let dgram = self.dgram_mut();
@@ -3268,11 +3284,10 @@ impl SessionCore {
         self.channel_kick();
     }
 
-    /// Serves the head of send Flow `i`: the Flow moves to the end of the
-    /// rotation.
-    pub(super) fn take_send_datagram(&mut self, i: usize) -> Option<OutDatagram> {
+    /// Serves a queued datagram: its Flow moves to the end of the rotation.
+    pub(super) fn take_send_datagram(&mut self, slot: SendSlot) -> Option<OutDatagram> {
         let turn = self.streams.next_send_turn();
-        self.leave_send_queue(i, Some(turn), None)
+        self.leave_send_queue(slot, Some(turn), None)
     }
 
     /// Drops the head of send Flow `i` without serving it; the Flow keeps
@@ -3283,20 +3298,20 @@ impl SessionCore {
         i: usize,
         reason: crate::shaping::RuntimeReason,
     ) -> Option<OutDatagram> {
-        self.leave_send_queue(i, None, Some(reason))
+        self.leave_send_queue(SendSlot::head(i), None, Some(reason))
     }
 
     fn leave_send_queue(
         &mut self,
-        i: usize,
+        slot: SendSlot,
         turn: Option<u64>,
         reason: Option<crate::shaping::RuntimeReason>,
     ) -> Option<OutDatagram> {
         let was_full = self.datagram_queue_full();
         let d = self.dgram_mut();
         let o = match turn {
-            Some(turn) => d.send.take(i, turn),
-            None => d.send.remove(i),
+            Some(turn) => d.send.take(slot, turn),
+            None => d.send.remove(slot),
         }?;
         self.datagram_room_returned(was_full);
         self.send_datagram_left(o.tag, reason);
@@ -3319,25 +3334,26 @@ impl SessionCore {
         }
     }
 
-    /// Decides on the queued datagram `i`, about to leave the send queue
+    /// Decides on a queued datagram about to leave the send queue
     /// ([`super::DatagramConfig::queue_delay`]): `true` drops it, removed
     /// and counted.
-    pub(super) fn send_delay_drop(&mut self, i: usize) -> bool {
+    pub(super) fn send_delay_drop(&mut self, slot: SendSlot) -> bool {
         let (target, now) = (self.config.datagram.queue_delay, self.now);
         let d = self.dgram_mut();
-        if !d.send.delayed(i, now, target) {
+        if !d.send.delayed(slot, now, target) {
             return false;
         }
-        let _ = self.remove_send_datagram(i, crate::shaping::RuntimeReason::Cancelled);
+        let _ = self.leave_send_queue(slot, None, Some(crate::shaping::RuntimeReason::Cancelled));
         self.count_datagram_drop(DatagramDrop::Codel, 1);
+        self.discard_oversized_datagram_heads();
         true
     }
 
     /// Whether the datagram send queue is full (a waiting sender waits for
-    /// [`CoreEvent::DatagramsUnblocked`]): the bound admission applies,
-    /// over originals and extra copies together.
+    /// [`CoreEvent::DatagramsUnblocked`]): not even an empty datagram fits.
+    /// Copies waiting for dispatch do not count, because they give way.
     pub fn datagram_queue_full(&self) -> bool {
-        self.dgram().held_send_items() >= self.config.datagram.send_queue
+        !self.packet_fits(None, self.dgram().firm_charge(), 0)
     }
 
     /// Signals [`CoreEvent::DatagramsUnblocked`] once the send queue,
@@ -3378,7 +3394,7 @@ impl SessionCore {
     /// with the limiter's verdicts, emptying `datagrams`: those it allowed
     /// go to the application's queues (a stream that ended or was released
     /// meanwhile drops its own), the others are dropped and counted
-    /// (`datagrams_dropped_limit`). Returns the grants of the allowed ones
+    /// (`dropped_by_receive_limiter`). Returns the grants of the allowed ones
     /// the queues refused, for the driver to refund outside the lock.
     #[must_use = "the grants of refused datagrams are refunded"]
     pub fn admit_datagrams(&mut self, datagrams: &mut Vec<super::ReceivedDatagram>) -> u64 {
@@ -3478,7 +3494,6 @@ impl SessionCore {
             .ok_or(StreamError::ClosedLocally)?;
         let mut dropped = 0;
         let mut capacity = 0;
-        let mut refresh_expiry = false;
         let mut ready = false;
         if let Some(q) = s.as_mut() {
             while q
@@ -3493,7 +3508,6 @@ impl SessionCore {
                 d.stats.receive_drops.codel += 1;
 
                 capacity += head.data.backing_capacity();
-                refresh_expiry |= head.expires.is_some();
                 dropped += 1;
             }
             ready = !q.queue.is_empty();
@@ -3505,9 +3519,7 @@ impl SessionCore {
         if dropped > 0 {
             super::debit(&mut self.dgram_mut().stream_bytes, capacity);
             self.count_dropped(dropped);
-        }
-        if refresh_expiry {
-            self.refresh_stream_datagram_expiry(key);
+            self.settle_stream_datagram_expiry(key);
         }
         if ready {
             Ok(true)
@@ -3540,10 +3552,20 @@ impl SessionCore {
             packet.data.backing_capacity(),
         );
         self.meter.add(Count::DatagramReceived, len as u64);
-        if packet.expires.is_some() {
-            self.refresh_stream_datagram_expiry(key);
-        }
+        self.settle_stream_datagram_expiry(key);
         packet
+    }
+
+    /// The arrival order of the newest datagram the session received.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn newest_datagram(&self) -> u64 {
+        self.dgram().index.newest()
+    }
+
+    /// The arrival order of the oldest datagram queued on a stream.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn oldest_stream_datagram(&self, key: StreamKey) -> Option<u64> {
+        Some(self.streams.datagrams(key)?.queue.front()?.order)
     }
 
     #[cfg(all(feature = "tokio", not(loom)))]
@@ -3585,6 +3607,7 @@ impl SessionCore {
                 let chunk = loan.chunk(packet.data.bytes);
                 return Ok(Some(super::SpliceDatagram::Data {
                     context: packet.context,
+                    order: packet.order,
                     data: chunk,
                     remaining: packet
                         .expires
@@ -3605,6 +3628,7 @@ impl SessionCore {
         let packet = self.take_stream_datagram(key);
         Ok(Some(super::SpliceDatagram::Data {
             context: packet.context,
+            order: packet.order,
             data,
             remaining: packet
                 .expires
@@ -3628,10 +3652,7 @@ impl SessionCore {
         // payload. Fund its declared capacity before queueing the view.
         let mut data = data;
         if data.write.is_none() {
-            if data.len() > self.config.datagram.receive_bytes
-                || self.dgram().index.entries
-                    >= Self::descriptor_capacity(&self.config) / Self::RECV_METADATA as u64
-            {
+            if data.len() > self.config.datagram.receive_bytes {
                 return false;
             }
             let Some(root) = self.write_domain().and_then(|domain| {
@@ -3732,6 +3753,47 @@ impl SessionCore {
         let ticket = self.ping.answered + 1;
         self.ping.wanted = self.ping.wanted.max(ticket);
         Ok(ticket)
+    }
+
+    /// Measures the round trip of pipe `pipe` like [`SessionCore::ping`]: it
+    /// joins a `PIPE_PING` under way on the pipe, whoever asked for it, or
+    /// sends one. [`CoreEvent::PipePingAnswered`] tells when to ask
+    /// [`SessionCore::pipe_ping_rtt`] for the ticket returned.
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::SessionLost`] after the session ended,
+    /// [`PipeError::UnknownPipe`] for a pipe that is gone or whose sending
+    /// direction failed, and [`PipeError::WrongDirection`] for a pipe that
+    /// only receives.
+    pub fn ping_pipe(&mut self, pipe: PipeId) -> Result<u64, PipeError> {
+        if let Some(e) = self.lost() {
+            return Err(PipeError::SessionLost(e));
+        }
+        let now = self.now;
+        let multipath = self.mp.is_some();
+        let Some(a) = self.att_mut(pipe.0).filter(|a| !a.unattached()) else {
+            return Err(PipeError::UnknownPipe);
+        };
+        let Some(out) = a.out_mut() else {
+            return Err(PipeError::WrongDirection);
+        };
+        if out.state() == OutState::Failed {
+            return Err(PipeError::UnknownPipe);
+        }
+        if multipath {
+            return Ok(out.join_ping(now));
+        }
+        self.ping().map_err(PipeError::SessionLost)
+    }
+
+    /// The round trip of a [`SessionCore::ping_pipe`] ticket, once it is
+    /// answered.
+    pub fn pipe_ping_rtt(&self, pipe: PipeId, ticket: u64) -> Option<Duration> {
+        if self.mp.is_none() {
+            return self.ping_rtt(ticket);
+        }
+        self.out_ref(pipe.0)?.ping_rtt(ticket)
     }
 
     /// The RTT measured by the request of a [`SessionCore::ping`] ticket, once

@@ -96,6 +96,15 @@
 //! # }
 //! ```
 //!
+#![cfg_attr(
+    feature = "blocking",
+    doc = "[`blocking`] has the carriers of [`zmux::blocking`] sessions."
+)]
+#![cfg_attr(
+    not(feature = "blocking"),
+    doc = "The feature `blocking` adds the carriers of `zmux::blocking` sessions."
+)]
+//!
 //! TLS 1.3 early data is not used as carrier early data: tokio-rustls
 //! sends rejected early data again by itself, before zmux could wait for
 //! the server's new parameters, so a client never offers it and a server
@@ -115,6 +124,8 @@ use tokio_rustls::rustls::{self, ClientConfig, HandshakeKind, ServerConfig};
 use tokio_rustls::{TlsAcceptor, TlsConnector, TlsStream};
 use zmux::{CarrierCredential, CarrierInfo, Listener, PipeIo};
 
+#[cfg(feature = "blocking")]
+pub mod blocking;
 mod connection;
 
 pub use connection::{Input, TcpReset, TlsBinding, TlsConnection, Underlay, is_bound};
@@ -170,7 +181,9 @@ impl Facts {
         export: impl Fn(&str, &[u8], &mut [u8]) -> bool + Send + Sync + 'static,
     ) -> PipeIo {
         let state = zmux::TlsState::new(self.alpn.clone(), self.server_name);
-        let mut io = io.with_partial_reads().with_carrier(zmux::CarrierKind::Raw);
+        let mut io = io
+            .with_partial_reads()
+            .with_carrier(zmux::CarrierKind::ByteStream);
         if self.done {
             io = io.with_terminated_tls(move || Some(state.clone()));
         }
@@ -232,6 +245,8 @@ fn with_socket(io: PipeIo, socket: Option<&Socket>) -> PipeIo {
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct Options {
+    /// Runs before each built-in TCP connection attempt.
+    pub socket_setup: Option<zmux::TcpSetup>,
     /// The credential presented to a server's admission (none by default;
     /// [`Options::with_credential`]).
     pub credential: Option<Arc<dyn CarrierCredential>>,
@@ -244,6 +259,7 @@ pub struct Options {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            socket_setup: None,
             credential: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
         }
@@ -285,7 +301,7 @@ pub async fn dial(
     options: &Options,
 ) -> io::Result<PipeIo> {
     let dial = async {
-        let mut stream = handshake(addr, server_name, tls).await?;
+        let mut stream = handshake(addr, server_name, tls, options.socket_setup.as_ref()).await?;
         if let Some(credential) = &options.credential {
             let prefix = credential.prefix(&client_carrier_info(&stream, server_name))?;
             stream.write_all(&prefix).await?;
@@ -299,10 +315,11 @@ async fn handshake(
     addr: impl ToSocketAddrs,
     server_name: &str,
     tls: Arc<ClientConfig>,
+    setup: Option<&zmux::TcpSetup>,
 ) -> io::Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let name = ServerName::try_from(server_name.to_owned())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let tcp = zmux::__private::connect_tcp(addr).await?;
+    let tcp = zmux::__private::connect_tcp(addr, setup).await?;
     TlsConnector::from(tls).connect(name, tcp).await
 }
 
@@ -310,7 +327,7 @@ async fn handshake(
 /// from an intermediary the listener trusts to send the PROXY protocol
 /// ([`zmux::TrustedProxies::proxy_protocol`]) has its header read first
 /// ([`zmux::adapter::proxied_source`]), and the client it reports is the carrier's
-/// source; the connection takes its source slot, its handshake runs in a
+/// source; the connection takes its slot, its handshake runs in a
 /// task of its own within the listener's `handshake_timeout`, the
 /// listener's admission ([`zmux::ListenerConfig::admission`]) decides
 /// with its [`carrier_info`], and an accepted carrier goes to

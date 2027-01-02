@@ -12,6 +12,7 @@ use std::time::Duration;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
+use zmux::adapter::redirect::Origin;
 use zmux::control::{Candidate, CarrierCache, ControllerOptions, SessionController, SessionTarget};
 use zmux::{CarrierInfo, Config, Listener, ListenerConfig, Session};
 use zmux_http::Options;
@@ -97,8 +98,8 @@ async fn front(
 type Connecting =
     std::pin::Pin<Box<dyn Future<Output = std::io::Result<(TcpStream, CarrierInfo)>> + Send>>;
 
-fn connect(addr: std::net::SocketAddr) -> impl Fn() -> Connecting + Send + Sync + 'static {
-    move || Box::pin(async move { Ok((TcpStream::connect(addr).await?, CarrierInfo::new())) })
+fn connect(addr: std::net::SocketAddr) -> impl Fn(Origin) -> Connecting + Send + Sync + 'static {
+    move |_| Box::pin(async move { Ok((TcpStream::connect(addr).await?, CarrierInfo::new())) })
 }
 
 async fn echo(client: &Session, server: &Session) {
@@ -133,28 +134,28 @@ fn a_redirect_is_followed_with_the_uplink_repeated() {
         let options = Options::default().with_path("/old");
         let candidate = zmux_http::candidate(connect(addr), &addr.to_string(), &options);
         let cache = CarrierCache::default();
-        let (cs, ss) = within(async {
+        let (cs, ss) = within(Box::pin(async {
             tokio::join!(
                 cached_session(candidate, &cache, "http-redirect-first"),
                 listener.accept()
             )
-        })
+        }))
         .await;
         let (cs, ss) = (cs, ss.unwrap());
         assert_eq!(count.load(Ordering::SeqCst), 1);
         echo(&cs, &ss).await;
-        // The next candidate's target starts at /new through the cache.
+        // A new candidate visits the configured entry again.
         let next = zmux_http::candidate(connect(addr), &addr.to_string(), &options);
-        let (c2, s2) = within(async {
+        let (c2, s2) = within(Box::pin(async {
             tokio::join!(
                 cached_session(next, &cache, "http-redirect-second"),
                 listener.accept()
             )
-        })
+        }))
         .await;
-        assert_eq!(count.load(Ordering::SeqCst), 1);
+        assert_eq!(count.load(Ordering::SeqCst), 2);
         echo(&c2, &s2.unwrap()).await;
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         front.abort();
         serving.abort();
     });
@@ -265,7 +266,7 @@ fn a_repeated_request_has_the_metadata_of_its_connection() {
             .with_credential(seen.clone());
         for split in [false, true] {
             let made = AtomicUsize::new(0);
-            let connect = move || {
+            let connect = move |_| {
                 let n = made.fetch_add(1, Ordering::SeqCst);
                 async move {
                     let info = CarrierInfo::new().with_server_name(Some(&n.to_string()));
@@ -305,7 +306,7 @@ fn a_repeated_request_has_the_metadata_of_its_connection() {
                 &["0", "1"]
             };
             assert_eq!(seen.sorted(), requests, "split: {split}");
-            cs.close(zmux::VarInt::ZERO, b"").await;
+            let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         }
         front.abort();
         serving.abort();
@@ -400,10 +401,7 @@ async fn redirecting(
     (addr, listener, count, task)
 }
 
-/// An HTTP/2 carrier request follows a 307 as a further request of its
-/// connection, with its preface repeated, and the HTTP/2 connection's
-/// next carrier starts at the URL it led to; one to another host is
-/// refused.
+/// HTTP/2 repeats the preface on a same-origin 307 and refuses other hosts.
 #[test]
 fn http2_requests_follow_redirects_within_the_origin() {
     support::run(2, 90, || async {
@@ -441,7 +439,7 @@ fn http2_requests_follow_redirects_within_the_origin() {
         let (cs, ss) = (cs.unwrap(), ss.unwrap());
         assert_eq!(count.load(Ordering::SeqCst), 1);
         echo(&cs, &ss).await;
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
 
         let conn = within(zmux_http::Http2Connection::dial(
             &addr.to_string(),
@@ -507,7 +505,7 @@ fn exchange_requests_follow_redirects_per_request() {
         // Every request was redirected: the path is not remembered.
         let n = count.load(Ordering::SeqCst);
         assert!(n >= 3, "{n}");
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         server.abort();
 
         for (path, hops) in [

@@ -63,6 +63,15 @@
 //! - A client follows a redirect of the upgrade to the same host only
 //!   ([`Options::with_max_redirects`], [`RedirectError`]).
 //!
+#![cfg_attr(
+    feature = "blocking",
+    doc = "- [`blocking`] has the carriers of [`zmux::blocking`] sessions."
+)]
+#![cfg_attr(
+    not(feature = "blocking"),
+    doc = "- The feature `blocking` adds the carriers of `zmux::blocking` sessions."
+)]
+//!
 //! ```no_run
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let pipe = zmux_websocket::dial("ws://example.com/zmux", &Default::default()).await?;
@@ -91,11 +100,13 @@
 
 #![forbid(unsafe_code)]
 
+#[cfg(feature = "blocking")]
+pub mod blocking;
 #[cfg(feature = "hyper")]
 mod hyper_upgrade;
 #[cfg(feature = "hyper")]
 pub use hyper_upgrade::{RequestUpgrade, UpgradeFlush, UpgradedCarrier, accept_request};
-pub use zmux::adapter::redirect::{DEFAULT_MAX_REDIRECTS, RedirectError};
+pub use zmux::adapter::redirect::{DEFAULT_MAX_REDIRECTS, Origin, RedirectError};
 
 use std::io;
 use std::net::SocketAddr;
@@ -198,9 +209,7 @@ pub async fn dial(
     options: &Options,
 ) -> io::Result<PipeIo> {
     let request = request.into_client_request().map_err(io::Error::other)?;
-    bounded(options, dial_following(request, None, options))
-        .await
-        .map(|(io, _)| io)
+    bounded(options, dial_following(request, None, options)).await
 }
 
 /// A client dial within [`Options::timeout`].
@@ -237,23 +246,26 @@ impl From<Hop> for io::Error {
 }
 
 /// Dials `request` and follows its redirects, each over a new connection
-/// that `hop` makes, with the credential presented anew: the carrier and
-/// the URL it was upgraded at.
-async fn follow<F, Fut>(
-    request: ClientRequest,
-    options: &Options,
-    hop: F,
-) -> io::Result<(PipeIo, http::Uri)>
+/// that `hop` makes, with the credential presented anew.
+async fn follow<F, Fut, T>(request: ClientRequest, options: &Options, hop: F) -> io::Result<T>
 where
     F: Fn(ClientRequest) -> Fut,
-    Fut: Future<Output = Result<PipeIo, Hop>>,
+    Fut: Future<Output = Result<T, Hop>>,
 {
     let mut request = request;
+    let mut redirected: Option<(u16, String)> = None;
     let mut hops = 0;
     loop {
         match hop(copy(&request)).await {
-            Ok(io) => return Ok((io, request.uri().clone())),
-            Err(Hop::Failed(e)) => return Err(e),
+            Ok(io) => return Ok(io),
+            Err(Hop::Failed(e)) => {
+                return Err(match &redirected {
+                    Some((status, location)) => {
+                        zmux::adapter::redirect::connect_error(*status, location, e)
+                    }
+                    None => e,
+                });
+            }
             Err(Hop::Redirect(status, location)) => {
                 let next = zmux::adapter::redirect::check(
                     &request.uri().to_string(),
@@ -274,6 +286,7 @@ where
                 }
                 hops += 1;
                 request = retarget(&request, next)?;
+                redirected = Some((status, location.unwrap_or_default()));
             }
         }
     }
@@ -310,7 +323,7 @@ async fn dial_following(
     request: ClientRequest,
     tls: Option<&tokio_rustls::TlsConnector>,
     options: &Options,
-) -> io::Result<(PipeIo, http::Uri)> {
+) -> io::Result<PipeIo> {
     let tls = tls.cloned();
     let shared = Arc::new(options.clone());
     follow(request, options, move |r| {
@@ -320,21 +333,16 @@ async fn dial_following(
     .await
 }
 
-/// One upgrade request to its URL's host and port.
-async fn dial_once(
-    request: ClientRequest,
-    tls: Option<&tokio_rustls::TlsConnector>,
-    options: &Options,
-) -> Result<PipeIo, Hop> {
-    let uri = request.uri();
+/// Where `uri` is served: whether over TLS, its host and port.
+fn endpoint(uri: &http::Uri) -> io::Result<(bool, String, u16)> {
     let secure = match uri.scheme_str() {
         Some("wss") => true,
         Some("ws") => false,
         _ => {
-            return Err(Hop::Failed(io::Error::new(
+            return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
                 "not a ws:// or wss:// URL",
-            )));
+            ));
         }
     };
     let host = uri
@@ -345,23 +353,44 @@ async fn dial_once(
         .trim_end_matches(']')
         .to_owned();
     let port = uri.port_u16().unwrap_or(if secure { 443 } else { 80 });
+    Ok((secure, host, port))
+}
+
+/// A `wss://` URL without a TLS configuration.
+#[cfg(not(feature = "wss"))]
+fn no_tls() -> Hop {
+    Hop::Failed(io::Error::new(
+        io::ErrorKind::InvalidInput,
+        "a wss:// URL needs dial_tls or the wss feature",
+    ))
+}
+
+/// One upgrade request to its URL's host and port.
+async fn dial_once(
+    request: ClientRequest,
+    tls: Option<&tokio_rustls::TlsConnector>,
+    options: &Options,
+) -> Result<PipeIo, Hop> {
+    let (secure, host, port) = endpoint(request.uri())?;
     if !secure {
-        let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
+        let tcp =
+            zmux::__private::connect_tcp((host.as_str(), port), options.socket_setup.as_ref())
+                .await?;
         let _ = tcp.set_nodelay(true);
         return upgrade_over(tcp, request, options, &CarrierInfo::new()).await;
     }
     #[cfg(feature = "wss")]
-    let tls = tls.unwrap_or_else(|| default_tls_connector());
+    let tls = &tls
+        .cloned()
+        .unwrap_or_else(|| tokio_rustls::TlsConnector::from(default_tls_config()));
     #[cfg(not(feature = "wss"))]
     let Some(tls) = tls else {
-        return Err(Hop::Failed(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "a wss:// URL needs dial_tls or the wss feature",
-        )));
+        return Err(no_tls());
     };
     let name = ServerName::try_from(host.clone())
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
-    let tcp = zmux::__private::connect_tcp((host.as_str(), port)).await?;
+    let tcp =
+        zmux::__private::connect_tcp((host.as_str(), port), options.socket_setup.as_ref()).await?;
     let _ = tcp.set_nodelay(true);
     let peer = tcp.peer_addr().ok();
     let conn = TlsConnection::client(tls.connect(name, tcp).await?, &host);
@@ -437,27 +466,32 @@ where
     let (ws, response) =
         tokio_tungstenite::client_async_with_config(request, Input(io), Some(ws_config()))
             .await
-            .map_err(|e| match e {
-                // The server or an intermediary answered without upgrading.
-                tokio_tungstenite::tungstenite::Error::Http(r) => {
-                    let status = r.status().as_u16();
-                    if zmux::adapter::redirect::is_redirect(status) {
-                        let location = r
-                            .headers()
-                            .get(http::header::LOCATION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned);
-                        Hop::Redirect(status, location)
-                    } else {
-                        Hop::Failed(io::Error::new(
-                            io::ErrorKind::ConnectionRefused,
-                            format!("the server answered {}", r.status()),
-                        ))
-                    }
-                }
-                e => Hop::Failed(io::Error::other(e)),
-            })?;
+            .map_err(not_upgraded)?;
     Ok(underlay.apply(pipe(ws, negotiated(&response))))
+}
+
+/// What a failed client handshake is.
+fn not_upgraded(e: tokio_tungstenite::tungstenite::Error) -> Hop {
+    match e {
+        // The server or an intermediary answered without upgrading.
+        tokio_tungstenite::tungstenite::Error::Http(r) => {
+            let status = r.status().as_u16();
+            if zmux::adapter::redirect::is_redirect(status) {
+                let location = r
+                    .headers()
+                    .get(http::header::LOCATION)
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                Hop::Redirect(status, location)
+            } else {
+                Hop::Failed(io::Error::new(
+                    io::ErrorKind::ConnectionRefused,
+                    format!("the server answered {}", r.status()),
+                ))
+            }
+        }
+        e => Hop::Failed(io::Error::other(e)),
+    }
 }
 
 /// A carrier over a new WebSocket over TLS to a `wss://` `request`: TCP to
@@ -485,9 +519,7 @@ pub async fn dial_tls(
     options: &Options,
 ) -> io::Result<PipeIo> {
     let request = request.into_client_request().map_err(io::Error::other)?;
-    bounded(options, dial_following(request, Some(tls), options))
-        .await
-        .map(|(io, _)| io)
+    bounded(options, dial_following(request, Some(tls), options)).await
 }
 
 /// A TLS connector for `wss://` that trusts `roots`, with rustls's ring provider, its
@@ -500,11 +532,17 @@ pub async fn dial_tls(
 /// versions, which it does not.
 #[cfg(feature = "wss")]
 #[must_use]
+pub fn tls_connector(roots: rustls::RootCertStore) -> tokio_rustls::TlsConnector {
+    tokio_rustls::TlsConnector::from(tls_config(roots))
+}
+
+/// The configuration of [`tls_connector`].
+#[cfg(feature = "wss")]
 #[allow(
     deprecated,
     reason = "ring is the crate's TLS backend (no C toolchain); its provider lacks post-quantum groups, which rustls flags"
 )]
-pub fn tls_connector(roots: rustls::RootCertStore) -> tokio_rustls::TlsConnector {
+fn tls_config(roots: rustls::RootCertStore) -> Arc<rustls::ClientConfig> {
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -513,18 +551,20 @@ pub fn tls_connector(roots: rustls::RootCertStore) -> tokio_rustls::TlsConnector
     .with_root_certificates(roots)
     .with_no_client_auth();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
-    tokio_rustls::TlsConnector::from(Arc::new(config))
+    Arc::new(config)
 }
 
-/// The [`tls_connector`] of the Mozilla roots of webpki-roots, made once.
+/// The [`tls_config`] of the Mozilla roots of webpki-roots, made once.
 #[cfg(feature = "wss")]
-fn default_tls_connector() -> &'static tokio_rustls::TlsConnector {
-    static CONNECTOR: std::sync::OnceLock<tokio_rustls::TlsConnector> = std::sync::OnceLock::new();
-    CONNECTOR.get_or_init(|| {
-        tls_connector(rustls::RootCertStore {
-            roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+fn default_tls_config() -> Arc<rustls::ClientConfig> {
+    static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            tls_config(rustls::RootCertStore {
+                roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+            })
         })
-    })
+        .clone()
 }
 
 /// The request with the offered subprotocols unless it names its own, and
@@ -666,7 +706,7 @@ impl Upgraded {
 /// #     tls: tokio_rustls::TlsAcceptor) -> std::io::Result<()> {
 /// use zmux_websocket::Upgrade;
 ///
-/// // wss://: the source slot, TLS, then the upgrade.
+/// // wss://: the slot, TLS, then the upgrade.
 /// let (conn, peer) = tcp.accept().await?;
 /// let Some(entry) = listener.adapter().enter(peer, None) else {
 ///     return Ok(());
@@ -741,8 +781,7 @@ where
     if zmux::adapter::forwarded_early_data(fields()) {
         // Forwarded from TLS early data: no carrier is taken from it, and
         // the intermediary repeats it after its handshake.
-        io.write_all(b"HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-            .await?;
+        io.write_all(TOO_EARLY).await?;
         let _ = io.shutdown().await;
         return Ok((Upgrade::Ended, None));
     }
@@ -782,16 +821,7 @@ where
         _ => return Ok((Upgrade::Ended, None)),
     }
     let memory = entry.reserve_memory(WS_WORKSPACE)?;
-    let selected = upgrade
-        .protocol
-        .as_ref()
-        .map(|p| format!("{PROTOCOL_HEADER}: {p}\r\n"))
-        .unwrap_or_default();
-    let response = format!(
-        "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
-         Sec-WebSocket-Accept: {}\r\n{selected}\r\n",
-        upgrade.accept_key
-    );
+    let response = upgrade.response();
     let Some(flushed) = entry
         .upgrade_step(async {
             io.write_all(response.as_bytes()).await?;
@@ -822,10 +852,14 @@ where
 ///
 /// The write or shutdown error of `io`.
 pub async fn not_found<S: AsyncWrite + Unpin + ?Sized>(io: &mut S) -> io::Result<()> {
-    io.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
-        .await?;
+    io.write_all(NOT_FOUND).await?;
     io.shutdown().await
 }
+
+const NOT_FOUND: &[u8] =
+    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+const TOO_EARLY: &[u8] =
+    b"HTTP/1.1 425 Too Early\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
 
 /// Reads until the end of the request head: the bytes read, and the
 /// head's length once its end is among them within `limit` bytes (`None`
@@ -877,6 +911,22 @@ struct UpgradeRequest {
     accept_key: String,
 }
 
+impl UpgradeRequest {
+    /// The answer that upgrades.
+    fn response(&self) -> String {
+        let selected = self
+            .protocol
+            .as_ref()
+            .map(|p| format!("{PROTOCOL_HEADER}: {p}\r\n"))
+            .unwrap_or_default();
+        format!(
+            "HTTP/1.1 101 Switching Protocols\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n\
+             Sec-WebSocket-Accept: {}\r\n{selected}\r\n",
+            self.accept_key
+        )
+    }
+}
+
 /// The upgrade of `head` (a complete request head), when it is a
 /// WebSocket upgrade request offering a subprotocol `options` accepts.
 #[allow(
@@ -923,7 +973,7 @@ fn parse_upgrade(head: &[u8], options: &Options) -> Option<UpgradeRequest> {
 /// `handshake_timeout`), has the PROXY protocol header
 /// of an intermediary the listener trusts to send it read first
 /// ([`zmux::adapter::proxied_source`]: the client it reports is the source, a
-/// forwarding header field then applies on top), takes its source slot
+/// forwarding header field then applies on top), takes its slot
 /// ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)) and is upgraded by [`accept`], the listener's
 /// admission deciding. An upgraded carrier goes to
 /// [`Listener::handle_pipe`] (new sessions to [`Listener::accept`]), and
@@ -944,7 +994,7 @@ pub async fn serve(listener: Listener, tcp: TcpListener, options: Options) {
 
 /// Serves WebSocket upgrades over TLS (`wss://`) on a TCP listener until
 /// `listener` is closed, as [`serve`] does: the PROXY protocol header of a
-/// trusted intermediary is read and the source slot taken before the
+/// trusted intermediary is read and the slot taken before the
 /// handshake, the handshake and the upgrade run within the listener's
 /// `handshake_timeout`, and the admission decides with the connection's
 /// exporter, ALPN identifier and server name
@@ -1064,6 +1114,7 @@ async fn serve_over<C, S, SF>(
 /// ```
 #[derive(Debug, Clone)]
 pub struct Options {
+    socket_setup: Option<zmux::TcpSetup>,
     protocols: Vec<String>,
     no_subprotocol: bool,
     credential: Option<Arc<dyn CarrierCredential>>,
@@ -1106,11 +1157,19 @@ impl Options {
         Self {
             protocols: vec![id.into()],
             no_subprotocol: false,
+            socket_setup: None,
             credential: None,
             max_request_head: DEFAULT_MAX_REQUEST_HEAD,
             max_redirects: DEFAULT_MAX_REDIRECTS,
             timeout: zmux::adapter::DIAL_TIMEOUT,
         }
+    }
+
+    /// Runs before each built-in TCP connection attempt, including redirects.
+    #[must_use]
+    pub fn with_socket_setup(mut self, setup: zmux::TcpSetup) -> Self {
+        self.socket_setup = Some(setup);
+        self
     }
 
     /// With this bound on a client's dial, from the TCP connect to the
@@ -1138,10 +1197,13 @@ impl Options {
     }
 
     /// With this bound on a request head a server reads (default
-    /// [`DEFAULT_MAX_REQUEST_HEAD`], at least 1): a longer one is refused.
+    /// and 0: [`DEFAULT_MAX_REQUEST_HEAD`]): a longer one is refused.
     #[must_use]
     pub fn with_max_request_head(mut self, bytes: usize) -> Self {
-        self.max_request_head = bytes.max(1);
+        self.max_request_head = match bytes {
+            0 => DEFAULT_MAX_REQUEST_HEAD,
+            _ => bytes,
+        };
         self
     }
 
@@ -1344,7 +1406,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Writer<S> {
         messages: &mut [zmux::Chunk],
     ) -> Poll<io::Result<usize>> {
         while let Some(msg) = messages.get(self.started.0) {
-            ready!(Pin::new(&mut self.sink).poll_ready(cx)).map_err(ws_error)?;
+            // Answers to pings that wait for the carrier leave first: the
+            // library's buffer has room for one whole frame.
+            ready!(Pin::new(&mut self.sink).poll_flush(cx)).map_err(ws_error)?;
             // Shared with the sink; taken from `messages` once flushed.
             Pin::new(&mut self.sink)
                 .start_send(Message::Binary(msg.clone().into_bytes()))
@@ -1410,15 +1474,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ChunkWrite for Writer<S> {
 /// modes: a WebSocket to `url` (`ws://` or `wss://`, its target the
 /// endpoint's) over a connection that `connect` makes, plain TCP or TLS,
 /// with that connection's metadata, as [`dial_over`] takes them: the
-/// credential is given the metadata of the connection it goes out on. A
-/// redirect is followed when it keeps the scheme, host and port (the
-/// connection is `connect`'s), and later carriers start at the URL it led
-/// to; one that fails starts at `url` again.
+/// credential is given the metadata of the connection it goes out on. Each
+/// carrier starts at `url` and follows redirects as
+/// [`Options::with_max_redirects`] says. `connect` is given the [`Origin`] to
+/// connect to: that of `url`, or the `wss` one of the same host after a
+/// redirect to it; one that makes no TLS connections fails an unexpected
+/// secure origin with [`io::ErrorKind::Unsupported`].
 ///
 /// ```no_run
 /// # fn example(tls: tokio_rustls::TlsConnector,
 /// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) {
-/// let connect = move || {
+/// let connect = move |_| {
 ///     let (tls, name) = (tls.clone(), name.clone());
 ///     async move {
 ///         let tcp = tokio::net::TcpStream::connect("192.0.2.1:443").await?;
@@ -1435,7 +1501,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> ChunkWrite for Writer<S> {
 /// ```
 pub fn candidate<C, F, S>(connect: C, url: &str, options: &Options) -> zmux::control::Candidate
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(S, CarrierInfo)>> + Send + 'static,
     S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
@@ -1454,34 +1520,21 @@ where
             let (connect, target, options) = (connect.clone(), target.clone(), options.clone());
             async move {
                 let request = target
-                    .url()
+                    .base()
                     .into_client_request()
                     .map_err(io::Error::other)?;
-                let scheme = request.uri().scheme().cloned();
-                let dialed = follow(request, &options, |r| {
-                    let (connect, options, scheme) =
-                        (connect.clone(), options.clone(), scheme.clone());
+                follow(request, &options, |r| {
+                    let (connect, options) = (connect.clone(), options.clone());
                     async move {
-                        if r.uri().scheme() != scheme.as_ref() {
-                            return Err(Hop::Failed(
-                                RedirectError::new(
-                                    0,
-                                    r.uri().to_string(),
-                                    "another scheme over the same connection",
-                                )
-                                .into(),
-                            ));
-                        }
-                        let (io, info) = connect().await?;
+                        let origin = Origin::of(&r.uri().to_string()).ok_or_else(|| {
+                            let why = "not a ws:// or wss:// URL";
+                            io::Error::new(io::ErrorKind::InvalidInput, why)
+                        })?;
+                        let (io, info) = connect(origin).await?;
                         upgrade_over(io, r, &options, &info).await
                     }
                 })
-                .await;
-                match &dialed {
-                    Ok((_, last)) => target.redirected(&last.to_string()),
-                    Err(_) => target.reset(),
-                }
-                dialed.map(|(io, _)| io)
+                .await
             }
         }),
     )
@@ -1489,9 +1542,7 @@ where
 }
 
 /// A [`zmux::control::Candidate`] of [`zmux::CarrierKind::WebSocket`] over TLS to a
-/// `wss://` `url` ([`dial_tls`]): later carriers start at the URL
-/// redirects led the last one to, and one that fails starts at `url`
-/// again.
+/// `wss://` `url` ([`dial_tls`]). Each carrier starts at `url`.
 #[must_use]
 pub fn candidate_tls(
     url: &str,
@@ -1512,15 +1563,10 @@ pub fn candidate_tls(
             let (target, tls, options) = (target.clone(), tls.clone(), options.clone());
             async move {
                 let request = target
-                    .url()
+                    .base()
                     .into_client_request()
                     .map_err(io::Error::other)?;
-                let dialed = dial_following(request, Some(&tls), &options).await;
-                match &dialed {
-                    Ok((_, last)) => target.redirected(&last.to_string()),
-                    Err(_) => target.reset(),
-                }
-                dialed.map(|(io, _)| io)
+                dial_following(request, Some(&tls), &options).await
             }
         }),
     )
@@ -1549,6 +1595,51 @@ mod tests {
         assert_eq!(c.write_buffer_size, 0);
         assert!(c.max_write_buffer_size <= super::WS_MESSAGE + 14);
         assert!(c.max_write_buffer_size > super::WS_MESSAGE);
+    }
+
+    /// Pongs that wait for the carrier do not take the room of the next
+    /// message.
+    #[tokio::test]
+    async fn a_message_behind_waiting_pongs_is_no_error() {
+        use super::*;
+        use futures_util::FutureExt as _;
+
+        let (near, mut far) = tokio::io::duplex(64);
+        let ws = WebSocketStream::from_raw_socket(near, Role::Server, Some(ws_config())).await;
+        let (sink, stream) = ws.split();
+        let mut reader = Reader {
+            input: None,
+            stream,
+            _memory: None,
+        };
+        let mut writer = Writer {
+            sink,
+            started: (0, 0),
+            _memory: None,
+        };
+        // Masked pings of 50 bytes, the mask zero.
+        let mut ping = vec![0x89, 0x80 | 0x32, 0, 0, 0, 0];
+        ping.extend([9; 50]);
+        for _ in 0..3 {
+            far.write_all(&ping).await.unwrap();
+            assert!(reader.read(&mut [0; 8]).now_or_never().is_none());
+        }
+        let message = zmux::Chunk::from(vec![7; WS_MESSAGE - 1]);
+        let mut messages = [message];
+        let sending = async {
+            std::future::poll_fn(|cx| {
+                Pin::new(&mut writer).poll_write_message_batch(cx, &mut messages)
+            })
+            .await
+            .unwrap()
+        };
+        let reading = async {
+            let mut got = vec![0; 3 * 52 + 4 + WS_MESSAGE - 1];
+            far.read_exact(&mut got).await.unwrap();
+            assert_eq!(got.last(), Some(&7));
+        };
+        let (sent, ()) = tokio::join!(sending, reading);
+        assert_eq!(sent, WS_MESSAGE - 1);
     }
 
     fn offer(v: &[&str]) -> Vec<String> {

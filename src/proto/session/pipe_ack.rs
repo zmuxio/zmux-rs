@@ -10,8 +10,9 @@
 use std::time::{Duration, Instant};
 
 use super::SessionCore;
+use super::estimator::Receipt;
 use super::output::Records;
-use super::pipes::{AckSample, Attachment};
+use super::pipes::{AckSample, Attachment, OutPipe};
 use crate::proto::frame::{Frame, FrameType, PipeAck};
 use crate::proto::{DetailKey, Error};
 
@@ -25,19 +26,8 @@ pub(in crate::proto::session) const SAMPLE_ENTRIES: usize = 256;
 /// The fixed record of pipe acknowledgement.
 #[derive(Debug, Clone)]
 pub(crate) struct PipeAckState {
-    /// Our own `zmux_ack_threshold`: ack-eliciting bytes that make a
-    /// `PIPE_ACK` due at once.
-    pub(crate) threshold: u64,
-    /// Our own `zmux_max_ack_delay`.
-    pub(crate) local_mad: Duration,
-    /// The peer's `zmux_ack_threshold`: what it may leave unacknowledged
-    /// (the A term of the limiter's in-flight cap).
-    pub(crate) peer_threshold: u64,
-    /// The peer's `zmux_max_ack_delay`, the cap of the ACK Delay that RTT
-    /// samples subtract.
-    pub(crate) peer_mad: Duration,
     /// The threshold was reached: a `PIPE_ACK` goes with the next records.
-    due: bool,
+    pub(super) due: bool,
     /// The send-order ends of batches that carried an activity frame and
     /// wait for the `PIPE_ACK` that restarts the idle timer: the oldest and the newest (0: none). The
     /// ones between count as the newest, which can only make the timer restart later, never
@@ -47,28 +37,14 @@ pub(crate) struct PipeAckState {
 }
 
 impl SessionCore {
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn pipe_ack_unavailable(&self) -> bool {
-        if self.peer_tp.is_some() {
-            !self.features.pipe_ack && !self.features.multipath
-        } else {
-            let local = self.local_tp();
-            !local.pipe_ack && local.multipath.is_none()
-        }
-    }
-
     /// Starts pipe acknowledgement once the parameters put it in use;
     /// otherwise drops the sample state of what was sent before them.
     pub(super) fn pipe_ack_setup(&mut self) {
-        let Some(peer) = self.peer_tp.as_ref() else {
+        if self.peer_tp.is_none() {
             return;
-        };
+        }
         if self.features.pipe_ack {
             self.pipe_ack = Some(PipeAckState {
-                threshold: self.local_tp().ack_threshold(),
-                local_mad: Duration::from_millis(self.local_tp().max_ack_delay()),
-                peer_threshold: peer.ack_threshold(),
-                peer_mad: Duration::from_millis(peer.max_ack_delay()),
                 due: false,
                 activity_first: 0,
                 activity_last: 0,
@@ -142,31 +118,31 @@ impl SessionCore {
             self.rx_lane,
             len,
             eliciting,
-            pa.threshold,
-            pa.local_mad,
+            self.config.local_ack_threshold(),
+            self.config.local_ack_delay(),
             now,
         );
     }
 
     /// When the received ack-eliciting bytes must be acknowledged at the
     /// latest: our `zmux_max_ack_delay` after the first of them.
-    fn single_ack_deadline(&self, pa: &PipeAckState) -> Option<Instant> {
-        let p = self.atts.first()?.inp()?;
-        Some(p.unacked_since()? + pa.local_mad)
-    }
-
-    /// The acknowledgement deadline of pipe 0, which a shaping delay of the
-    /// record carrying the `PIPE_ACK` never passes (see
-    /// [`SessionCore::ack_release`]).
     pub(super) fn single_ack_release(&self) -> Option<Instant> {
-        self.single_ack_deadline(self.pipe_ack.as_ref()?)
+        self.pipe_ack.as_ref()?;
+        let p = self.atts.first()?.inp()?;
+        Some(p.unacked_since()? + self.config.local_ack_delay())
     }
 
     /// Whether a `PIPE_ACK` is due on pipe 0.
     pub(super) fn single_pipe_ack_due(&self, now: Instant) -> bool {
-        self.pipe_ack
-            .as_ref()
-            .is_some_and(|pa| pa.due || self.single_ack_deadline(pa).is_some_and(|t| now >= t))
+        self.pipe_ack.as_ref().is_some_and(|pa| {
+            pa.due
+                || self
+                    .atts
+                    .first()
+                    .and_then(Attachment::inp)
+                    .is_some_and(super::pipes::InPipe::snapshot_pending)
+                || self.single_ack_release().is_some_and(|t| now >= t)
+        })
     }
 
     /// The acknowledgement timer, while a `PIPE_ACK` is not due yet.
@@ -175,7 +151,7 @@ impl SessionCore {
         if pa.due || self.state >= super::State::Closing && !self.close_waiting() {
             return None;
         }
-        self.single_ack_deadline(pa).filter(|&t| t > self.now)
+        self.single_ack_release().filter(|&t| t > self.now)
     }
 
     /// Writes the `PIPE_ACK` of pipe 0 when it is due, or when the batch
@@ -188,28 +164,13 @@ impl SessionCore {
         let Some(p) = self.atts.first().and_then(Attachment::inp) else {
             return;
         };
-        if p.unacked() == 0 || !self.single_pipe_ack_due(now) && !self.credit_update_pending() {
+        if !p.snapshot_pending()
+            && (p.unacked() == 0 || !self.single_pipe_ack_due(now) && !self.credit_update_pending())
+        {
             return;
         }
         if p.lane_count() > 1 {
-            // Every lane in an entry of its own; unchanged ones may be
-            // omitted, except from the first snapshot and from one due more
-            // than a second after the last complete one.
-            let mut entries = Vec::new();
-            let complete =
-                super::ack::snapshot_of(&self.atts, &mut entries, p.complete_due(now), now);
-            if !Self::write_snapshot(&entries, self.ack_time(now), w, true) {
-                return;
-            }
-            if let Some(p) = self.atts.first_mut().and_then(Attachment::inp_mut) {
-                p.ack_sent(now);
-                if complete {
-                    p.complete_sent_at(now);
-                }
-            }
-            if let Some(pa) = &mut self.pipe_ack {
-                pa.due = false;
-            }
+            self.write_lane_snapshot(w, now);
             return;
         }
         let entry = p.ack_entry(PIPE, now);
@@ -234,9 +195,14 @@ impl SessionCore {
         now: Instant,
     ) -> Result<(), Error> {
         let ty = FrameType::PIPE_ACK.0;
-        let Some(peer_mad) = self.pipe_ack.as_ref().map(|pa| pa.peer_mad) else {
+        if self.pipe_ack.is_none() {
             return Ok(());
-        };
+        }
+        let peer_mad = self
+            .peer_tp
+            .as_ref()
+            .expect("pipe acknowledgement negotiated")
+            .ack_delay();
         for e in f.entries() {
             if e.pipe_id != PIPE {
                 return Err(
@@ -265,15 +231,25 @@ impl SessionCore {
             // from the cumulative acknowledgement point.
             let lanes = o.lanes().is_some();
             let (moved, cum) = o.ack_lane(e.lane, e.position, now);
+            let delay = Duration::from_micros(e.ack_delay.min(u64::MAX >> 2));
+            let receipt = Receipt::new(delay, peer_mad, f.ack_time());
+            if moved {
+                o.lane_arrival(e.lane, receipt, |_| true, now);
+            }
             if let Some(cum) = cum {
-                let delay = Duration::from_micros(e.ack_delay.min(u64::MAX >> 2));
-                let mut sample =
-                    o.sample_ack(cum, delay, peer_mad, true, false, |_| true, |_| true, now);
-                self.stamp_sample(&mut sample, f.ack_time(), delay);
+                let mut sample = o.sample_ack(cum, receipt, true, false, |_| true, |_| true, now);
+                self.stamp_sample(&mut sample);
+                if let Some(rtt) = &sample.rtt {
+                    self.note_rtt(PIPE, rtt, now);
+                }
                 self.single_pipe_acked(sample, now);
                 self.activity_acked(cum, now);
             }
             if lanes && moved {
+                if cum.is_none() {
+                    // It may free flight allowance all the same.
+                    self.refresh_limiter(PIPE, now);
+                }
                 if e.lane != 0 {
                     self.cancel_lane_open(super::PipeId(PIPE).lane(e.lane));
                 }
@@ -288,21 +264,15 @@ impl SessionCore {
     pub(super) fn single_ping_sample(&mut self, rtt: Duration, now: Instant) {
         if self.pipe_ack.is_none()
             || self.ping.latest.is_some()
-            || !self
-                .out_ref(PIPE)
-                .is_some_and(|o| !o.est().sampled && self.paced(o))
+            || self.out_ref(PIPE).is_none_or(|o| o.est().sampled)
         {
             return;
         }
         let p = self.pacing_params();
-        if let Some(o) = self.out_mut(PIPE) {
-            o.set_paced(true, now);
-            let in_flight = o.limiter_in_flight(now);
-            let deadline = o.limiter_parts().and_then(|(limiter, est)| {
-                limiter.ping_sample(now, rtt, est, &p);
-                limiter.refresh(now, in_flight, est, &p)
-            });
-            self.set_pacing_deadline(PIPE, deadline);
+        // A limiter that comes later takes the sample then.
+        if let Some((limiter, est)) = self.out_mut(PIPE).and_then(OutPipe::limiter_parts) {
+            limiter.ping_sample(now, rtt, est, &p);
+            self.refresh_limiter(PIPE, now);
         }
     }
 
@@ -348,18 +318,14 @@ impl SessionCore {
     /// to send is an application-limited moment.
     pub(super) fn single_pipe_bubble(&mut self) {
         let waiting = self.data_waiting();
+        if waiting && self.held_locally(PIPE, self.now) {
+            self.held_with_data(PIPE, self.now);
+        }
         let credit = !waiting && self.credit_holds(PIPE);
         if let Some(o) = self.out_mut(PIPE).filter(|o| o.is_writable()) {
             // Ending the opportunity while data waits (the limiter holding
             // the pipe, the batch full) makes the pipe the bottleneck.
             o.opportunity_ended(waiting, credit);
         }
-    }
-
-    // ---- accessors for the sender's consumers ----------------------------------
-
-    /// The state of pipe acknowledgement, while it is in use.
-    pub(crate) fn pipe_ack_state(&self) -> Option<&PipeAckState> {
-        self.pipe_ack.as_ref()
     }
 }

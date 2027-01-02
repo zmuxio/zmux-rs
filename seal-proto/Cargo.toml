@@ -1,8 +1,8 @@
 [package]
 name = "zmux-seal-proto"
-version = "1.4.15"
+version = "1.5.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "Sans-IO Establish handshake of the zmux secure carrier"
 repository = "https://github.com/zmuxio/zmux-rs"
@@ -17,7 +17,7 @@ test-vectors = ["zmux/test-hooks"]
 [dependencies]
 # The ML-DSA-44 of proofs (KeyAlg 3), on its portable code.
 libcrux-ml-dsa = { version = "=0.0.13", default-features = false, features = ["std", "mldsa44"] }
-zmux = { version = "1.4.15", path = "..", default-features = false, features = ["seal-chacha"] }
+zmux = { version = "1.5.0", path = "..", default-features = false, features = ["seal-chacha"] }
 
 [dev-dependencies]
 libcrux-sha3 = "=0.0.13"

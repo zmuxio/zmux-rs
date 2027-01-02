@@ -736,8 +736,8 @@ fn race_once(kind: Kind, race: Race, seed: u64) {
     if let Err(e) = wait.join() {
         std::panic::resume_unwind(e);
     }
-    local.close(VarInt::ZERO, b"");
-    peer.close(VarInt::ZERO, b"");
+    let _ = local.close(VarInt::ZERO, b"");
+    let _ = peer.close(VarInt::ZERO, b"");
     local.closing().unwrap();
     peer.closing().unwrap();
     drop((l_send, l_recv, p_send, p_recv, control));

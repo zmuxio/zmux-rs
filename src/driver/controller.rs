@@ -8,6 +8,8 @@ use std::time::{Duration, Instant};
 
 use tokio::sync::watch;
 
+#[cfg(all(test, feature = "tokio"))]
+mod admission_tests;
 mod affinity;
 mod claims;
 pub(super) mod domain;
@@ -25,12 +27,13 @@ use domain::{Demand, Domain, Owner};
 #[cfg(all(feature = "test-hooks", feature = "tokio"))]
 pub use domain::{DomainView, PermitProbe};
 pub use eligibility::{CandidateEligibility, CandidateQualification, EligibilityUpdate};
-pub use evidence::{QualityMeasurement, QualityReference};
+pub use evidence::StaleReference;
 pub use roles::QuotaRoles;
 
+use super::cache::{AttemptStart, StartKind};
 use super::capacity_change::{
     Attempt, AttemptCause, AttemptReason, CapacityChangeFor, ChangeAdmissionFor, ChangeError,
-    ChangeRequest, MemberSpec, RecoveryAdmission,
+    ChangeRequest, MemberSpec, RecoveryAdmission, Room, join_room,
 };
 use super::choice::{
     BootstrapError, Candidate, ChoiceSource, FeedbackSource, MemberFaults, score_order,
@@ -40,7 +43,7 @@ use super::handle::{WeakSession, capacity_changed};
 use crate::control::{CarrierCache, CarrierCacheConfig};
 use crate::{
     CandidateId, CapacitySnapshot, ClockDomain, Config, Directions, InvalidConfig, MemberId,
-    MemberSnapshot, Multipath, PathPreference, PipeId, RetryAdmission,
+    MemberSnapshot, Multipath, PathPreference, PipeId, QualityReference, RetryAdmission,
 };
 
 /// Candidate permitted to satisfy a quota.
@@ -113,11 +116,23 @@ pub struct GroupTarget {
 pub struct ReplaceIntent {
     /// Stable identity across target revisions.
     pub id: String,
-    /// Members to replace.
+    /// Members to replace. Intents naming the same member apply together.
     pub members: Vec<MemberId>,
     /// Minimum epoch of replacement Joins.
     pub min_epoch: u64,
-    /// Observations relied on by a quality-driven replacement.
+    /// Measurements of its members that a quality-driven replacement relies on
+    /// ([`Reading::reference`](crate::Reading::reference)). While one of them no
+    /// longer stands, the members it names are not replaced.
+    ///
+    /// For trouble in the receiving direction use
+    /// [`extra_delay`](crate::PipeReceive::extra_delay), or with quality
+    /// reports of the peer [`loss`](crate::PipeReceive::loss), or
+    /// [`peer_throughput`](crate::PipeReceive::peer_throughput) together with
+    /// a [`peer_limit`](crate::PipeReceive::peer_limit) of
+    /// [`SendLimit::None`](crate::SendLimit::None) or
+    /// [`SendLimit::Local`](crate::SendLimit::Local). A low
+    /// [`throughput`](crate::PipeReceive::throughput) alone proves nothing:
+    /// the peer may have had little to send.
     pub observations: Vec<QualityReference>,
     /// Candidates the replacement may not use while their exclusions are active.
     pub avoid: Vec<CandidateAvoidance>,
@@ -222,12 +237,12 @@ impl SessionTarget {
             }
         }
         let mut intents = HashSet::new();
-        let mut members = HashSet::new();
         for intent in &self.replace {
+            let mut members = HashSet::new();
             if intent
                 .observations
                 .iter()
-                .any(|input| !intent.members.contains(&input.member))
+                .any(|input| !intent.members.contains(&input.binding().member))
                 || intent.id.is_empty()
                 || intent.members.is_empty()
                 || intent
@@ -266,7 +281,9 @@ pub struct ControllerLimits {
     pub pending_owners: NonZeroUsize,
     /// Maximum number of attachments reserved for controller cleanup.
     pub cleanup_attachments: NonZeroUsize,
-    /// Maximum duration of a pending attempt and its reservation.
+    /// Maximum duration of a pending attempt and its reservation, its opener
+    /// included. A join still ends [`MAX_JOIN_TIMEOUT`](crate::MAX_JOIN_TIMEOUT)
+    /// after it began.
     pub attempt_timeout: Duration,
 }
 
@@ -329,8 +346,6 @@ pub enum ControllerError {
     Config(InvalidConfig),
     /// Bootstrap candidates failed.
     Bootstrap(BootstrapError),
-    /// Bootstrap could not start before the host's earliest candidate time.
-    DialAfter(Instant),
     /// This process already has a controller for that domain.
     DomainInUse,
     /// The domain cannot accept another pending owner.
@@ -343,7 +358,10 @@ pub enum ControllerError {
     AlreadyManaged,
     /// The expected handle is no longer the current binding.
     StaleBinding,
-    /// A relied-on quality observation is no longer valid.
+    /// A reference to a measurement is missing or no longer stands.
+    StaleReference(Box<StaleReference>),
+    /// The member was attributed under another registration of the candidate.
+    /// Read the members again before the next decision.
     StaleDecision,
     /// The current target is newer or has different content.
     Conflict {
@@ -377,6 +395,7 @@ impl std::error::Error for ControllerError {
             Self::Bootstrap(error) => Some(error),
             Self::Pipe(error) => Some(error),
             Self::Change(error) => Some(error),
+            Self::StaleReference(error) => Some(&**error),
             _ => None,
         }
     }
@@ -624,20 +643,20 @@ fn order_key(standby: bool, tier: u64, score: Option<f64>, index: usize) -> Orde
     )
 }
 
-/// The score part of the automatic upgrade gate: at least three settled
+/// The score part of the automatic upgrade gate: at least three recent successful
 /// handshakes and an upgrade score of at least `floor`, the incumbent's
 /// upgrade score times the upgrade ratio. Starts check pending retries
 /// through admission; the role swap, which starts nothing, checks them
 /// itself.
 fn upgrade_score_passes(score: &super::cache::CarrierRank, floor: f64) -> bool {
-    score.attempts >= 3 && score.reliability >= floor
+    score.upgrade_ready && score.reliability >= floor
 }
 
-/// Latest progress from the controller.
+/// Latest progress from the controller. The members and pipes of the session
+/// are in `Session::snapshot`.
 #[derive(Debug, Clone)]
 #[non_exhaustive]
 pub struct ControllerSnapshot {
-    evidence: Arc<[QualityReference]>,
     /// Session-local identity of the binding.
     pub generation: u64,
     /// Generation replaced by this binding, when installed by takeover.
@@ -646,10 +665,6 @@ pub struct ControllerSnapshot {
     pub revision: u64,
     /// Core capacity and coverage.
     pub capacity: CapacitySnapshot<()>,
-    /// Core member table.
-    pub members: Vec<MemberSnapshot>,
-    /// Per-attachment health and quality at the same owner observation as the member table.
-    pub paths: Vec<crate::PipeStats>,
     /// Deficits in deterministic group and quota order.
     pub deficits: Vec<QuotaDeficit>,
     /// Current outcome of each member named by a replacement intent.
@@ -658,9 +673,13 @@ pub struct ControllerSnapshot {
     pub attempts: Vec<crate::AttemptId>,
     /// The most recent terminal attempt observed by the controller.
     pub last_attempt: Option<crate::AttemptResult>,
-    /// Current blocked reason, if any.
+    /// Why the controller cannot start a pipe that it wants, `None` if
+    /// nothing stops it. After failed dials it is, for example,
+    /// [`ControllerBlock::Cooling`] or [`ControllerBlock::RecoveryWait`], and
+    /// `next_retry` tells until when.
     pub blocked: Option<ControllerBlock>,
-    /// Earliest time-based eligibility change.
+    /// When a start that only waits for its time may be made, the earliest of
+    /// the candidates; `None` while none waits for one.
     pub next_retry: Option<Instant>,
     /// Actual opener calls retaining a shared host work slot.
     pub host_calls_in_flight: usize,
@@ -686,6 +705,13 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// Whether `member` has `candidate`.
+fn attributed(members: &[MemberSnapshot], member: MemberId, candidate: &CandidateId) -> bool {
+    members
+        .iter()
+        .any(|m| m.id == member && m.candidate.as_ref() == Some(candidate))
+}
+
 /// A binding's host start inputs: the candidates' `DialAfter` times and
 /// the direction degradation.
 #[derive(Clone, Default)]
@@ -707,23 +733,22 @@ impl DialSchedule {
 
     /// Resolves the degradation for one planning pass on the session's
     /// current evidence.
-    fn resolve_degradation(
+    fn resolve_degradation<D: Driver>(
         &self,
-        session: crate::SessionId,
+        session: &Session<D>,
+        control: u64,
         capacity: CapacitySnapshot<()>,
-        (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
+        members: &[MemberSnapshot],
         now: Instant,
     ) {
-        let current = |candidate: &CandidateId, reference: &QualityReference| {
-            reference.valid(session, capacity, members, stats, now)
-                && members
-                    .iter()
-                    .any(|m| m.id == reference.member && m.candidate.as_ref() == Some(candidate))
-        };
+        let state = session.shared().lock();
         lock(&self.1).resolve(&eligibility::Evidence {
             now,
             scope: (capacity.policy_revision, capacity.auth_generation),
-            current: &current,
+            current: &|candidate, reference| {
+                attributed(members, reference.binding().member, candidate)
+                    && state.reference_stands(control, reference, now)
+            },
         });
     }
 
@@ -748,8 +773,6 @@ impl DialSchedule {
         DialGate {
             schedule: self.clone(),
             candidate: candidate.clone(),
-            recovery_cutoff: None,
-            recovery_stagger: None,
             degradation: Directions::NONE,
         }
     }
@@ -768,8 +791,6 @@ impl DialSchedule {
 pub(super) struct DialGate {
     schedule: DialSchedule,
     candidate: CandidateId,
-    recovery_cutoff: Option<Instant>,
-    recovery_stagger: Option<Instant>,
     /// The directions an ordinary start through this gate needs, whose
     /// degradation holds it.
     degradation: Directions,
@@ -780,25 +801,6 @@ impl DialGate {
         self.schedule.blocked(&self.candidate, now)
     }
 
-    /// The latest recovery start that still leaves a full attempt before a
-    /// suspended session's grace expires. It caps the shared cadence wait.
-    pub(super) const fn recovery_cutoff(&self) -> Option<Instant> {
-        self.recovery_cutoff
-    }
-
-    /// What a start through this gate is, for its suppression count.
-    pub(super) const fn start_kind(&self, recovery: bool) -> super::cache::StartKind {
-        super::cache::StartKind::of(recovery, self.recovery_cutoff, self.recovery_stagger)
-    }
-
-    /// Sets a recovery start's cutoff and its race stagger, the time it
-    /// may start after the previous recovery start.
-    const fn with_recovery(mut self, cutoff: Option<Instant>, stagger: Option<Instant>) -> Self {
-        self.recovery_cutoff = cutoff;
-        self.recovery_stagger = stagger;
-        self
-    }
-
     /// Sets the directions an ordinary start through this gate needs.
     pub(super) const fn with_degradation(mut self, directions: Directions) -> Self {
         self.degradation = directions;
@@ -807,8 +809,8 @@ impl DialGate {
 
     /// When the degradation of a needed direction ends, while it holds an
     /// ordinary start; hard recovery only ranks by it.
-    pub(super) fn degraded(&self, recovery: bool, now: Instant) -> Option<Instant> {
-        if recovery {
+    pub(super) fn degraded(&self, start: StartKind, now: Instant) -> Option<Instant> {
+        if matches!(start, StartKind::Recovery { .. }) {
             return None;
         }
         self.schedule
@@ -907,10 +909,7 @@ impl<D: Driver> SessionController<D> {
         if !options.upgrade_ratio.is_finite() || options.upgrade_ratio <= 1.0 {
             return Err(ControllerError::Invalid("invalid upgrade ratio"));
         }
-        if options.domain.is_empty()
-            || options.limits.attempt_timeout.is_zero()
-            || options.limits.attempt_timeout > crate::proto::session::MAX_JOIN_TIMEOUT
-        {
+        if options.domain.is_empty() || options.limits.attempt_timeout.is_zero() {
             return Err(ControllerError::Invalid("invalid domain or limits"));
         }
         let mut by_id = BTreeMap::new();
@@ -1019,11 +1018,6 @@ impl<D: Driver> SessionController<D> {
             result = self.0.source.race_bootstrap(&config,target.credential.clone(), &owner, &mut trials) => result,
         };
         let Some((index, session, sequence)) = established else {
-            if trials.results.is_empty()
-                && let Some(next) = self.0.source.next_dial_after()
-            {
-                return Err(ControllerError::DialAfter(next));
-            }
             return Err(ControllerError::Bootstrap(trials));
         };
         let candidate = self.0.candidate(index);
@@ -1130,7 +1124,7 @@ impl<D: Driver> SessionController<D> {
             owner
         };
 
-        let (generation, capacity, members, paths) = session.command(|state| {
+        let (generation, capacity, members) = session.command(|state| {
             // One table for the whole binding decision.
             let table = self.0.source.registry();
             if state.core.error().is_some() {
@@ -1138,12 +1132,9 @@ impl<D: Driver> SessionController<D> {
             }
             let capacity = state.capacity();
             let members = state.core.members();
-            if target
-                .replace
-                .iter()
-                .any(|intent| !intent.observations.is_empty())
-            {
-                return Err(ControllerError::StaleDecision);
+            // No reference can be of a binding that is not there yet.
+            if let Some(stale) = target.stale_observation(|_| false) {
+                return Err(ControllerError::StaleReference(stale));
             }
             let changes = &mut state.control.get_or_insert_default().changes;
             if let Some(old) = previous {
@@ -1170,7 +1161,7 @@ impl<D: Driver> SessionController<D> {
                     return Err(ControllerError::Invalid("live candidate identity changed"));
                 }
             }
-            self.0.check_envelope(&target, capacity)?;
+            self.0.check_quotas(&target, capacity)?;
             let changes = &mut state.control.as_mut().expect("prepared control").changes;
             let generation = changes
                 .generation
@@ -1232,27 +1223,18 @@ impl<D: Driver> SessionController<D> {
                 predecessor: previous.map(|old| old.generation),
             });
             state.notify_capacity_change();
-            Ok((generation, capacity, members, state.control_paths()))
+            Ok((generation, capacity, members))
         })?;
         self.0.bindings.send_modify(|count| *count += 1);
         let predecessor = previous.map(|old| old.generation);
         let (domain_openers, domain_cleanup) = self.0.domain.usage();
         let (host_calls_in_flight, cleanup_in_flight) = owner.usage();
         let snapshot = ControllerSnapshot {
-            evidence: evidence::capture(
-                session.id(),
-                (generation, target.revision),
-                capacity,
-                &members,
-                &paths,
-            ),
             generation,
             predecessor,
             revision: target.revision,
             capacity,
             replacements: replacement_states(&target, &members, capacity, &BTreeSet::new()),
-            members,
-            paths,
             deficits: Vec::new(),
             attempts: Vec::new(),
             last_attempt: None,
@@ -1299,9 +1281,13 @@ impl<D: Driver> SessionController<D> {
     /// network change. A key names the experience namespace (score,
     /// cooldown, retry cadence, history) used for the future decisions of
     /// every session this controller serves; it is not the candidate's
-    /// identity. Members and attempts keep the key they were started or
+    /// identity. Members keep the key they were started or
     /// bound with, and their feedback is charged to it; the recovery demand
-    /// of each bound session moves to the new keys. The update is atomic.
+    /// of each bound session moves to the new keys. Every attempt in progress
+    /// under a replaced key ends and begins again under the new key at once,
+    /// one that [`CarrierCache::network_changed`] let start as well, which a
+    /// later call lets go on: keep a candidate's key while the address it is
+    /// dialed from stays the same. The update is atomic.
     ///
     /// # Errors
     ///
@@ -1518,12 +1504,10 @@ impl<D: Driver> SessionControl<D> {
             if !state.controller_current((self.0.generation, revision)) {
                 return Err(ControllerError::StaleBinding);
             }
-            self.0
-                .controller
-                .check_envelope(&target, state.capacity())?;
-            if !target.accepts_evidence(state, self.0.generation, revision) {
+            self.0.controller.check_quotas(&target, state.capacity())?;
+            if let Err(stale) = target.check_observations(state, self.0.generation) {
                 self.0.suppress_stale(&target, &state.core.members());
-                return Err(ControllerError::StaleDecision);
+                return Err(ControllerError::StaleReference(stale));
             }
             self.0.owner.enqueue()?;
             state
@@ -1582,9 +1566,9 @@ impl<D: Driver> SessionControl<D> {
     /// once the change ended (for a member that has the candidate, a change
     /// of this controller that is going to drain it does not count);
     /// [`ControllerError::StaleDecision`] for a member that got the candidate
-    /// under a different registration;
-    /// [`ControllerError::Invalid`] for any other claim that does not hold
-    /// (see [`MemberClaim`]); [`ControllerError::StaleBinding`] or
+    /// under a different registration; [`ControllerError::Invalid`] for any
+    /// other claim that does not hold (see [`MemberClaim`]);
+    /// [`ControllerError::StaleBinding`] or
     /// [`ControllerError::Closed`] as for any change.
     pub fn claim(&self, claim: &MemberClaim) -> Result<(), ControllerError> {
         let controller = &self.0.controller;
@@ -1699,8 +1683,9 @@ impl<D: Driver> SessionControl<D> {
     /// [`ControllerError::Invalid`] for an unregistered candidate, a
     /// direction other than one the candidate serves or a duplicate entry;
     /// [`ControllerError::EligibilityOrder`] for a late update;
-    /// [`ControllerError::StaleDecision`] for evidence that is not current
-    /// evidence of its candidate; [`ControllerError::StaleBinding`] or
+    /// [`ControllerError::StaleReference`] for a reference that is missing, no
+    /// longer stands or is of another candidate or direction;
+    /// [`ControllerError::StaleBinding`] or
     /// [`ControllerError::Closed`] as for any change.
     pub fn update_eligibility(&self, update: EligibilityUpdate) -> Result<(), ControllerError> {
         let session = self.0.session.upgrade().ok_or(ControllerError::Closed)?;
@@ -1712,23 +1697,14 @@ impl<D: Driver> SessionControl<D> {
             if *controller.closed.borrow() || state.core.error().is_some() {
                 return Err(ControllerError::Closed);
             }
-            let (members, paths, capacity) = (
-                state.core.members(),
-                state.control_paths(),
-                state.capacity(),
-            );
-            let id = state.session_id();
-            let now = state.now();
-            let current = |candidate: &CandidateId, reference: &QualityReference| {
-                reference.valid(id, capacity, &members, &paths, now)
-                    && members.iter().any(|m| {
-                        m.id == reference.member && m.candidate.as_ref() == Some(candidate)
-                    })
-            };
+            let (members, capacity, now) = (state.core.members(), state.capacity(), state.now());
             let evidence = eligibility::Evidence {
                 now,
                 scope: (capacity.policy_revision, capacity.auth_generation),
-                current: &current,
+                current: &|candidate, reference| {
+                    attributed(&members, reference.binding().member, candidate)
+                        && state.reference_stands(self.0.generation, reference, now)
+                },
             };
             lock(&self.0.dial_after.1).apply(
                 update,
@@ -1801,6 +1777,10 @@ pub(super) struct RecoveryDemand {
 }
 
 impl RecoveryDemand {
+    pub(super) fn performance_window(&self) -> Duration {
+        self.cache.performance_window()
+    }
+
     fn new<D: Driver>(
         controller: &Controller<D>,
         table: &[Arc<Candidate<D>>],
@@ -1868,6 +1848,11 @@ impl RecoveryDemand {
         self.held = wanted;
     }
 
+    /// The cache whose waits a change of network ends.
+    pub(super) fn cache(&self) -> &CarrierCache {
+        &self.cache
+    }
+
     fn withdraw(&self, key: &super::cache::Key) {
         self.cache.recovery_demand(key, false);
         self.starts.hold_recovery(key, false);
@@ -1890,6 +1875,9 @@ struct CandidateSelection {
     moves: Option<affinity::Move>,
     retry: Option<(Instant, ControllerBlock)>,
     suppressed: Vec<BlockedStart>,
+    /// When the first recovery wait ends, whatever else holds its start:
+    /// a blocked start counts from then on.
+    due: Option<Instant>,
     /// The start is due but for one of these members, which has to settle.
     unsettled: Vec<MemberId>,
 }
@@ -1921,12 +1909,12 @@ struct BlockedStart {
 }
 
 impl<D: Driver> Controller<D> {
-    fn check_envelope(
+    fn check_quotas(
         &self,
         target: &SessionTarget,
         capacity: CapacitySnapshot<()>,
     ) -> Result<(), ControllerError> {
-        let mut remaining = capacity.protocol_envelope;
+        let mut remaining = capacity.limits.attachment_limit();
         for quota in target.groups.iter().flat_map(|group| &group.quotas) {
             let slots = quota
                 .candidates
@@ -1938,7 +1926,9 @@ impl<D: Driver> Controller<D> {
                 .count
                 .checked_mul(slots)
                 .and_then(|n| remaining.checked_sub(n))
-                .ok_or(ControllerError::Invalid("quota exceeds protocol envelope"))?;
+                .ok_or(ControllerError::Invalid(
+                    "quotas exceed the attachment limit",
+                ))?;
         }
         Ok(())
     }
@@ -2045,7 +2035,7 @@ impl<D: Driver> Controller<D> {
         need: Directions,
         recovery: bool,
         at: Instant,
-        (anchors, avoided): (&BTreeSet<usize>, &BTreeMap<&CandidateId, Option<Instant>>),
+        (anchors, limits): (&BTreeSet<usize>, &StartLimits<'_>),
     ) -> CandidateSelection {
         let mut selection = CandidateSelection::default();
         let policy = session.membership().session_policy();
@@ -2054,9 +2044,11 @@ impl<D: Driver> Controller<D> {
             .capacity()
             .peer_retry_at
             .filter(|&end| at < end);
-        let cutoff = recovery
-            .then(|| recovery_cutoff(session, self.timeout))
-            .flatten();
+        let start = if recovery {
+            recovery_start(session, None)
+        } else {
+            StartKind::Ordinary
+        };
         let mut ranked: Vec<_> = eligible
             .iter()
             .filter_map(|path| {
@@ -2088,10 +2080,9 @@ impl<D: Driver> Controller<D> {
         ranked.sort_unstable_by_key(|&(rank, ..)| rank);
         for (_, index, expected, degraded) in ranked {
             let candidate = &*self.candidate(index);
-            let recovery_due = !recovery
-                || self
-                    .cache
-                    .recovery_due(candidate.key(), candidate, at, cutoff);
+            let recovery_due = self
+                .cache
+                .recovery_due(candidate.key(), candidate, at, start);
             // Gate 4 for an ordinary start counts the degradation as
             // cooling, its end one of the timed gates.
             let host = super::cache::HostGates {
@@ -2099,16 +2090,26 @@ impl<D: Driver> Controller<D> {
                 refusal,
                 dial_after: schedule.blocked(self.id(index), at),
             };
-            let avoided_until = avoided.get(self.id(index));
+            let avoided_until = limits.avoided.get(self.id(index));
             let admission = if !policy.allows_candidate(self.id(index), expected) {
                 Err(RetryAdmission::Unauthorized)
             } else if avoided_until.is_some() {
                 Err(RetryAdmission::CandidateAvoided)
             } else {
                 self.cache
-                    .candidate_admission(candidate.key(), candidate, recovery, cutoff, host)
+                    .candidate_admission(candidate.key(), candidate, start, host)
             };
             match admission {
+                Ok(_)
+                    if limits
+                        .room
+                        .is_some_and(|room| candidate.layout.len() > room) =>
+                {
+                    selection.suppressed.push(BlockedStart {
+                        index,
+                        reason: RetryAdmission::Capacity,
+                    });
+                }
                 Ok(_) => {
                     selection.dial = Some(index);
                     break;
@@ -2118,7 +2119,7 @@ impl<D: Driver> Controller<D> {
                     // that fails.
                     let next = self
                         .cache
-                        .next_candidate_retry(candidate.key(), candidate, recovery, cutoff)
+                        .next_candidate_retry(candidate.key(), candidate, start, at)
                         .max(host.dial_after)
                         .max(host.degraded)
                         .max(host.refusal)
@@ -2130,7 +2131,9 @@ impl<D: Driver> Controller<D> {
                             ControllerBlock::from_admission(reason),
                         );
                     }
-                    if recovery_due {
+                    if recovery_due.is_some() {
+                        selection.due = earliest(selection.due, recovery_due);
+                    } else {
                         selection.suppressed.push(BlockedStart { index, reason });
                     }
                 }
@@ -2176,7 +2179,7 @@ impl<D: Driver> Controller<D> {
             quota.directions,
             false,
             at,
-            (&BTreeSet::new(), &BTreeMap::new()),
+            (&BTreeSet::new(), &StartLimits::default()),
         );
         if !is_settled(member) {
             if selection.dial.is_some() {
@@ -2209,7 +2212,7 @@ impl<D: Driver> Controller<D> {
             directions,
             false,
             at,
-            (&BTreeSet::new(), &BTreeMap::new()),
+            (&BTreeSet::new(), &StartLimits::default()),
         );
         if selection.dial.is_some() {
             return (selection, None);
@@ -2250,7 +2253,7 @@ impl<D: Driver> Controller<D> {
         (schedule, session): (&DialSchedule, &Session<D>),
         rule: &MemberQuota,
         at: Instant,
-        avoided: &BTreeMap<&CandidateId, Option<Instant>>,
+        limits: &StartLimits<'_>,
     ) -> CandidateSelection {
         if rule.affinity.is_none() {
             return self.choose(
@@ -2259,14 +2262,14 @@ impl<D: Driver> Controller<D> {
                 rule.directions,
                 false,
                 at,
-                (&BTreeSet::new(), avoided),
+                (&BTreeSet::new(), limits),
             );
         }
-        if avoided.is_empty() {
-            return self.affine_start(anchor, (schedule, session), rule, at);
+        if limits.avoided.is_empty() {
+            return self.affine_start(anchor, (schedule, session), rule, at, limits);
         }
-        let (filtered, mut suppressed) = self.replacement_quota(session, rule, avoided);
-        let mut selection = self.affine_start(anchor, (schedule, session), &filtered, at);
+        let (filtered, mut suppressed) = self.replacement_quota(session, rule, &limits.avoided);
+        let mut selection = self.affine_start(anchor, (schedule, session), &filtered, at, limits);
         if let Some(dial) = selection.dial {
             // Avoided candidates ranked after the starter were not due.
             let rank = |index| self.ordinary_rank(schedule, index, rule, at);
@@ -2285,7 +2288,7 @@ impl<D: Driver> Controller<D> {
                     rule.directions,
                     false,
                     at,
-                    (&BTreeSet::new(), avoided),
+                    (&BTreeSet::new(), limits),
                 );
                 if let Some((due, reason)) = result.retry {
                     note_retry(&mut selection.retry, due, reason);
@@ -2333,6 +2336,7 @@ impl<D: Driver> Controller<D> {
         (schedule, session): (&DialSchedule, &Session<D>),
         rule: &MemberQuota,
         at: Instant,
+        limits: &StartLimits<'_>,
     ) -> CandidateSelection {
         let none = BTreeSet::new();
         let Some(path) = anchor.and_then(|id| rule.candidates.iter().find(|p| p.id == *id)) else {
@@ -2342,7 +2346,7 @@ impl<D: Driver> Controller<D> {
                 rule.directions,
                 false,
                 at,
-                (&none, &BTreeMap::new()),
+                (&none, limits),
             );
         };
         let (selection, unavailable) =
@@ -2362,7 +2366,7 @@ impl<D: Driver> Controller<D> {
             rule.directions,
             false,
             at,
-            (&none, &BTreeMap::new()),
+            (&none, limits),
         );
         next.moves = next.dial.map(|_| affinity::Move::Failover(blocker));
         next.suppressed.extend(selection.suppressed);
@@ -2372,9 +2376,8 @@ impl<D: Driver> Controller<D> {
         next
     }
 
-    /// The return candidate of a quota with affinity: the first candidate
-    /// ranked before the anchor that passes the score gate, and the first
-    /// that also passes the hold and is available.
+    /// Prefer the highest-ranked ready return. Otherwise the first hold
+    /// or admission deadline to clear wins, breaking ties by rank.
     fn return_target(
         &self,
         (schedule, session): (&DialSchedule, &Session<D>),
@@ -2414,19 +2417,35 @@ impl<D: Driver> Controller<D> {
             }
             let candidate = self.candidate(index);
             let since = self.cache.fault_since(candidate.key(), &candidate);
-            let eligible = affinity::return_eligible_at(since, hold);
-            if out.candidate.is_none() {
-                out.candidate = Some(index);
-                out.eligible_at = eligible;
+            let hold_end = affinity::return_eligible_at(since, hold);
+            if since.is_some() && hold_end.is_none() {
+                continue;
             }
-            if (since.is_none() || eligible.is_some_and(|due| at >= due))
-                && self
-                    .affinity_probe(schedule, session, path, rule.directions, at)
-                    .1
-                    .is_none()
+            let (selection, blocker) =
+                self.affinity_probe(schedule, session, path, rule.directions, at);
+            if matches!(
+                blocker,
+                Some(
+                    RetryAdmission::Coverage
+                        | RetryAdmission::Unauthorized
+                        | RetryAdmission::ClaimOnly
+                )
+            ) {
+                continue;
+            }
+            let eligible = hold_end.max(selection.retry.map(|(due, _)| due));
+            if selection.dial.is_some() && eligible.is_none_or(|due| due <= at) {
+                return ReturnTarget {
+                    candidate: Some(index),
+                    eligible_at: eligible,
+                    ready: Some(path.clone()),
+                };
+            }
+            if let Some(due) = eligible.filter(|&due| due > at)
+                && out.eligible_at.is_none_or(|old| due < old)
             {
-                out.ready = Some(path.clone());
-                break;
+                out.candidate = Some(index);
+                out.eligible_at = Some(due);
             }
         }
         out
@@ -2449,6 +2468,11 @@ impl<D: Driver> Controller<D> {
         let Some(path) = anchor.and_then(|id| rule.candidates.iter().find(|p| p.id == *id)) else {
             return none();
         };
+        let (anchor_start, unavailable) =
+            self.affinity_probe(schedule, session, path, rule.directions, at);
+        if unavailable.is_some() {
+            return (anchor_start, None);
+        }
         let (on_anchor, mixed): (Vec<&MemberSnapshot>, Vec<_>) = matched
             .iter()
             .filter(|m| !is_held(m))
@@ -2538,6 +2562,16 @@ impl<'a> QuotaMatching<'a> {
                 std::iter::repeat_n(i, quota.count.min(members.len().saturating_add(1)))
             })
             .collect();
+        Self::match_slots(controller, quotas, slots, members, excluded)
+    }
+
+    fn match_slots<D: Driver>(
+        controller: &Controller<D>,
+        quotas: Vec<(&'a GroupTarget, &'a MemberQuota)>,
+        slots: Vec<usize>,
+        members: &[MemberSnapshot],
+        excluded: &BTreeSet<MemberId>,
+    ) -> Self {
         // Kept members first, then serving ones, then registration order.
         let mut order: Vec<_> =
             members
@@ -2708,10 +2742,40 @@ fn augment(
 
 pub(crate) const CONTROLLER_STAGGER: Duration = Duration::from_millis(250);
 
+#[derive(Default)]
+struct StartLimits<'a> {
+    avoided: BTreeMap<&'a CandidateId, Option<Instant>>,
+    room: Option<usize>,
+}
+
+impl<'a> StartLimits<'a> {
+    fn new(intents: &[&'a ReplaceIntent], at: Instant, room: usize) -> Self {
+        let mut limits = Self {
+            room: Some(room),
+            ..Self::default()
+        };
+        for avoid in intents.iter().flat_map(|intent| &intent.avoid) {
+            if avoid.until.is_none_or(|until| at < until) {
+                limits
+                    .avoided
+                    .entry(&avoid.candidate)
+                    .and_modify(|end| *end = end.zip(avoid.until).map(|(a, b)| a.max(b)))
+                    .or_insert(avoid.until);
+            }
+        }
+        limits
+    }
+}
+
+struct QuotaChoice<'a> {
+    quota: usize,
+    intents: &'a [&'a ReplaceIntent],
+    drain: Vec<MemberId>,
+}
+
 struct ReplacementPlan<'a> {
     retiring: BTreeSet<MemberId>,
-    avoided: BTreeMap<&'a CandidateId, Option<Instant>>,
-    epoch: u64,
+    intents: BTreeMap<MemberId, Vec<&'a ReplaceIntent>>,
     next: Option<Instant>,
     stale: bool,
 }
@@ -2721,14 +2785,12 @@ impl<'a> ReplacementPlan<'a> {
         binding: &Binding<D>,
         session: &Session<D>,
         target: &'a SessionTarget,
-        (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
-        (capacity, at): (CapacitySnapshot<()>, Instant),
+        members: &[MemberSnapshot],
+        at: Instant,
     ) -> Self {
-        let mut epoch = 0;
-        let mut stale = false;
+        let mut stale = BTreeSet::new();
         let mut next = None;
-        let mut avoided = BTreeMap::new();
-        let mut retiring = BTreeSet::new();
+        let mut intents = BTreeMap::new();
         let serving = |id: MemberId| {
             members.iter().any(|m| {
                 m.id == id && !m.draining && (m.covered != Directions::NONE || !m.held.is_empty())
@@ -2738,13 +2800,16 @@ impl<'a> ReplacementPlan<'a> {
             if !intent.members.iter().any(|&id| serving(id)) {
                 continue;
             }
-            if !intent
-                .observations
-                .iter()
-                .filter(|input| serving(input.member))
-                .all(|input| input.valid(session.id(), capacity, members, stats, at))
-            {
-                stale = true;
+            let supported = {
+                let session = session.shared().lock();
+                intent
+                    .observations
+                    .iter()
+                    .filter(|input| serving(input.binding().member))
+                    .all(|input| session.reference_stands(binding.generation, input, at))
+            };
+            if !supported {
+                stale.extend(intent.members.iter().copied());
                 session.command(|state| {
                     if state.controller_current((binding.generation, target.revision)) {
                         binding.suppress_stale(target, members);
@@ -2755,32 +2820,117 @@ impl<'a> ReplacementPlan<'a> {
             for input in intent
                 .observations
                 .iter()
-                .filter(|input| serving(input.member))
+                .filter(|input| serving(input.binding().member))
             {
-                next = earliest(next, input.valid_until());
+                next = earliest(next, Some(input.valid_until()));
             }
             for &member in intent.members.iter().filter(|&&id| serving(id)) {
-                retiring.insert(member);
-                epoch = epoch.max(intent.min_epoch);
+                intents.entry(member).or_insert_with(Vec::new).push(intent);
             }
-            for avoid in &intent.avoid {
-                if avoid.until.is_none_or(|until| at < until) {
-                    avoided
-                        .entry(&avoid.candidate)
-                        .and_modify(|end: &mut Option<Instant>| {
-                            *end = end.zip(avoid.until).map(|(a, b)| a.max(b));
-                        })
-                        .or_insert(avoid.until);
+        }
+        // No other intent can retire a member on stale evidence.
+        intents.retain(|member, _| !stale.contains(member));
+        Self {
+            retiring: intents.keys().copied().collect(),
+            intents,
+            next,
+            stale: !stale.is_empty(),
+        }
+    }
+
+    fn min_epoch(intents: &[&ReplaceIntent]) -> u64 {
+        intents
+            .iter()
+            .map(|intent| intent.min_epoch)
+            .max()
+            .unwrap_or(0)
+    }
+
+    /// Match retiring members to compatible vacancies first. A migration
+    /// may also change the candidates, so assign any unmatched retirements
+    /// to the remaining vacancies in target order. Only the rest are growth.
+    fn choices<D: Driver>(
+        &self,
+        controller: &Controller<D>,
+        slots: &QuotaMatching<'_>,
+        members: &[MemberSnapshot],
+        surplus: &[MemberId],
+    ) -> Vec<QuotaChoice<'_>> {
+        let free: Vec<_> = slots
+            .quota_slots
+            .iter()
+            .zip(&slots.members)
+            .filter_map(|(&quota, member)| member.is_none().then_some(quota))
+            .collect();
+        let mut choices: Vec<QuotaChoice<'_>> = Vec::new();
+        let mut assigned = vec![false; free.len()];
+        if !self.retiring.is_empty() && !free.is_empty() {
+            let retiring: Vec<_> = surplus
+                .iter()
+                .filter(|id| self.retiring.contains(id))
+                .filter_map(|id| members.iter().find(|m| m.id == *id).cloned())
+                .collect();
+            let matched = QuotaMatching::match_slots(
+                controller,
+                slots.quotas.clone(),
+                free.clone(),
+                &retiring,
+                &BTreeSet::new(),
+            );
+            let mut owners = vec![None; retiring.len()];
+            for (slot, member) in matched.members.into_iter().enumerate() {
+                if let Some(index) = member {
+                    owners[index] = Some(slot);
+                    assigned[slot] = true;
+                }
+            }
+            let mut next = 0;
+            for (member, slot) in retiring.iter().zip(owners) {
+                let slot = if let Some(slot) = slot {
+                    slot
+                } else {
+                    while next < free.len() && assigned[next] {
+                        next += 1;
+                    }
+                    if next == free.len() {
+                        continue;
+                    }
+                    assigned[next] = true;
+                    next
+                };
+                let quota = free[slot];
+                let intents = self.intents[&member.id].as_slice();
+                if let Some(choice) = choices
+                    .iter_mut()
+                    .find(|c| c.quota == quota && c.intents == intents)
+                {
+                    choice.drain.push(member.id);
+                } else {
+                    choices.push(QuotaChoice {
+                        quota,
+                        intents,
+                        drain: vec![member.id],
+                    });
                 }
             }
         }
-        Self {
-            retiring,
-            avoided,
-            epoch,
-            next,
-            stale,
+        let mut last = None;
+        for (quota, used) in free.into_iter().zip(assigned) {
+            if !used && last != Some(quota) {
+                let drain = if self.retiring.is_empty() {
+                    surplus.to_vec()
+                } else {
+                    Vec::new()
+                };
+                choices.push(QuotaChoice {
+                    quota,
+                    intents: &[],
+                    drain,
+                });
+                last = Some(quota);
+            }
         }
+        choices
     }
 }
 
@@ -2790,6 +2940,8 @@ struct Plan {
     /// The start: candidate, cause and, for an ordinary start, the
     /// directions whose degradation holds it.
     dial: Option<(usize, AttemptCause, Directions)>,
+    /// A recovery start that need not wait for the stagger.
+    beside: Option<usize>,
     /// The group and quota of a start that moves the quota off its anchor:
     /// recorded once the start is made.
     moves: Option<(String, String, affinity::Move)>,
@@ -2801,6 +2953,8 @@ struct Plan {
     replace_limit: usize,
     epoch: u64,
     next: Option<Instant>,
+    /// See [`CandidateSelection::due`].
+    due: Option<Instant>,
     /// The timed gate behind `next`, when one is.
     retry: Option<ControllerBlock>,
     blocked: Option<ControllerBlock>,
@@ -2881,6 +3035,7 @@ impl Plan {
     /// suppressions, retry and block reach the plan.
     fn consider(&mut self, selection: CandidateSelection) -> Option<usize> {
         self.unsettled.extend(selection.unsettled);
+        self.due = earliest(self.due, selection.due);
         if selection.dial.is_some() {
             self.suppressed.extend(selection.suppressed);
             return selection.dial;
@@ -2889,6 +3044,7 @@ impl Plan {
             .suppressed
             .iter()
             .any(|s| s.reason == RetryAdmission::AlreadyInFlight)
+            && !self.maintenance_without_room()
         {
             self.blocked = Some(ControllerBlock::InFlight);
         }
@@ -2896,11 +3052,19 @@ impl Plan {
         if let Some((at, reason)) = selection.retry
             && self.next.is_none_or(|next| at <= next)
         {
+            // A fallback without room is blocked on capacity. The anchor's
+            // earlier retry still wakes the owner to reconsider both.
+            if self.blocked.is_none() || self.blocked == self.retry {
+                self.blocked = Some(reason);
+            }
             self.next = Some(at);
             self.retry = Some(reason);
-            self.blocked = Some(reason);
         }
         selection.dial
+    }
+
+    fn maintenance_without_room(&self) -> bool {
+        self.deficit.is_empty() && self.blocked == Some(ControllerBlock::NoJoinCapacity)
     }
 
     fn waits_for_domain(&self) -> bool {
@@ -2912,7 +3076,11 @@ impl Plan {
                     | ControllerBlock::Cleanup
                     | ControllerBlock::QueueFull
             )
-        )
+        ) || self.maintenance_without_room()
+            && self
+                .suppressed
+                .iter()
+                .any(|s| s.reason == RetryAdmission::AlreadyInFlight)
     }
 
     fn no_candidate(&self) -> ControllerBlock {
@@ -2922,6 +3090,12 @@ impl Plan {
             .any(|start| start.reason == RetryAdmission::CandidateAvoided)
         {
             ControllerBlock::CandidateAvoided
+        } else if self
+            .suppressed
+            .iter()
+            .any(|start| start.reason == RetryAdmission::Capacity)
+        {
+            ControllerBlock::Capacity
         } else if let Some(retry) = self.retry {
             retry
         } else if self
@@ -2975,12 +3149,21 @@ impl Plan {
                         candidate.key(),
                         &candidate,
                         &opportunity,
-                        super::cache::StartKind::Ordinary,
+                        StartKind::Ordinary,
                         ControllerBlock::InFlight,
                     );
                 }
             }
         });
+    }
+
+    /// Plans the start of a candidate for the missing directions.
+    fn recover<D: Driver>(&mut self, controller: &Controller<D>, index: usize, need: Directions) {
+        let expected = controller.member_spec(index).expected();
+        self.dial = Some((index, AttemptCause::Recovery, Directions::NONE));
+        self.blocked = None;
+        self.needed = need.difference(need.difference(expected));
+        self.epoch = 0;
     }
 
     fn count_due_starts<D: Driver>(
@@ -2994,12 +3177,9 @@ impl Plan {
             return;
         }
         let recovery = if self.needed == Directions::NONE {
-            super::cache::StartKind::Ordinary
+            StartKind::Ordinary
         } else {
-            super::cache::StartKind::Recovery {
-                cutoff: recovery_cutoff(session, binding.controller.timeout),
-                stagger,
-            }
+            recovery_start(session, stagger)
         };
         session.command(|state| {
             if state.controller_current((binding.generation, revision)) {
@@ -3020,7 +3200,7 @@ impl Plan {
         session: &Session<D>,
         revision: u64,
         slots: &QuotaMatching<'_>,
-        (members, stats): (&[MemberSnapshot], &[crate::PipeStats]),
+        members: &[MemberSnapshot],
         (excluded, next): (&mut BTreeSet<MemberId>, &mut Option<Instant>),
         at: Instant,
     ) {
@@ -3051,12 +3231,12 @@ impl Plan {
                     if member.kept {
                         continue;
                     }
-                    let age = stats
+                    let age = member
+                        .pipes
                         .iter()
-                        .filter(|s| member.pipes.contains(&s.pipe))
-                        .map(|s| s.attached_for)
-                        .max()
-                        .unwrap_or_default();
+                        .filter_map(|&pipe| state.core.pipe_started_at(pipe))
+                        .min()
+                        .map_or(Duration::ZERO, |start| at.saturating_duration_since(start));
                     if state.core.member_rotation_due(member.id)
                         || rotation.max_age.is_some_and(|limit| age >= limit)
                     {
@@ -3155,60 +3335,108 @@ impl Plan {
         surplus.into_iter().map(|(.., id)| id).collect()
     }
 
+    fn match_retirements<'a, D: Driver>(
+        binding: &Binding<D>,
+        session: &Session<D>,
+        target: &'a SessionTarget,
+        observed: &SessionObservation,
+        (at, need): (Instant, Directions),
+        retiring: &BTreeSet<MemberId>,
+        next: &mut Option<Instant>,
+    ) -> (QuotaMatching<'a>, Vec<MemberId>) {
+        let controller = &binding.controller;
+        let (members, host_change) = (&observed.members, observed.host_change);
+        let mut excluded = retiring.clone();
+        let mut slots = QuotaMatching::match_target(controller, target, members, &excluded);
+        Self::mark_rotation(
+            binding,
+            session,
+            target.revision,
+            &slots,
+            members,
+            (&mut excluded, next),
+            at,
+        );
+        // Which members stay is the host's to say until its change ends: only
+        // the intents retire one meanwhile. The end wakes the planner.
+        if host_change {
+            excluded.clone_from(retiring);
+        }
+        // A full target can drain surplus without Join room. Keep the original
+        // matches until that drain frees the slot for an overdue rotation.
+        let surplus = |slots: &QuotaMatching, excluded| {
+            Self::surplus(
+                controller,
+                target,
+                slots,
+                (members, host_change),
+                (retiring, excluded),
+            )
+        };
+
+        if excluded != *retiring {
+            if need == Directions::NONE
+                && retiring.is_empty()
+                && members.len() > slots.members.len()
+                && slots.members.iter().all(Option::is_some)
+            {
+                let drain = surplus(&slots, retiring);
+                if !drain.is_empty() {
+                    return (slots, drain);
+                }
+            }
+            slots = QuotaMatching::match_target(controller, target, members, &excluded);
+        }
+        let drain = if need == Directions::NONE {
+            surplus(&slots, &excluded)
+        } else {
+            Vec::new()
+        };
+        (slots, drain)
+    }
+
     fn new<D: Driver>(
         binding: &Binding<D>,
         session: &Session<D>,
         target: &SessionTarget,
         observed: &SessionObservation,
         (at, need): (Instant, Directions),
-        (launched, last_pool): (&BTreeSet<usize>, Option<&str>),
+        (recovery, last_pool): (&Recovery<D>, Option<&str>),
     ) -> Self {
         let SessionObservation {
             capacity,
             ref members,
-            paths: ref stats,
             host_change,
         } = *observed;
         let controller = &binding.controller;
         let schedule = &binding.dial_after;
-        schedule.resolve_degradation(session.id(), capacity, (members, stats), at);
-        let ReplacementPlan {
-            retiring,
-            avoided,
-            epoch,
-            mut next,
-            stale,
-        } = ReplacementPlan::new(binding, session, target, (members, stats), (capacity, at));
-        let mut excluded = retiring.clone();
-        let slots = QuotaMatching::match_target(controller, target, members, &excluded);
-        Self::mark_rotation(
+        schedule.resolve_degradation(session, binding.generation, capacity, members, at);
+        let replacements = ReplacementPlan::new(binding, session, target, members, at);
+        let mut next = replacements.next;
+        let (slots, mut drain) = Self::match_retirements(
             binding,
             session,
-            target.revision,
-            &slots,
-            (members, stats),
-            (&mut excluded, &mut next),
-            at,
+            target,
+            observed,
+            (at, need),
+            &replacements.retiring,
+            &mut next,
         );
-        // Which members stay is the host's to say until its change ends: only
-        // the intents retire one meanwhile. The end wakes the planner.
-        if host_change {
-            excluded.clone_from(&retiring);
-        }
-        let slots = QuotaMatching::match_target(controller, target, members, &excluded);
         let mut plan = Self {
             deficit: slots.deficits(),
             pool: None,
             dial: None,
+            beside: None,
             moves: None,
             standby_start: false,
             needed: need,
             drain: Vec::new(),
             replace_limit: 1,
-            epoch,
+            epoch: 0,
             next,
+            due: None,
             retry: None,
-            blocked: stale.then_some(ControllerBlock::StaleDecision),
+            blocked: replacements.stale.then_some(ControllerBlock::StaleDecision),
             suppressed: Vec::new(),
             affinity: Vec::new(),
             affinity_wake: None,
@@ -3223,26 +3451,34 @@ impl Plan {
             let all: Vec<_> = controller
                 .by_id
                 .iter()
-                .filter(|(_, index)| !launched.contains(index))
+                .filter(|(_, index)| !recovery.launched.contains(index))
                 .map(|(id, _)| TargetCandidate {
                     id: id.clone(),
                     send: None,
                     receive: None,
                 })
                 .collect();
-            if let Some(index) = plan.consider(controller.choose(
-                (schedule, session),
-                &all,
-                need,
-                true,
-                at,
-                (&anchored, &avoided),
-            )) {
-                let expected = controller.member_spec(index).expected();
-                plan.dial = Some((index, AttemptCause::Recovery, Directions::NONE));
-                plan.blocked = None;
-                plan.needed = need.difference(need.difference(expected));
-                plan.epoch = 0;
+            let room = join_room(&session.shared().lock(), capacity, Room::Repair, at);
+            let limits = StartLimits {
+                room: Some(room),
+                ..Default::default()
+            };
+            let choose = |eligible: &[TargetCandidate]| {
+                let (owner, limits) = ((schedule, session), (&anchored, &limits));
+                controller.choose(owner, eligible, need, true, at, limits)
+            };
+            if let Some(last) = recovery.beside {
+                let last = controller.candidate(last);
+                let mut equals = all.clone();
+                equals.retain(|path| {
+                    let candidate = controller.candidate(controller.by_id[&path.id]);
+                    (candidate.standby, candidate.tier) == (last.standby, last.tier)
+                        && !controller.cache.contended(candidate.key(), &candidate)
+                });
+                plan.beside = choose(&equals).dial;
+            }
+            if let Some(index) = plan.consider(choose(&all)) {
+                plan.recover(controller, index, need);
                 return plan;
             }
             let reason = plan.no_candidate();
@@ -3252,27 +3488,6 @@ impl Plan {
         if target.groups.is_empty() && target.replace.is_empty() {
             return plan;
         }
-        // Find deficits already present before excluding the intent's members.
-        // If none of the intent's members filled a target slot, ordinary
-        // reconciliation uses the outstanding target deficits to replace them.
-        let before_replace = (!avoided.is_empty()).then(|| {
-            let rotation = excluded.difference(&retiring).copied().collect();
-            QuotaMatching::match_target(controller, target, members, &rotation)
-        });
-        let before_replace = before_replace.as_ref().filter(|before| {
-            before
-                .members
-                .iter()
-                .zip(&slots.members)
-                .any(|(before, after)| before.is_some() && after.is_none())
-        });
-        let mut drain = Self::surplus(
-            controller,
-            target,
-            &slots,
-            (members, host_change),
-            (&retiring, &excluded),
-        );
         let count = slots.quota_slots.len();
         let pivot = last_pool.map_or(0, |last| {
             slots
@@ -3287,65 +3502,69 @@ impl Plan {
             let attachments = controller.candidate(index).layout.len();
             replaced.is_empty() || replacement_size(session, replaced, attachments) != 0
         };
-        for i in order.clone() {
-            if slots.members[i].is_some() {
-                continue;
-            }
-            let (group, rule) = slots.quotas[slots.quota_slots[i]];
-            let unrelated_growth = before_replace.is_some_and(|before| before.members[i].is_none());
-            let no_avoidance = BTreeMap::new();
-            let active_avoidance = if unrelated_growth {
-                &no_avoidance
+        let mut choices = replacements.choices(controller, &slots, members, &drain);
+        choices.sort_by_key(|choice| {
+            let group = slots.quotas[choice.quota].0.id.as_str();
+            (last_pool.is_some_and(|last| group <= last), group)
+        });
+        if choices.is_empty()
+            && let Some(intents) = drain.first().and_then(|id| replacements.intents.get(id))
+        {
+            drain.retain(|id| replacements.intents.get(id) == Some(intents));
+            plan.epoch = ReplacementPlan::min_epoch(intents);
+        }
+        for choice in choices {
+            let (group, rule) = slots.quotas[choice.quota];
+            let room = if choice.drain.is_empty() {
+                Room::Ordinary
             } else {
-                &avoided
+                Room::Replacement(&choice.drain[..1])
             };
+            let available = join_room(&session.shared().lock(), capacity, room, at);
+            let limits = StartLimits::new(choice.intents, at, available);
             let anchor = binding.anchor(group, rule);
-            let selection = controller.grow(
-                anchor.as_ref(),
-                (schedule, session),
-                rule,
-                at,
-                active_avoidance,
-            );
+            let selection =
+                controller.grow(anchor.as_ref(), (schedule, session), rule, at, &limits);
             if selection.dial.is_none() {
                 plan.note_in_flight(group, rule, &selection);
             }
             let moves = selection.moves;
+            let capacity_block = if choice.drain.is_empty() {
+                ControllerBlock::Capacity
+            } else {
+                ControllerBlock::NoJoinCapacity
+            };
+            if selection
+                .suppressed
+                .iter()
+                .any(|s| s.reason == RetryAdmission::Capacity)
+            {
+                plan.blocked.get_or_insert(capacity_block);
+            }
             if let Some(index) = plan.consider(selection) {
-                let count: usize = group
+                // An available affinity anchor waits for capacity, without failing over.
+                if controller.candidate(index).layout.len() > available {
+                    plan.blocked.get_or_insert(capacity_block);
+                    continue;
+                }
+                let count = group
                     .quotas
                     .iter()
-                    .fold(0, |count: usize, quota| count.saturating_add(quota.count));
-                let replace_limit = group
+                    .fold(0usize, |n, q| n.saturating_add(q.count));
+                let missing = plan
+                    .deficit
+                    .iter()
+                    .find(|d| d.group == group.id && d.quota == rule.id)
+                    .expect("unfilled quota")
+                    .missing;
+                plan.replace_limit = group
                     .max_replace_batch
                     .map_or(1, NonZeroUsize::get)
                     .min(count.div_ceil(2))
-                    .min(
-                        slots
-                            .quota_slots
-                            .iter()
-                            .zip(&slots.members)
-                            .filter(|(quota, member)| {
-                                **quota == slots.quota_slots[i] && member.is_none()
-                            })
-                            .count(),
-                    );
-                let replaced: Vec<MemberId> = drain
-                    .iter()
-                    .copied()
-                    .filter(|id| !unrelated_growth || !retiring.contains(id))
-                    .take(replace_limit.max(1))
-                    .collect();
-                if !has_room(&replaced, index) {
-                    plan.blocked.get_or_insert(ControllerBlock::NoJoinCapacity);
-                    continue;
-                }
-                if unrelated_growth {
-                    drain.retain(|id| !retiring.contains(id));
-                    plan.epoch = 0;
-                }
+                    .min(missing);
+                drain = choice.drain;
+                plan.epoch = ReplacementPlan::min_epoch(choice.intents);
                 plan.start((group, rule), index, moves);
-                plan.replace_limit = replace_limit;
                 break;
             }
         }
@@ -3430,13 +3649,27 @@ struct InProgress {
     slot: usize,
     /// The directions whose degradation holds the batch's next start.
     need: Directions,
+    start: AttemptStart,
+    /// Another attempt may start beside it: it was not answered in time,
+    late: bool,
+    /// or the network changed.
+    outdated: bool,
 }
 
+/// Keeps one batch and starts alternative layouts. Candidates as preferred
+/// as the one in progress start beside it at once where nobody else waits for
+/// what they need; the others start at the stagger.
 struct Recovery<D: Driver> {
     change: Option<CapacityChangeFor<D>>,
     running: Vec<InProgress>,
     retry_round: bool,
     launched: BTreeSet<usize>,
+    /// Launched ones that are alternatives again once no other is left to
+    /// start: their attempt is overdue or gave way to another.
+    again: BTreeSet<usize>,
+    /// The one that began last, until the stagger: its equals may start
+    /// beside it.
+    beside: Option<usize>,
     stagger: Option<Instant>,
     awaiting_start: Option<Attempt>,
 }
@@ -3461,6 +3694,8 @@ impl<D: Driver> Default for Recovery<D> {
             running: Vec::new(),
             retry_round: false,
             launched: BTreeSet::new(),
+            again: BTreeSet::new(),
+            beside: None,
             stagger: None,
             awaiting_start: None,
         }
@@ -3475,10 +3710,43 @@ impl<D: Driver> Recovery<D> {
             && !self.launched.is_empty()
     }
 
+    /// Whether the candidates whose attempts are overdue or gave way have
+    /// their turn.
+    fn starts_again(&mut self, need: Directions, plan: &Plan, at: Instant) -> bool {
+        let turn = need != Directions::NONE
+            && plan.dial.is_none()
+            && self.stagger.is_none_or(|due| due <= at)
+            && !self.again.is_empty();
+        if turn {
+            let again = std::mem::take(&mut self.again);
+            self.launched.retain(|index| !again.contains(index));
+        }
+        turn
+    }
+
+    /// Ends the attempts under keys their candidates have no longer.
+    fn leave_replaced_keys(&self, controller: &Controller<D>) {
+        for dial in &self.running {
+            if dial.start.moved(controller.candidate(dial.index).key()) {
+                dial.start.leave();
+            }
+        }
+    }
+
+    /// The members its dials started, whose service counts once they are
+    /// confirmed.
+    fn provisional(&self) -> Vec<MemberId> {
+        self.running
+            .iter()
+            .map(|dial| dial.attempt.member())
+            .collect()
+    }
+
+    /// `confirmed`: what the members it did not start cover.
     fn observe(
         &mut self,
         capacity: CapacitySnapshot<()>,
-        members: &[MemberSnapshot],
+        confirmed: Directions,
         last_attempt: &mut Option<crate::AttemptResult>,
     ) -> Directions {
         if let Some(attempt) = &self.awaiting_start {
@@ -3493,19 +3761,7 @@ impl<D: Driver> Recovery<D> {
         let Some(change) = &self.change else {
             return capacity.required.difference(capacity.covered);
         };
-        let mut need = RecoveryNeed(
-            members
-                .iter()
-                .filter(|member| {
-                    !self
-                        .running
-                        .iter()
-                        .any(|dial| dial.attempt.member() == member.id)
-                })
-                .fold(capacity.required, |need, member| {
-                    need.difference(member.covered)
-                }),
-        );
+        let mut need = RecoveryNeed(capacity.required.difference(confirmed));
         self.running.sort_by_cached_key(|dial| {
             let at = dial.attempt.finished_at();
             (at.is_none(), at)
@@ -3522,12 +3778,21 @@ impl<D: Driver> Recovery<D> {
                 if result.reason == AttemptReason::DialAfter {
                     self.launched.remove(&dial.index);
                 }
+                if result.reason == AttemptReason::NoLongerNeeded {
+                    self.again.insert(dial.index);
+                }
                 // Every failure drew a recovery retry; the next round waits for it.
                 self.retry_round |= result.reason.is_failure();
                 failed |= result.reason != AttemptReason::Confirmed;
                 *last_attempt = Some(result);
                 false
             } else if need.includes(dial.attempt.snapshot().need) {
+                let state = dial.start.progress();
+                if state.overdue && !dial.late || state.outdated && !dial.outdated {
+                    (dial.late, dial.outdated) = (true, state.outdated);
+                    self.again.insert(dial.index);
+                    failed = true;
+                }
                 true
             } else {
                 change.finish_recovery(dial.slot, Directions::NONE);
@@ -3544,11 +3809,14 @@ impl<D: Driver> Recovery<D> {
                 false
             }
         });
-        let covered_by_running = self.running.iter().fold(Directions::NONE, |covered, dial| {
-            covered.union(dial.attempt.snapshot().need)
-        });
+        let mut covered_by_running = Directions::NONE;
+        for dial in self.running.iter().filter(|dial| !dial.late) {
+            covered_by_running = covered_by_running.union(dial.attempt.snapshot().need);
+            self.again.remove(&dial.index);
+        }
         if failed && !covered_by_running.contains(need.0) {
             self.stagger = None;
+            self.beside = None;
         }
         if need.0 == Directions::NONE {
             *self = Self::default();
@@ -3565,23 +3833,20 @@ impl<D: Driver> Recovery<D> {
             self.change = Some(change);
         }
         self.launched.insert(dial.index);
-        self.awaiting_start = Some(dial.attempt.clone());
+        if self.beside.is_none() {
+            self.beside = Some(dial.index);
+            self.awaiting_start = Some(dial.attempt.clone());
+        }
         self.running.push(dial);
     }
 }
 
-/// The latest recovery start that leaves a full attempt before the session's
-/// resume grace expires, while it is suspended.
-fn recovery_cutoff<D: Driver>(session: &Session<D>, attempt_timeout: Duration) -> Option<Instant> {
-    grace_cutoff(
-        session.shared().lock().core.recovery_grace_deadline(),
-        attempt_timeout,
-    )
-}
-
-/// Without a known grace deadline there is no cap.
-fn grace_cutoff(grace: Option<Instant>, attempt_timeout: Duration) -> Option<Instant> {
-    grace.and_then(|grace| grace.checked_sub(attempt_timeout))
+/// A start that serves a missing direction of `session`.
+fn recovery_start<D: Driver>(session: &Session<D>, stagger: Option<Instant>) -> StartKind {
+    StartKind::Recovery {
+        grace: session.shared().lock().core.recovery_grace_deadline(),
+        stagger,
+    }
 }
 
 fn overlaps(first: Directions, second: Directions) -> bool {
@@ -3609,14 +3874,14 @@ impl<D: Driver> Binding<D> {
         {
             if let Some(index) = members
                 .iter()
-                .find(|m| m.id == input.member)
+                .find(|m| m.id == input.binding().member)
                 .and_then(|m| m.candidate.as_ref())
                 .and_then(|id| self.controller.by_id.get(id))
             {
                 self.controller.source.suppress_due(
                     &self.owner,
                     &self.controller.candidate(*index),
-                    super::cache::StartKind::Ordinary,
+                    StartKind::Ordinary,
                     ControllerBlock::StaleDecision,
                 );
             }
@@ -3650,7 +3915,7 @@ impl<D: Driver> Binding<D> {
             .filter(|(_, (_, rule))| rule.affinity.is_some())
             .collect();
         if affine.is_empty() && lock(&self.affinity).anchored().next().is_none() {
-            lock(&self.affinity).observe(&[], &[], |_, _, _| None, |_| 0);
+            lock(&self.affinity).observe(&[], &BTreeSet::new(), |_, _, _| None, |_| 0);
             return BTreeSet::new();
         }
         // Admission reads the session, so probe before taking its owner.
@@ -3663,6 +3928,16 @@ impl<D: Driver> Binding<D> {
                 unavailable.insert((group.id.as_str(), rule.id.as_str()), blocker);
             }
         }
+        // Members marked for replacement still own their anchors until they
+        // drain. The growth matching has already freed their slots.
+        let replacing: BTreeSet<_> = target
+            .replace
+            .iter()
+            .flat_map(|intent| intent.members.iter().copied())
+            .collect();
+        let current = (!replacing.is_empty())
+            .then(|| QuotaMatching::match_target(controller, target, members, &BTreeSet::new()));
+        let slots = current.as_ref().unwrap_or(slots);
         let quotas: Vec<_> = affine
             .iter()
             .map(|&(quota, (group, rule))| affinity::QuotaMembers {
@@ -3672,20 +3947,6 @@ impl<D: Driver> Binding<D> {
                 members: slots.quota_members(quota, members),
             })
             .collect();
-        let settled = lock(&self.replaced);
-        let replaced: Vec<_> = target
-            .replace
-            .iter()
-            .filter(|intent| {
-                !intent.members.is_empty()
-                    && intent
-                        .members
-                        .iter()
-                        .all(|id| settled.contains(id) && members.iter().all(|m| m.id != *id))
-            })
-            .map(|intent| intent.id.as_str())
-            .collect();
-        drop(settled);
         let registration =
             |id: &CandidateId| controller.by_id.get(id).copied().unwrap_or(usize::MAX);
         session.command(|state| {
@@ -3694,7 +3955,7 @@ impl<D: Driver> Binding<D> {
             }
             let changes = lock(&self.affinity).observe(
                 &quotas,
-                &replaced,
+                &replacing,
                 |group, quota, _| unavailable.get(&(group, quota)).copied().flatten(),
                 registration,
             );
@@ -3981,7 +4242,6 @@ impl<D: Driver> Binding<D> {
 
     fn publish_snapshot(
         &self,
-        session: &Session<D>,
         target: &SessionTarget,
         observed: SessionObservation,
         plan: Plan,
@@ -3996,31 +4256,26 @@ impl<D: Driver> Binding<D> {
         let (domain_openers, domain_cleanup) = self.controller.domain.usage();
         let (host_calls_in_flight, cleanup_in_flight) = self.owner.usage();
         let SessionObservation {
-            capacity,
-            members,
-            paths,
-            ..
+            capacity, members, ..
         } = observed;
+        // Other choices and rotation can wake the worker. Only the selected
+        // blocker supplies the retry shown for a capacity-bound replacement.
+        let next_retry = if plan.maintenance_without_room() {
+            None
+        } else {
+            plan.next
+        };
         self.snapshot.send_replace(ControllerSnapshot {
-            evidence: evidence::capture(
-                session.id(),
-                (self.generation, revision),
-                capacity,
-                &members,
-                &paths,
-            ),
             generation: self.generation,
             predecessor: self.predecessor,
             revision,
             capacity,
             replacements: replacement_states(target, &members, capacity, &lock(&self.replaced)),
-            members,
-            paths,
             deficits: plan.deficit,
             attempts,
             last_attempt,
             blocked: plan.blocked,
-            next_retry: plan.next,
+            next_retry,
             host_calls_in_flight,
             cleanup_in_flight,
             domain_openers,
@@ -4035,7 +4290,6 @@ impl<D: Driver> Binding<D> {
 struct SessionObservation {
     capacity: CapacitySnapshot<()>,
     members: Vec<MemberSnapshot>,
-    paths: Vec<crate::PipeStats>,
     /// A capacity change of the host is unfinished.
     host_change: bool,
 }
@@ -4046,6 +4300,26 @@ impl Drop for BindingCount<'_> {
     fn drop(&mut self) {
         self.0.send_modify(|count| *count -= 1);
     }
+}
+
+/// Keeps how the work of a binding ended: an attempt that a takeover or
+/// release finished is no longer running, and the latest result is the
+/// handle's last attempt.
+fn keep_results<'a, D: Driver>(binding: &Binding<D>, dials: impl Iterator<Item = &'a InProgress>) {
+    let ended: Vec<_> = dials
+        .filter_map(|dial| dial.attempt.snapshot().result)
+        .collect();
+    if ended.is_empty() {
+        return;
+    }
+    binding.snapshot.send_modify(|snapshot| {
+        snapshot
+            .attempts
+            .retain(|id| !ended.iter().any(|result| result.id == *id));
+        if let Some(last) = ended.into_iter().last() {
+            snapshot.last_attempt = Some(last);
+        }
+    });
 }
 
 async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
@@ -4071,6 +4345,11 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
     let mut last_attempt = None;
     let mut last_pool: Option<String> = None;
     loop {
+        // Mark only changes preceding this scan as seen. Changes during
+        // admission, including the last pass of a round, must wake the wait.
+        cache.borrow_and_update();
+        domain_changes.borrow_and_update();
+        carrier_release.borrow_and_update();
         binding.count_pass();
         if *stopped.borrow() || *closed.borrow() {
             break;
@@ -4083,14 +4362,16 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
         }
         let target = target_changes.borrow_and_update().clone();
         let at = controller.clock.now();
-        let observed = {
+        let provisional = recovery.provisional();
+        let (observed, confirmed) = {
             let state = session.shared().lock();
-            SessionObservation {
+            let confirmed = state.core.covered_without(&provisional);
+            let observed = SessionObservation {
                 capacity: state.capacity(),
                 members: state.core.members(),
-                paths: state.control_paths(),
                 host_change: state.host_change_unfinished(),
-            }
+            };
+            (observed, confirmed)
         };
         let capacity = observed.capacity;
         if current_revision != Some((target.revision, capacity.policy_revision)) {
@@ -4106,7 +4387,16 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             admission = None;
             current_revision = Some((target.revision, capacity.policy_revision));
         }
-        let need = recovery.observe(capacity, &observed.members, &mut last_attempt);
+        recovery.leave_replaced_keys(controller);
+        if let Some(dial) = in_progress.as_ref().and_then(|job| job.dial.as_ref())
+            && dial.start.moved(controller.candidate(dial.index).key())
+        {
+            dial.start.stop();
+        }
+        let need = recovery.observe(capacity, confirmed, &mut last_attempt);
+        if recovery.stagger.is_some_and(|due| due <= at) {
+            recovery.beside = None;
+        }
         if session.shared().lock().capacity().observed != capacity.observed {
             continue;
         }
@@ -4117,26 +4407,19 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
                 None
             }
         });
-        let mut plan = Plan::new(
-            &binding,
-            &session,
-            &target,
-            &observed,
-            (at, need),
-            (&recovery.launched, last_pool.as_deref()),
-        );
+        let new_plan = |recovery: &Recovery<D>| {
+            let round = (recovery, last_pool.as_deref());
+            Plan::new(&binding, &session, &target, &observed, (at, need), round)
+        };
+        let mut plan = new_plan(&recovery);
+        if recovery.starts_again(need, &plan, at) {
+            plan = new_plan(&recovery);
+        }
         let round_ended = recovery.round_ended(need, &plan);
         let parked = round_ended && !recovery.retry_round && plan.suppressed.is_empty();
         if round_ended && recovery.retry_round {
             recovery = Recovery::default();
-            plan = Plan::new(
-                &binding,
-                &session,
-                &target,
-                &observed,
-                (at, need),
-                (&recovery.launched, last_pool.as_deref()),
-            );
+            plan = new_plan(&recovery);
         }
         plan.next = earliest(earliest(plan.next, feedback), plan.affinity_wake);
         binding.observe_stability(&session, target.revision, &plan.unsettled);
@@ -4149,7 +4432,24 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
         if need != Directions::NONE {
             // A direction can become eligible while an ordinary rotation is pending.
             in_progress = None;
-            if let Some(due) = recovery.stagger.filter(|&due| due > at) {
+            if capacity.required.difference(capacity.covered) == Directions::NONE {
+                // A member it started serves and is about to be confirmed.
+                plan.dial = None;
+            } else if let Some(due) = recovery.stagger.filter(|&due| due > at) {
+                if let Some(index) = plan.beside {
+                    let dial = plan.dial;
+                    plan.recover(controller, index, need);
+                    let round = (&mut admission, Some(&mut recovery));
+                    if apply_plan(&binding, &session, &target, capacity, &plan, round).is_ok() {
+                        continue;
+                    }
+                    // It takes only what is free: it has its turn at the
+                    // stagger.
+                    recovery.beside = None;
+                    admission = None;
+                    binding.owner.blocked();
+                    plan.dial = dial;
+                }
                 plan.next = plan.next.filter(|_| plan.dial.is_none()).max(Some(due));
             } else if recovery.awaiting_start.is_none() {
                 plan.count_due_starts(&binding, &session, target.revision, recovery.stagger);
@@ -4241,25 +4541,13 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
         // For pending commits the core publishes the wakeup when stability,
         // epoch or protocol occupancy changes. Cache and budget wakeups can
         // come from work on a different session in this controller domain.
-        let ready_at = plan.next.filter(|&due| due > at);
+        let ready_at = earliest(plan.next.filter(|&due| due > at), plan.due);
         // A pass blocked by its own capacity or policy is not helped by
         // the domain wake that withdrawing its demand just published.
         let wait_domain = parked || plan.waits_for_domain();
-        binding.publish_snapshot(
-            &session,
-            &target,
-            observed,
-            plan,
-            attempts,
-            last_attempt.clone(),
-        );
+        binding.publish_snapshot(&target, observed, plan, attempts, last_attempt.clone());
         let shared = session.shared().clone();
         drop(session);
-        if parked {
-            cache.borrow_and_update();
-            domain_changes.borrow_and_update();
-            carrier_release.borrow_and_update();
-        }
         tokio::select! {
             biased;
             _ = stopped.wait_for(|&stopped| stopped) => break,
@@ -4268,38 +4556,18 @@ async fn reconcile<D: Driver>(binding: Arc<Binding<D>>) {
             _ = capacity_changed(&shared, capacity.observed) => {}
             _ = carrier_release.changed() => {}
             _ = cache.changed() => {}
-            () = async {
-                if let Some(at) = ready_at {
-                    super::deadline::sleep::<D>(&controller.clock, Some(at)).await;
-                } else {
-                    std::future::pending::<()>().await;
-                }
-            } => {}
+            () = super::deadline::sleep::<D>(&controller.clock, ready_at) => {}
             _ = domain_changes.changed(), if wait_domain => {}
         }
         if parked {
             recovery.retry_round = true;
         }
     }
-    // The handle keeps its work's logical end: an attempt that a takeover
-    // or release finished is no longer running, and the latest result is
-    // the handle's last attempt.
-    let ended: Vec<_> = recovery
-        .running
-        .iter()
-        .chain(in_progress.as_ref().and_then(|job| job.dial.as_ref()))
-        .filter_map(|dial| dial.attempt.snapshot().result)
-        .collect();
-    if !ended.is_empty() {
-        binding.snapshot.send_modify(|snapshot| {
-            snapshot
-                .attempts
-                .retain(|id| !ended.iter().any(|result| result.id == *id));
-            if let Some(last) = ended.into_iter().last() {
-                snapshot.last_attempt = Some(last);
-            }
-        });
-    }
+    let running = recovery.running.iter();
+    keep_results(
+        &binding,
+        running.chain(in_progress.as_ref().and_then(|job| job.dial.as_ref())),
+    );
     drop(in_progress);
     drop(recovery);
     drop(admission);
@@ -4401,13 +4669,12 @@ fn replacement_size<D: Driver>(
     attachments: usize,
 ) -> usize {
     let state = session.shared().lock();
-    let (now, reserved) = (state.now(), state.reserved_joins());
+    let now = state.now();
+    let capacity = state.capacity();
     (1..=drain.len())
         .rev()
         .find(|&size| {
-            state
-                .core
-                .replacement_join_room(now, &drain[..size], reserved)
+            join_room(&state, capacity, Room::Replacement(&drain[..size]), now)
                 >= size * attachments
         })
         .unwrap_or(0)
@@ -4466,25 +4733,23 @@ fn apply_plan<D: Driver>(
     // The key this attempt starts under, for admission, its feedback and
     // the release of its token alike.
     let candidate = controller.candidate(index);
-    let (cutoff, stagger) = if cause == AttemptCause::Recovery {
-        (
-            recovery_cutoff(session, controller.timeout),
+    let start = if cause == AttemptCause::Recovery {
+        recovery_start(
+            session,
             recovery.as_ref().and_then(|recovery| recovery.stagger),
         )
     } else {
-        (None, None)
+        StartKind::Ordinary
     };
     let gate = binding
         .dial_after
         .gate(controller.id(index))
-        .with_recovery(cutoff, stagger)
         .with_degradation(need);
-    let recovery_start = gate.start_kind(cause == AttemptCause::Recovery);
     let count_block = |error: ChangeError| {
         let block = start_blocked(&error);
         controller
             .source
-            .suppress_due(owner, &candidate, recovery_start, block);
+            .suppress_due(owner, &candidate, start, block);
         block
     };
     let mut spec = controller.member_spec(index);
@@ -4535,7 +4800,7 @@ fn apply_plan<D: Driver>(
                 owner,
                 &candidate,
                 candidate.layout.len(),
-                cause == AttemptCause::Recovery,
+                start,
                 false,
                 &gate,
             ) {
@@ -4570,7 +4835,7 @@ fn apply_plan<D: Driver>(
         .or_else(|| recovery.as_ref().and_then(|race| race.change.as_ref()))
         .expect("admitted batch");
     let (grant, permit) = granted.expect("admitted controller change");
-    controller.cache.prime(candidate.key(), &candidate);
+    let start = permit.start_handle();
     let attempt = batch
         .start_member_with(
             slot,
@@ -4597,6 +4862,9 @@ fn apply_plan<D: Driver>(
         index,
         slot,
         need,
+        start,
+        late: false,
+        outdated: false,
     };
     if let Some(recovery) = recovery {
         recovery.start(change, dial);
@@ -4638,10 +4906,11 @@ fn start_replacement<D: Driver>(
         &binding.owner,
         &candidate,
         candidate.layout.len(),
-        false,
+        StartKind::Ordinary,
         false,
         &gate,
     )?;
+    let start = permit.start_handle();
     let attempt = change
         .start_member_with(
             slot,
@@ -4660,6 +4929,9 @@ fn start_replacement<D: Driver>(
         index,
         slot,
         need,
+        start,
+        late: false,
+        outdated: false,
     })
 }
 
@@ -4700,7 +4972,11 @@ fn commit_change<D: Driver>(
     let mut domain_block = None;
     let (result, retiring) = change
         .commit_controlled(
-            |state, drain| target.check_evidence(state, Some(drain)),
+            |state, drain| {
+                target
+                    .check_retirement(state, binding.generation, drain)
+                    .map_err(ChangeError::StaleReference)
+            },
             |pipes| {
                 if pipes.is_empty() {
                     owner.withdraw();
@@ -4763,7 +5039,7 @@ fn blocked(error: &ChangeError) -> ControllerBlock {
         ChangeError::Deadline => ControllerBlock::Deadline,
         ChangeError::Coverage => ControllerBlock::Coverage,
         ChangeError::Unauthorized => ControllerBlock::Unauthorized,
-        ChangeError::StaleDecision => ControllerBlock::StaleDecision,
+        ChangeError::StaleReference(_) => ControllerBlock::StaleDecision,
         ChangeError::Unstable => ControllerBlock::Stability,
         ChangeError::Epoch => ControllerBlock::Epoch,
         ChangeError::Unconfirmed => ControllerBlock::Confirmation,
@@ -4867,16 +5143,11 @@ impl<D: Driver> State<D> {
             if let Some(next) = &next {
                 next.outage.adopt(&old.outage);
             }
-            let paths = self.control_paths();
             let members = self.core.members();
             for (id, observer) in old.members {
                 let member = members.iter().find(|member| member.id == id);
                 if let Some(member) = member {
-                    let metrics: Vec<_> = paths
-                        .iter()
-                        .filter(|pipe| member.pipes.contains(&pipe.pipe))
-                        .collect();
-                    observer.observe_performance(&metrics);
+                    observer.observe_performance(&self.core, member, at);
                 }
                 if let Some(next) = &mut next
                     && let Some(member) = member
@@ -4930,7 +5201,7 @@ impl<D: Driver> State<D> {
             let metrics: Vec<_> = member
                 .pipes
                 .iter()
-                .filter_map(|&id| self.core.pipe_info(id))
+                .filter_map(|&id| self.core.pipe_stats(id))
                 .collect();
             let observer = MemberFaults::new(source, at, &metrics);
             let capacity: Arc<dyn crate::proto::session::CapacityObserver> = observer.clone();
@@ -4940,7 +5211,7 @@ impl<D: Driver> State<D> {
                     .watch_capacity(pipe, Arc::downgrade(&capacity), at);
                 self.core.observe_pipe_stability(pipe, at);
             }
-            observer.observe_performance(&metrics.iter().collect::<Vec<_>>());
+            observer.observe_performance(&self.core, &member, at);
             feedback.members.insert(member.id, observer);
         }
         self.control.as_mut().expect("installed control").feedback = Some(feedback);
@@ -4954,7 +5225,7 @@ impl<D: Driver> State<D> {
         let member = self.core.member_for_pipe(pipe)?;
         let feedback = self.control.as_ref()?.feedback.as_ref()?;
         let observer = feedback.members.get(&member)?;
-        observer.capture_rtt(self.core.pipe_info(pipe)?.protocol_rtt?)
+        observer.capture_rtt(&self.core.pipe_rtt(pipe, self.now()))
     }
 
     /// Ends the feedback of `member`, which leaves the controller, without a
@@ -4975,15 +5246,10 @@ impl<D: Driver> State<D> {
     pub(super) fn observe_controller_feedback(&mut self) -> Option<Instant> {
         let feedback = self.control.as_ref()?.feedback.as_ref()?;
         let members = self.core.members();
-        let paths = self.control_paths();
         let at = self.now();
         feedback.members.iter().fold(None, |next, (id, observer)| {
             if let Some(member) = members.iter().find(|member| member.id == *id) {
-                let stats: Vec<_> = paths
-                    .iter()
-                    .filter(|pipe| member.pipes.contains(&pipe.pipe))
-                    .collect();
-                observer.observe_performance(&stats);
+                observer.observe_performance(&self.core, member, at);
             }
             earliest(next, observer.observe_time(at))
         })
@@ -5082,7 +5348,6 @@ mod recovery_tests {
         for error in [
             ChangeError::Deadline,
             ChangeError::Unauthorized,
-            ChangeError::StaleDecision,
             ChangeError::Unstable,
             ChangeError::Epoch,
             ChangeError::Unconfirmed,
@@ -5092,10 +5357,6 @@ mod recovery_tests {
         ] {
             assert_eq!(start_blocked(&error), blocked(&error), "{error:?}");
         }
-        assert_eq!(
-            start_blocked(&ChangeError::StaleDecision),
-            ControllerBlock::StaleDecision
-        );
         assert_eq!(
             start_blocked(&ChangeError::Coverage),
             ControllerBlock::NoEligibleCandidate
@@ -5228,7 +5489,9 @@ pub(super) mod owner_tests {
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
             let old = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
-            let permit = cache.begin("demand", &candidate, true, None).unwrap();
+            let permit = cache
+                .begin("demand", &candidate, StartKind::RECOVERY, None)
+                .unwrap();
             let start = permit.start_handle();
             start.start().unwrap();
             let at = cache.clock_domain().now();
@@ -5243,7 +5506,6 @@ pub(super) mod owner_tests {
                     .recovery_retry_at
                     .is_some()
             );
-            super::super::capacity_change::OpenerAdmission::host_returned(&start);
             drop(permit);
             assert_eq!(cache.checked_pins().len(), 1);
             drop(session);
@@ -5491,9 +5753,16 @@ pub(super) mod owner_tests {
             crate::driver::cache::CacheOutcome::Failed,
             true,
         );
-        assert_eq!(ctl.0.score(0, at).attempts, 1);
+        let attempts = || {
+            cache
+                .score(ctl.0.candidate(0).key(), candidate.kind(), "")
+                .attempts
+        };
+        assert_eq!(attempts(), 1);
+        assert!(ctl.0.score(0, at).retry_at.is_some());
         ctl.rekey_candidates(new_keys(&[("a", "new")])).unwrap();
-        assert_eq!(ctl.0.score(0, at).attempts, 0);
+        assert_eq!(attempts(), 0);
+        assert!(ctl.0.score(0, at).retry_at.is_none());
         assert_eq!(
             cache
                 .score("old", crate::CarrierKind::Streaming, "")
@@ -5546,16 +5815,28 @@ pub(super) mod owner_tests {
         let (_grant, permit) = ctl
             .0
             .source
-            .grant_attempt(&owner, &candidate, 1, false, false, &gate)
+            .grant_attempt(&owner, &candidate, 1, StartKind::Ordinary, false, &gate)
             .unwrap();
         ctl.rekey_candidates(new_keys(&[("a", "new")])).unwrap();
         let now = ctl.0.candidate(0);
         assert_eq!(now.key(), "new");
         // The old key is still in flight; the new one is free.
-        assert!(cache.begin("old", &candidate, false, None).is_err());
-        drop(cache.begin(now.key(), &now, false, None).unwrap());
+        assert!(
+            cache
+                .begin("old", &candidate, StartKind::Ordinary, None)
+                .is_err()
+        );
+        drop(
+            cache
+                .begin(now.key(), &now, StartKind::Ordinary, None)
+                .unwrap(),
+        );
         drop(permit);
-        drop(cache.begin("old", &candidate, false, None).unwrap());
+        drop(
+            cache
+                .begin("old", &candidate, StartKind::Ordinary, None)
+                .unwrap(),
+        );
     }
 
     fn fault_pipe_zero(session: &crate::Session) {
@@ -5820,16 +6101,6 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
-    #[test]
-    fn no_grace_deadline_means_no_recovery_cap() {
-        let at = ClockDomain::default().now();
-        assert_eq!(grace_cutoff(None, Duration::from_secs(10)), None);
-        assert_eq!(
-            grace_cutoff(Some(at + Duration::from_secs(30)), Duration::from_secs(10)),
-            Some(at + Duration::from_secs(20))
-        );
-    }
-
     fn host_opener_bug() -> std::io::Result<crate::PipeIo> {
         panic!("host opener bug")
     }
@@ -5865,11 +6136,11 @@ pub(super) mod owner_tests {
             let ctl = SessionController::new(opts).unwrap();
             session.pipe(PipeId(0)).unwrap().abort().unwrap();
             let handle = ctl.manage(&session, SessionTarget::default(), &[]).unwrap();
-            // Cadence 1 s, 2 s, 4 s: four starts within 8 s.
+            // Starts at 0 s, 1 s, 2 s, 3 s, 4.5 s and 6.75 s.
             tokio::time::sleep(Duration::from_secs(8)).await;
             let calls = calls.load(std::sync::atomic::Ordering::Relaxed);
             let metrics = cache.retry_metrics("hook", crate::CarrierKind::Streaming, "");
-            assert!(calls >= 4, "starts {calls}, {metrics:?}");
+            assert!(calls >= 5, "starts {calls}, {metrics:?}");
             let score = cache.score("hook", crate::CarrierKind::Streaming, "");
             assert_eq!(
                 score.cooldown_level, 0,
@@ -5915,20 +6186,10 @@ pub(super) mod owner_tests {
             policy.stability.hold_for = Duration::ZERO;
             session.membership().set_session_policy(policy).unwrap();
             session.command(|state| {
-                state
-                    .core
-                    .revalidate_pipes(Some(PipeId(0)), state.now())
-                    .unwrap();
+                state.core.revalidate_pipe(PipeId(0), state.now()).unwrap();
                 assert!(!state.core.pipe_health(PipeId(0)).unwrap().send.settled);
             });
-            while !session
-                .pipe(PipeId(0))
-                .unwrap()
-                .health()
-                .unwrap()
-                .send
-                .settled
-            {
+            while !session.pipe(PipeId(0)).unwrap().stats().health.send.settled {
                 tokio::time::sleep(Duration::from_millis(1)).await;
             }
         })
@@ -6901,7 +7162,7 @@ pub(super) mod owner_tests {
                 .wait_for(|v| {
                     v.last_attempt.as_ref().is_some_and(|attempt| {
                         attempt.reason == AttemptReason::Confirmed
-                            && v.members.iter().any(|m| {
+                            && session.snapshot().capacity.members.iter().any(|m| {
                                 Some(m.id) == attempt.member
                                     && m.candidate == Some("alternative".into())
                             })
@@ -6919,7 +7180,9 @@ pub(super) mod owner_tests {
             for id in ["alternative", "grow"] {
                 assert!(metrics(id).attempted_starts > 0);
                 assert!(
-                    confirmed
+                    session
+                        .snapshot()
+                        .capacity
                         .members
                         .iter()
                         .any(|m| m.candidate == Some(id.into()))
@@ -7126,6 +7389,85 @@ pub(super) mod owner_tests {
         .unwrap();
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn a_wide_return_passes_the_start_to_the_next_quota() {
+        let clock = ClockDomain::with_source(PausedTokioClock);
+        let mut policy = crate::SessionPolicy::with_steady_attachments(2);
+        policy.limits.join_headroom = 1;
+        let (session, _peer, listener) = session_with_policy(policy, clock.clone()).await;
+        let old = joining(&listener).with_tier(1);
+        let change = session
+            .membership()
+            .begin_change(one_member(&session, &old))
+            .unwrap();
+        let result = change
+            .start_member(0, old.start_opener())
+            .unwrap()
+            .wait()
+            .await;
+        assert_eq!(result.reason, AttemptReason::Confirmed);
+        change.commit().unwrap();
+
+        let wide = rekey_candidate("wide", "wide").with_layout(vec![old.layout[0].clone(); 2]);
+        let bootstrap = rekey_candidate("bootstrap", "bootstrap").with_tier(1);
+        let mut small = joining(&listener).with_cache_key("small");
+        small.id = "small".into();
+        let mut options = ControllerOptions::new("return-room", vec![wide, small, bootstrap, old]);
+        options.clock_domain = clock;
+        let controller = SessionController::new(options).unwrap();
+        let quota = |id: &str, candidates: [&str; 2]| MemberQuota {
+            id: id.into(),
+            count: 1,
+            directions: Directions::BOTH,
+            candidates: candidates
+                .into_iter()
+                .map(|id| TargetCandidate {
+                    id: id.into(),
+                    send: None,
+                    receive: None,
+                })
+                .collect(),
+            affinity: Some(QuotaAffinity::default()),
+            primary_percent: 0,
+        };
+        let target = SessionTarget {
+            revision: 1,
+            groups: vec![GroupTarget {
+                id: "main".into(),
+                quotas: vec![
+                    quota("q", ["wide", "bootstrap"]),
+                    quota("r", ["small", "next"]),
+                ],
+                rotation: RotationPolicy {
+                    max_age: Some(Duration::from_secs(10 * 60)),
+                    ..Default::default()
+                },
+                max_replace_batch: None,
+            }],
+            ..Default::default()
+        };
+        let handle = controller
+            .manage(
+                &session,
+                target,
+                &[MemberClaim::new("bootstrap", [PipeId(0)])],
+            )
+            .unwrap();
+        let mut view = handle.subscribe();
+        tokio::time::timeout(
+            Duration::from_secs(60),
+            view.wait_for(|s| {
+                s.blocked == Some(ControllerBlock::NoJoinCapacity)
+                    && s.affinity.iter().any(|q| q.anchor == Some("small".into()))
+            }),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(handle.snapshot().next_retry, None);
+        handle.release().unwrap();
+    }
+
     /// A start that moves a quota off its anchor is recorded once it is made:
     /// one the session has no join room for, a return or a failover, leaves
     /// nothing behind.
@@ -7221,7 +7563,7 @@ pub(super) mod owner_tests {
                 .set_target(target(2, &["wide", "member"], 1 + usize::from(failover)))
                 .unwrap();
             let blocked = tokio::time::timeout(
-                Duration::from_mins(1),
+                Duration::from_secs(60),
                 view.wait_for(|s| {
                     s.revision == 2
                         && matches!(
@@ -7417,75 +7759,6 @@ pub(super) mod owner_tests {
             assert_eq!(handle.snapshot().blocked, Some(ControllerBlock::InFlight));
             assert_eq!((suppressed("x"), suppressed("y")), (2, 0));
             handle.release().unwrap();
-        })
-        .await
-        .unwrap();
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn quality_references_keep_the_original_expiry_and_withdrawal_version() {
-        tokio::time::timeout(Duration::from_secs(2), async {
-            let (session, _peer, _listener) = session().await;
-            let controller = SessionController::new(ControllerOptions::new(
-                "quality-reference-fence",
-                Vec::new(),
-            ))
-            .unwrap();
-            let handle = controller
-                .manage(&session, SessionTarget::default(), &[])
-                .unwrap();
-            let capacity = session.shared().lock().capacity();
-            let mut view = handle.snapshot();
-            let at = session.command(|state| state.now());
-            let mut paths = session.command(|state| state.control_paths());
-            let path = &mut paths[0];
-            path.ack_delivery = Some(crate::AckDelivery {
-                start: at.checked_sub(Duration::from_millis(10)).unwrap(),
-                end: at,
-                interval: Duration::from_millis(10),
-                delivered: 100,
-                bytes_per_second: 10_000,
-                load: crate::DeliveryLoad::Backlogged,
-                valid_for: Duration::from_secs(2),
-            });
-            view.evidence = evidence::capture(
-                session.id(),
-                (view.generation, view.revision),
-                capacity,
-                &view.members,
-                &paths,
-            );
-            let original = view
-                .quality_reference(
-                    PipeId(0),
-                    crate::PipeHalf::Outbound,
-                    QualityMeasurement::Delivery,
-                )
-                .unwrap();
-            let newer = at + Duration::from_secs(1);
-            paths[0].ack_delivery.as_mut().unwrap().end = newer;
-            assert!(original.valid(session.id(), capacity, &view.members, &paths, newer));
-            view.paths[0].ack_delivery = paths[0].ack_delivery.map(|mut sample| {
-                sample.valid_for = Duration::from_secs(60);
-                sample
-            });
-            let reread = view
-                .quality_reference(
-                    PipeId(0),
-                    crate::PipeHalf::Outbound,
-                    QualityMeasurement::Delivery,
-                )
-                .unwrap();
-            assert_eq!(original, reread);
-            assert!(!original.valid(
-                session.id(),
-                capacity,
-                &view.members,
-                &paths,
-                at + Duration::from_secs(2)
-            ));
-            paths[0].delivery_version += 1;
-            assert!(!original.valid(session.id(), capacity, &view.members, &paths, newer));
         })
         .await
         .unwrap();

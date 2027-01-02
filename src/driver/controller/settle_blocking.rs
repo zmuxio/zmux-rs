@@ -98,7 +98,12 @@ fn wait_stable(session: &Session, candidate: &str) {
 
 #[test]
 fn a_return_asks_for_the_evidence_of_the_anchor() {
-    let listener = Listener::new(config(), ListenerConfig::default(), None).unwrap();
+    let listener = Listener::new(
+        config(),
+        ListenerConfig::default(),
+        crate::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let session = Session::start(carrier(&listener), Role::Client, config()).unwrap();
     let peer = listener.accept().unwrap();
     let opens = Arc::new(AtomicUsize::new(0));

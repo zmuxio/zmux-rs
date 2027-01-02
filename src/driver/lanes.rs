@@ -152,17 +152,18 @@ pub(crate) struct LaneWriter {
     pub(crate) unsent: Option<super::unsent::Unsent>,
 }
 
-/// A lane that is a stream of an outer session, counted there while it
-/// lives: the nested pipes of the process hold at most half of the outer
-/// peer's `initial_max_streams_bidi` as lanes.
+/// A lane counted across all nested pipes of one outer session.
 pub(crate) struct OuterLane(CarrierConnId);
 
 impl OuterLane {
-    /// A count on `conn` when fewer than `limit` lanes hold one.
-    fn new(conn: &CarrierConnId, limit: u64) -> Option<Self> {
+    fn new(conn: &CarrierConnId, core: &crate::proto::session::SessionCore) -> Option<Self> {
         let mut t = carrying();
         let c = t.entry(conn.clone()).or_default();
-        if c.lanes as u64 >= limit {
+        let lanes = c.lanes as u64;
+        // Above the initial share, leave one unused slot per live lane.
+        if lanes >= core.peer_initial_streams_bidi().unwrap_or(0) / 2
+            && core.remaining_bidi_credit() < lanes + 2
+        {
             prune(&mut t, conn);
             return None;
         }
@@ -185,7 +186,7 @@ impl Drop for OuterLane {
 pub(crate) type OpenFuture = Pin<Box<dyn Future<Output = io::Result<LaneWriter>> + Send>>;
 
 /// Opens new streams on a carrier's connection.
-pub(crate) type LaneOpener = Arc<dyn Fn() -> OpenFuture + Send + Sync>;
+pub(crate) type LaneOpener = Arc<dyn Fn(Arc<super::wait::PipeDone>) -> OpenFuture + Send + Sync>;
 
 /// The sending part of a lane, from a carrier's lane opener
 /// ([`PipeIo::with_lane_opener`]).
@@ -252,7 +253,7 @@ where
     F: Fn() -> Fut + Send + Sync + 'static,
     Fut: Future<Output = io::Result<Lane>> + Send + 'static,
 {
-    Arc::new(move || {
+    Arc::new(move |_| {
         let fut = f();
         Box::pin(async move { fut.await.map(|lane| lane.0) })
     })
@@ -262,24 +263,26 @@ where
 /// with `PIPE_CARRIER` and the application TLVs of the pipe's own stream
 /// (which a relay routes it by), whose sending part carries the lane.
 pub(crate) fn stream_opener(outer: Weak<Shared<Tokio>>, preamble: crate::Preamble) -> LaneOpener {
-    Arc::new(move || {
+    Arc::new(move |done| {
         let (outer, preamble) = (outer.clone(), preamble.clone());
         Box::pin(async move {
             // Only while the application holds the outer session.
             let session = super::handle::WeakSession::from_weak(outer)
                 .upgrade()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::NotConnected))?;
-            // The outer session's stream credit is the application's too:
-            // a lane never waits for it, never overtakes an application's
-            // open, and holds at most half the peer's initial bidirectional
-            // streams with the other lanes on it; otherwise none is opened
-            // this time (`WouldBlock`, no refusal).
             let not_now = || io::Error::from(io::ErrorKind::WouldBlock);
-            let shared = session.shared();
-            let limit = shared.lock().core.peer_initial_streams_bidi().unwrap_or(0) / 2;
-            let claim = OuterLane::new(&CarrierConnId::new(shared), limit).ok_or_else(not_now)?;
-            let (send, recv) = match session.try_open_bi(Some(&session.carrier_preamble(&preamble)))
-            {
+            let conn = CarrierConnId::new(session.shared());
+            let mut claim = None;
+            // Reserve and consume the credit under the same outer session lock.
+            let opened =
+                session.try_open_bi_if(Some(&session.carrier_preamble(&preamble)), |core| {
+                    if done.is_done() {
+                        return false;
+                    }
+                    claim = OuterLane::new(&conn, core);
+                    claim.is_some()
+                });
+            let (send, recv) = match opened {
                 Ok(s) => s,
                 Err(crate::OpenError::Blocked) => return Err(not_now()),
                 Err(_) => return Err(io::Error::from(io::ErrorKind::NotConnected)),
@@ -288,7 +291,7 @@ pub(crate) fn stream_opener(outer: Weak<Shared<Tokio>>, preamble: crate::Preambl
             let mut w = io
                 .into_lane_writer()
                 .ok_or_else(|| io::Error::from(io::ErrorKind::Unsupported))?;
-            w.outer = Some(claim);
+            w.outer = claim;
             Ok(w)
         })
     })
@@ -494,4 +497,56 @@ impl fmt::Debug for Lane {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Lane").finish_non_exhaustive()
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn nested_lanes_use_new_credit_and_leave_equal_room() {
+    let (a, b) = tokio::io::duplex(1 << 16);
+    let config = crate::Config {
+        max_incoming_streams: 1,
+        ..crate::Config::default()
+    };
+    let (client, server) = tokio::join!(
+        crate::Session::start(
+            PipeIo::new(a),
+            crate::Role::Client,
+            crate::Config::default()
+        ),
+        crate::Session::start(PipeIo::new(b), crate::Role::Server, config)
+    );
+    let (client, server) = (client.unwrap(), server.unwrap());
+    client.established().await.unwrap();
+    server.established().await.unwrap();
+    let a = stream_opener(Arc::downgrade(client.shared()), crate::Preamble::new());
+    let b = stream_opener(Arc::downgrade(client.shared()), crate::Preamble::new());
+    let active = Arc::<super::wait::PipeDone>::default();
+    assert_eq!(
+        a(active.clone()).await.err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let _application = client.open_bi(None).await.unwrap();
+    server.tuning().raise_incoming_streams(6, 0).unwrap();
+    let mut priority = Box::pin(client.open_bi(None));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(priority.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(
+        b(active.clone()).await.err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let _next = priority.await.unwrap();
+    let cancelled = Arc::<super::wait::PipeDone>::default();
+    cancelled.finish_into(&mut super::wake::WakeList::default());
+    assert_eq!(
+        a(cancelled).await.err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let _first = a(active.clone()).await.unwrap();
+    let _second = b(active.clone()).await.unwrap();
+    assert_eq!(
+        a(active.clone()).await.err().unwrap().kind(),
+        io::ErrorKind::WouldBlock
+    );
+    let _third = client.try_open_bi(None).unwrap();
+    let _fourth = client.try_open_bi(None).unwrap();
 }

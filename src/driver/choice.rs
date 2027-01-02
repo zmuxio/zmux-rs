@@ -3,7 +3,6 @@
 use super::controller::domain::{CleanupObserver, Demand, Grant, Owner, confirm};
 use super::controller::{CONTROLLER_STAGGER, ControllerBlock};
 use crate::atomic::{AtomicU64, try_update};
-use std::collections::VecDeque;
 use std::fmt;
 use std::future::Future;
 use std::io;
@@ -13,7 +12,9 @@ use std::sync::{Arc, Mutex};
 use std::task::Poll;
 use std::time::{Duration, Instant};
 
-use super::cache::{AttemptPermit, CacheOutcome, CarrierCache, CarrierObservation, CarrierRank};
+use super::cache::{
+    AttemptPermit, CacheOutcome, CarrierCache, CarrierObservation, CarrierRank, StartKind,
+};
 use super::handle;
 use super::handle::{Driver, Session};
 use crate::ConnectError;
@@ -62,47 +63,20 @@ impl<D: Driver> Clone for Candidate<D> {
     }
 }
 
-/// The URL of a candidate dialed at a URL and the URL redirects last led
-/// it to: later carriers start from the final URL. Safe for concurrent use.
+/// Immutable entry URL identifying a candidate.
 #[derive(Debug)]
-pub struct HttpTarget {
-    base: String,
-    current: Mutex<Option<String>>,
-}
+pub struct HttpTarget(String);
 
 impl HttpTarget {
     /// A target at `base`.
     pub fn new(base: impl Into<String>) -> Self {
-        Self {
-            base: base.into(),
-            current: Mutex::new(None),
-        }
-    }
-
-    /// The URL the next carrier starts from.
-    pub fn url(&self) -> String {
-        self.lock().clone().unwrap_or_else(|| self.base.clone())
+        Self(base.into())
     }
 
     /// The URL the target was made with.
+    #[must_use]
     pub fn base(&self) -> &str {
-        &self.base
-    }
-
-    /// Records the final URL of a carrier that redirects led to.
-    pub fn redirected(&self, last: &str) {
-        *self.lock() = (last != self.base).then(|| last.to_owned());
-    }
-
-    /// Starts the next carrier from the base URL again.
-    pub fn reset(&self) {
-        *self.lock() = None;
-    }
-
-    fn lock(&self) -> std::sync::MutexGuard<'_, Option<String>> {
-        self.current
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        &self.0
     }
 }
 
@@ -195,14 +169,18 @@ impl<D: Driver> Candidate<D> {
     ) -> Self {
         self.layout = layout;
         self.opener = Some(match self.opener {
-            Some(bootstrap) => CarrierOpenerFor::new(move |req| {
-                let open = if req.stage == OpenStage::Bootstrap {
-                    bootstrap.clone()
-                } else {
-                    opener.clone()
-                };
-                async move { open.open(req).await }
-            }),
+            Some(bootstrap) => {
+                let until_return = bootstrap.runs_until_return() || opener.runs_until_return();
+                CarrierOpenerFor::new(move |req| {
+                    let open = if req.stage == OpenStage::Bootstrap {
+                        bootstrap.clone()
+                    } else {
+                        opener.clone()
+                    };
+                    async move { open.open(req).await }
+                })
+                .wrapping(until_return)
+            }
             None => opener,
         });
         self
@@ -221,7 +199,8 @@ impl<D: Driver> Candidate<D> {
     pub fn opener(&self) -> Option<CarrierOpenerFor<D::Carrier>> {
         let dial = self.opener.clone()?;
         let (kind, variant) = (self.kind, self.variant.clone());
-        Some(CarrierOpenerFor::new(move |request| {
+        let until_return = dial.runs_until_return();
+        let attributed = CarrierOpenerFor::new(move |request| {
             let (dial, variant) = (dial.clone(), variant.clone());
             async move {
                 let mut opened = dial.open(request).await;
@@ -230,7 +209,8 @@ impl<D: Driver> Candidate<D> {
                 }
                 opened
             }
-        }))
+        });
+        Some(attributed.wrapping(until_return))
     }
 
     /// The opener of a candidate chosen for a start.
@@ -269,6 +249,7 @@ impl<D: Driver> Candidate<D> {
     {
         let wrap = Arc::new(wrap);
         let wrapped = |inner: CarrierOpenerFor<D::Carrier>| {
+            let until_return = inner.runs_until_return();
             CarrierOpenerFor::new(move |request| {
                 let (inner, wrap) = (inner.clone(), wrap.clone());
                 async move {
@@ -289,6 +270,7 @@ impl<D: Driver> Candidate<D> {
                     opened
                 }
             })
+            .wrapping(until_return)
         };
         Self {
             opener: self.opener.map(wrapped),
@@ -296,11 +278,7 @@ impl<D: Driver> Candidate<D> {
         }
     }
 
-    /// Names the target its dial opens carriers at, for a kind dialed at a
-    /// URL: the dial starts at [`HttpTarget::url`] and records where
-    /// redirects led it ([`HttpTarget::redirected`]); a carrier choice keeps
-    /// that URL per server in its [`CarrierCache`] while the kind is
-    /// usable, and starts the target at its base URL again after a failure.
+    /// Names the configured entry URL of this candidate.
     #[must_use]
     pub fn with_target(mut self, target: Arc<HttpTarget>) -> Self {
         self.target = Some(target);
@@ -336,12 +314,33 @@ impl<D: Driver> Candidate<D> {
     }
 }
 
+/// Why the candidates of an open waited, and until when.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct CarrierWait {
+    /// What holds the candidate that can be tried first.
+    pub reason: ControllerBlock,
+    /// The earliest time at which a candidate can be tried.
+    pub retry_at: Instant,
+}
+
+impl CarrierWait {
+    /// Keeps the wait that ends first.
+    fn note(waiting: &mut Option<Self>, reason: ControllerBlock, retry_at: Instant) {
+        if waiting.is_none_or(|known| retry_at < known.retry_at) {
+            *waiting = Some(Self { reason, retry_at });
+        }
+    }
+}
+
 /// Outcomes when no candidate could establish the session.
 #[derive(Debug, Clone, Default)]
 #[non_exhaustive]
 pub struct BootstrapError {
     /// Actual attempts in observation order.
     pub results: Vec<CandidateResult>,
+    /// What the untried candidates waited for when the open's time ended.
+    pub waiting: Option<CarrierWait>,
     first_failure: Option<Arc<ConnectError>>,
 }
 
@@ -349,7 +348,7 @@ pub struct BootstrapError {
 // error is retained for source traversal and has no identity in a snapshot.
 impl PartialEq for BootstrapError {
     fn eq(&self, other: &Self) -> bool {
-        self.results == other.results
+        self.results == other.results && self.waiting == other.waiting
     }
 }
 impl Eq for BootstrapError {}
@@ -362,6 +361,9 @@ impl fmt::Display for BootstrapError {
             if let Some(error) = &result.error {
                 write!(f, " ({error})")?;
             }
+        }
+        if let Some(waiting) = &self.waiting {
+            write!(f, " the others wait: {}", waiting.reason.name())?;
         }
         Ok(())
     }
@@ -380,6 +382,8 @@ struct TrialResult {
     variant: Option<Arc<str>>,
     outcome: CandidateOutcome,
     error: Option<ConnectError>,
+    /// The attempt reached its own limit, which is no fault of the candidate.
+    expired: bool,
 }
 
 impl BootstrapError {
@@ -410,14 +414,30 @@ fn result<D: Driver>(
         variant: cand.variant.clone(),
         outcome,
         error,
+        expired: false,
     }
 }
 
-fn timed_out(reason: impl Into<String>) -> ConnectError {
-    ConnectError::Io(Arc::new(io::Error::new(
-        io::ErrorKind::TimedOut,
-        reason.into(),
-    )))
+/// An attempt that another one made unnecessary.
+fn cancelled<D: Driver>(cand: &Candidate<D>) -> TrialResult {
+    TrialResult {
+        outcome: CandidateOutcome::Cancelled,
+        ..result(cand, Ok(()))
+    }
+}
+
+fn expired<D: Driver>(cand: &Candidate<D>, reason: impl Into<String>) -> TrialResult {
+    let error = io::Error::new(io::ErrorKind::TimedOut, reason.into());
+    TrialResult {
+        expired: true,
+        ..result(
+            cand,
+            Err((
+                CandidateOutcome::TimedOut,
+                ConnectError::Io(Arc::new(error)),
+            )),
+        )
+    }
 }
 
 struct PendingEstablishment<D: Driver>(Option<std::sync::Weak<handle::Shared<D>>>);
@@ -508,18 +528,21 @@ async fn prepare_bootstrap<D: Driver>(
 ) -> Result<PreparedCarrier<D>, TrialResult> {
     // The domain remains busy through the physical return and its cache bookkeeping.
     let execution = grant.opener.take();
-    let (opener, cleanup) = grant.reserve_opener::<D>(candidate.start_opener());
+    let opener = candidate.start_opener();
+    let until_return = opener.runs_until_return();
+    let (opener, cleanup) = grant.reserve_opener::<D>(opener);
     let host_clock = clock.clone();
     let host_admission = admission.clone();
     let (send, task) = tokio::sync::oneshot::channel();
-    D::spawn_controller(async move {
-        let _execution = execution;
-        let result = async {
+    D::spawn_controller(super::capacity_change::run_opener(
+        send,
+        until_return,
+        async move {
+            let _execution = execution;
             if host_clock.now() >= deadline {
                 host_admission.suppress(ControllerBlock::Deadline);
                 return Err(crate::RetryAdmission::Deadline);
             }
-            let _host = super::capacity_change::OpenerLifetime(&host_admission);
             host_admission.start()?;
             let previous = try_update(&sequence, Ordering::Relaxed, Ordering::Relaxed, |id| {
                 id.checked_add(1)
@@ -535,10 +558,8 @@ async fn prepare_bootstrap<D: Driver>(
             })
             .await
             .map_err(|_| crate::RetryAdmission::Stale)
-        }
-        .await;
-        let _ = send.send(result);
-    });
+        },
+    ));
     let timed = super::deadline::sleep::<D>(clock, Some(deadline));
     let completion = tokio::select! {
         biased;
@@ -573,12 +594,9 @@ async fn prepare_bootstrap<D: Driver>(
             ));
         }
         None => {
-            return Err(result(
+            return Err(expired(
                 &candidate,
-                Err((
-                    CandidateOutcome::TimedOut,
-                    timed_out("the carrier did not open before the deadline"),
-                )),
+                "the carrier did not open before the deadline",
             ));
         }
     };
@@ -599,20 +617,13 @@ async fn establish_bootstrap<D: Driver>(
     prepared: PreparedCarrier<D>,
 ) -> (Option<Session<D>>, TrialResult) {
     let now = config.runtime.clock_domain.now();
-    let remaining = prepared.deadline.saturating_duration_since(now);
-    let limit = prepared
-        .open_time
-        .saturating_mul(3)
-        .clamp(Duration::from_secs(1), Duration::from_secs(3))
-        .min(remaining);
-    if remaining.is_zero() {
-        let error = "the carrier's bootstrap deadline elapsed".to_owned();
+    let deadline = prepared.deadline;
+    if now >= deadline {
         return (
             None,
-            result(cand, Err((CandidateOutcome::TimedOut, timed_out(error)))),
+            expired(cand, "the carrier's bootstrap deadline elapsed"),
         );
     }
-    let deadline = now.checked_add(limit).unwrap_or(prepared.deadline);
     let mut timer = std::pin::pin!(super::deadline::sleep::<D>(
         &config.runtime.clock_domain,
         Some(deadline)
@@ -631,7 +642,7 @@ async fn establish_bootstrap<D: Driver>(
     let (shared, guard) = tokio::select! {
         biased;
         () = &mut timer => {
-            return (None, result(cand, Err((CandidateOutcome::TimedOut, timed_out("bootstrap deadline elapsed during carrier setup")))));
+            return (None, expired(cand, "bootstrap deadline elapsed during carrier setup"));
         }
         setup = ready => match setup {
             Ok(Ok(prepared)) => prepared,
@@ -686,13 +697,11 @@ async fn establish_bootstrap<D: Driver>(
             // Abandoned before the pending establishment is dropped, so
             // that the session closes without CONNECTION_CLOSE.
             let e = format!(
-                "{} carrier: no transport parameters within {limit:?}",
-                cand.kind
+                "{} carrier: no transport parameters within {:?}",
+                cand.kind,
+                deadline.saturating_duration_since(now)
             );
-            (
-                None,
-                result(cand, Err((CandidateOutcome::TimedOut, timed_out(e)))),
-            )
+            (None, expired(cand, e))
         }
     }
 }
@@ -730,7 +739,7 @@ pub(super) mod bootstrap_hook {
 
 /// Candidate registry, selection policy and shared observations of one choice.
 pub(crate) struct ChoiceSource<D: Driver> {
-    registry: Mutex<Registry<D>>,
+    registry: tokio::sync::watch::Sender<Registry<D>>,
     scored: bool,
     cache: CarrierCache,
     attempt_timeout: Duration,
@@ -767,24 +776,125 @@ pub(super) fn score_order(score: f64) -> u64 {
     }
 }
 
-struct OpeningTrial<'a, D: Driver> {
+type TrialWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// One attempt of an open, from the dial to the handshake's end.
+struct OpenRun<'a, D: Driver> {
     candidate: Arc<Candidate<D>>,
     index: usize,
     permit: AttemptPermit,
-    work: TrialWork<'a, Result<PreparedCarrier<D>, TrialResult>>,
+    stage: RunStage<'a, D>,
+    /// Lets others have the key and the permits once the answer is overdue.
+    watch: TrialWork<'a, ()>,
+    /// Another attempt may start beside it: it was not answered in time,
+    late: bool,
+    /// or the network changed.
+    outdated: bool,
 }
 
-type TrialWork<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+enum RunStage<'a, D: Driver> {
+    Dialing(TrialWork<'a, Result<PreparedCarrier<D>, TrialResult>>),
+    Dialed(PreparedCarrier<D>),
+    Handshake {
+        work: TrialWork<'a, (Option<Session<D>>, TrialResult)>,
+        /// When another handshake may start beside it.
+        overdue: Instant,
+    },
+}
 
-struct BootstrapTrial<'a, D: Driver> {
-    index: usize,
-    work: TrialWork<'a, (Option<Session<D>>, TrialResult)>,
+/// The attempts of an open and what it has tried.
+struct OpenRace<'a, D: Driver> {
+    runs: Vec<OpenRun<'a, D>>,
+    /// By the candidate's index: whether it has nothing left to start,
+    used: Vec<bool>,
+    /// when it was tried first,
+    first: Vec<Option<Instant>>,
+    /// and when it may be tried again beside an attempt not answered.
+    again: Vec<Option<Instant>>,
+    start_after: Instant,
+}
+
+impl<D: Driver> OpenRace<'_, D> {
+    /// Lets the candidate begin again on the new network.
+    fn afresh(&mut self, index: usize) {
+        self.used[index] = false;
+        self.first[index] = None;
+        self.again[index] = None;
+    }
+
+    /// Takes the run's failure: it ends the candidate's tries, unless it
+    /// comes from being stopped or from the old network.
+    fn failed(&mut self, run: &OpenRun<'_, D>, moved: bool, now: Instant) {
+        let state = run.permit.start_handle().progress();
+        self.start_after = now;
+        if state.outdated || moved {
+            if !run.outdated {
+                self.afresh(run.index);
+            }
+        } else {
+            self.used[run.index] = !state.stopped;
+        }
+    }
+
+    /// The attempt is overdue. The next ones of its candidate keep apart by
+    /// half of the time it has been silent.
+    fn overdue(&mut self, i: usize, now: Instant) {
+        let run = &mut self.runs[i];
+        run.late = true;
+        let index = run.index;
+        let silent = now.saturating_duration_since(self.first[index].unwrap_or(now));
+        let taken = now.saturating_duration_since(run.permit.start_handle().reserved());
+        self.used[index] = false;
+        self.again[index] = now.checked_add((silent / 2).saturating_sub(taken));
+        self.start_after = now;
+    }
+
+    fn running(&self) -> bool {
+        self.runs.iter().any(|run| !run.late)
+    }
+}
+
+/// What one pass of an open over its candidates found.
+struct OpenPass<'a> {
+    waiting: &'a mut Option<CarrierWait>,
+    /// When to look again.
+    retry: Option<Instant>,
+    /// A candidate that may still start while the rest cools.
+    others: bool,
+    /// The domain has no permit for another attempt now.
+    full: bool,
+}
+
+impl OpenPass<'_> {
+    fn wait(&mut self, reason: ControllerBlock, until: Instant) {
+        CarrierWait::note(self.waiting, reason, until);
+        self.retry = super::deadline::earlier(self.retry, Some(until));
+    }
+}
+
+enum OpenHold {
+    Due,
+    Waits,
+    Cools,
+}
+
+/// The domain takes no more demand of this open.
+struct OpenRefused;
+
+/// The time an open has.
+#[derive(Clone, Copy)]
+struct OpenSpan {
+    asked: Instant,
+    /// The longest that a pause may hold a candidate.
+    most: Duration,
+    deadline: Option<Instant>,
 }
 
 enum RaceStep<D: Driver> {
+    Ended,
     Opened(usize, Box<Result<PreparedCarrier<D>, TrialResult>>),
-    Established(Option<Session<D>>, TrialResult),
-    StartNext(Option<(Grant, AttemptPermit)>),
+    Established(usize, Option<Session<D>>, TrialResult),
+    Changed,
 }
 
 /// The health observer attached to a member's pipes runs in the state commit.
@@ -826,7 +936,12 @@ impl MemberDirection {
 }
 
 impl crate::proto::session::CapacityObserver for MemberFaults {
-    fn capacity_sample(&self, rate: crate::AckDelivery) {
+    fn capacity_sample(&self, capacity: &crate::Reading<u64>) {
+        let (Some(rate), Some(at), Some(until)) =
+            (capacity.get(), capacity.at(), capacity.valid_until())
+        else {
+            return;
+        };
         let state = self
             .state
             .lock()
@@ -834,9 +949,9 @@ impl crate::proto::session::CapacityObserver for MemberFaults {
         state.observation(
             CacheOutcome::Performance,
             CarrierObservation {
-                at: Some(rate.end),
-                rate: rate.bytes_per_second,
-                valid_for: rate.valid_for,
+                at: Some(at),
+                rate,
+                valid_for: until.saturating_duration_since(at),
                 ..CarrierObservation::default()
             },
         );
@@ -861,7 +976,7 @@ impl MemberFaults {
                         half,
                         recovered: direction.recovered(),
                         settled: direction.settled,
-                        held: info.held,
+                        held: info.held_by.any(),
                     });
                 }
             }
@@ -915,6 +1030,31 @@ impl MemberFaults {
     }
 
     pub(crate) fn observe(&self, change: &crate::PipeHealthChange) {
+        if let Some((source, outcome, observation)) = self.dropped(change) {
+            source.observation(outcome, observation);
+        }
+    }
+
+    /// As [`Self::observe`] for a pipe the peer's notice ended, which does
+    /// not say whether its connection failed, and so took others with it.
+    /// The drop is charged once that is known; no attempt for its key starts
+    /// before.
+    #[cfg(feature = "tokio")]
+    pub(super) fn observe_notice(&self, change: &crate::PipeHealthChange) -> Option<DueDrop> {
+        let (source, outcome, observation) = self.dropped(change)?;
+        source.cache.await_fault(&source.key);
+        Some(DueDrop {
+            source,
+            outcome,
+            observation,
+        })
+    }
+
+    /// Follows the member's health; the drop to charge, if the change is one.
+    fn dropped(
+        &self,
+        change: &crate::PipeHealthChange,
+    ) -> Option<(FeedbackSource, CacheOutcome, CarrierObservation)> {
         let mut state = self
             .state
             .lock()
@@ -929,26 +1069,28 @@ impl MemberFaults {
         if change.at >= self.joined && change.reason.is_fault() && !change.before.reason.is_fault()
         {
             if state.faulted {
-                return;
+                return None;
             }
             state.faulted = true;
+            let duration = change.at.saturating_duration_since(self.joined);
             let outcome = if self.window_end.is_none_or(|end| change.at < end) {
                 state.window_closed = true;
                 CacheOutcome::ShortDrop
             } else {
                 CacheOutcome::LateDrop
             };
-            state.observation(
-                outcome,
-                CarrierObservation {
-                    at: Some(change.at),
-                    physical_failure: change.physical_failure.clone(),
-                    ..CarrierObservation::default()
-                },
-            );
-        } else if state.faulted && recovered {
+            let observation = CarrierObservation {
+                at: Some(change.at),
+                duration,
+                physical_failure: change.physical_failure.clone(),
+                ..CarrierObservation::default()
+            };
+            return Some((state.source.clone()?, outcome, observation));
+        }
+        if state.faulted && recovered {
             state.faulted = false;
         }
+        None
     }
 
     #[cfg(all(test, feature = "tokio"))]
@@ -981,22 +1123,28 @@ impl MemberFaults {
         self.advance(&mut state, now)
     }
 
-    pub(super) fn observe_performance(&self, pipes: &[&crate::PipeStats]) {
-        let rtt = pipes
+    /// Takes the latest round trip of the pipes of `member`.
+    pub(super) fn observe_performance(
+        &self,
+        core: &crate::proto::session::SessionCore,
+        member: &crate::MemberSnapshot,
+        now: Instant,
+    ) {
+        let rtt = member
+            .pipes
             .iter()
-            .filter_map(|pipe| pipe.protocol_rtt)
-            .max_by_key(|sample| sample.0);
-        if let Some(rtt) = rtt
-            && let Some(mut observation) = self.capture_rtt(rtt)
-        {
+            .map(|&pipe| core.pipe_rtt(pipe, now))
+            .max_by_key(crate::Reading::at);
+        if let Some(mut observation) = rtt.and_then(|rtt| self.capture_rtt(&rtt)) {
             observation.deliver();
         }
     }
 
     pub(super) fn capture_rtt(
         &self,
-        (at, rtt, valid_for): (Instant, Duration, Duration),
+        reading: &crate::Reading<Duration>,
     ) -> Option<MemberRttObservation> {
+        let (at, rtt, until) = (reading.at()?, reading.last()?, reading.valid_until()?);
         let mut state = self
             .state
             .lock()
@@ -1007,7 +1155,7 @@ impl MemberFaults {
         state.sampled_rtt = Some(at);
         let source = state.source.clone()?;
         let mut observation = CarrierObservation::measured(Some(at), Some(rtt), 0);
-        observation.valid_for = valid_for;
+        observation.valid_for = until.saturating_duration_since(at);
         Some(MemberRttObservation(Some((source, observation))))
     }
 
@@ -1141,7 +1289,9 @@ impl<D: Driver> ChoiceSource<D> {
         dial_after: super::controller::DialSchedule,
     ) -> Self {
         Self {
-            registry: Mutex::new(candidates.into_iter().map(Arc::new).collect()),
+            registry: tokio::sync::watch::Sender::new(
+                candidates.into_iter().map(Arc::new).collect(),
+            ),
             scored,
             cache,
             attempt_timeout,
@@ -1151,10 +1301,7 @@ impl<D: Driver> ChoiceSource<D> {
 
     /// The current candidate table.
     pub(super) fn registry(&self) -> Registry<D> {
-        self.registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .clone()
+        self.registry.borrow().clone()
     }
 
     /// The candidate now registered at `index`.
@@ -1165,26 +1312,19 @@ impl<D: Driver> ChoiceSource<D> {
     /// Replaces the cache keys of the given candidates in one swap; the
     /// previous table stays valid for whoever holds it.
     pub(super) fn rekey(&self, keys: &[(usize, Arc<str>)]) {
-        let mut registry = self
-            .registry
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let mut next = registry.to_vec();
-        for (index, key) in keys {
-            let mut candidate = (*next[*index]).clone();
-            candidate.cache_key = key.clone();
-            next[*index] = Arc::new(candidate);
-        }
-        *registry = next.into();
-    }
-
-    pub(super) fn next_dial_after(&self) -> Option<Instant> {
-        let now = self.cache.clock_domain().now();
-        self.registry()
-            .iter()
-            .filter(|candidate| candidate.can_bootstrap())
-            .filter_map(|candidate| self.dial_after.blocked(&candidate.id, now))
-            .min()
+        self.registry.send_if_modified(|registry| {
+            if keys
+                .iter()
+                .all(|(i, key)| registry[*i].key() == key.as_ref())
+            {
+                return false;
+            }
+            let next = Arc::make_mut(registry);
+            for (index, key) in keys {
+                Arc::make_mut(&mut next[*index]).cache_key.clone_from(key);
+            }
+            true
+        });
     }
 
     fn score(&self, candidate: &Candidate<D>, now: Instant) -> CarrierRank {
@@ -1248,195 +1388,33 @@ impl<D: Driver> ChoiceSource<D> {
         owner: &Owner,
         trials: &mut BootstrapError,
     ) -> Option<(usize, Session<D>, u64)> {
-        let deadline = self
-            .cache
-            .clock_domain()
-            .now()
-            .checked_add(config.handshake_wait());
+        let asked = self.cache.clock_domain().now();
+        let limit = config.handshake_wait();
         let sequence = Arc::new(AtomicU64::new(0));
-        let mut changed = self.cache.subscribe();
-        loop {
-            let order = self.ranked();
-            for stage in order.chunk_by(|a, b| a.group == b.group) {
-                let during = self.race_stage(
-                    config,
-                    credential.clone(),
-                    owner,
-                    stage,
-                    trials,
-                    (&sequence, deadline),
-                );
-                let established = tokio::select! {
-                    biased;
-                    () = super::deadline::sleep::<D>(self.cache.clock_domain(), deadline) => None,
-                    established = during => established,
-                };
-                if let Some((index, session)) = established {
-                    return Some((index, session, sequence.load(Ordering::Relaxed)));
-                }
-            }
-            let now = self.cache.clock_domain().now();
-            if !trials.results.is_empty()
-                || order.is_empty()
-                || deadline.is_some_and(|end| now >= end)
-            {
-                return None;
-            }
-            let retry = order
-                .iter()
-                .filter_map(|rank| {
-                    let candidate = &*rank.candidate;
-                    self.dial_after.blocked(&candidate.id, now).max(
-                        self.cache
-                            .next_candidate_retry(candidate.key(), candidate, false, None),
-                    )
-                })
-                .chain(deadline)
-                .min();
-            owner.blocked();
-            tokio::select! {
-                () = super::deadline::sleep::<D>(self.cache.clock_domain(), retry) => {}
-                _ = changed.changed() => {}
-            }
-        }
+        let span = OpenSpan {
+            asked,
+            most: limit / 2,
+            deadline: asked.checked_add(limit),
+        };
+        let (index, session) = self
+            .race_candidates(config, credential, owner, trials, &sequence, span)
+            .await?;
+        Some((index, session, sequence.load(Ordering::Relaxed)))
     }
 
-    async fn race_stage(
+    /// Starts the candidates one after another and runs one handshake at a
+    /// time. An attempt that is not answered in the usual time goes on, but
+    /// holds up the others no longer: its candidate is tried again beside it,
+    /// and the first session wins.
+    async fn race_candidates(
         &self,
         config: &Arc<Config>,
         credential: Option<Arc<dyn crate::CarrierCredential>>,
         owner: &Owner,
-        stage: &[Ranked<D>],
         trials: &mut BootstrapError,
-        (sequence, deadline): (&Arc<AtomicU64>, Option<Instant>),
+        sequence: &Arc<AtomicU64>,
+        span: OpenSpan,
     ) -> Option<(usize, Session<D>)> {
-        let mut remaining = stage.iter();
-        let mut opening = Vec::<OpeningTrial<'_, D>>::new();
-        let mut ready =
-            VecDeque::<(Arc<Candidate<D>>, usize, AttemptPermit, PreparedCarrier<D>)>::new();
-        let mut establishing = None::<BootstrapTrial<'_, D>>;
-        let mut next_start = self.cache.clock_domain().now();
-        loop {
-            if establishing.is_none()
-                && let Some((candidate, index, permit, opened)) = ready.pop_front()
-            {
-                let work = async move {
-                    let result = establish_bootstrap(&candidate, config, opened).await;
-                    if result.0.is_some() {
-                        permit.confirm();
-                    }
-                    self.record(&candidate, result.1.outcome, true);
-                    result
-                };
-                establishing = Some(BootstrapTrial {
-                    index,
-                    work: Box::pin(work),
-                });
-            }
-            let occupied = opening.len() + ready.len() + usize::from(establishing.is_some());
-            let can_start = remaining.len() != 0;
-            if !can_start {
-                if occupied == 0 {
-                    return None;
-                }
-                owner.blocked();
-            }
-            let progress = std::future::poll_fn(|cx| {
-                if let Some(trial) = &mut establishing
-                    && let Poll::Ready((session, result)) = trial.work.as_mut().poll(cx)
-                {
-                    return Poll::Ready(RaceStep::Established(session, result));
-                }
-                for (i, trial) in opening.iter_mut().enumerate() {
-                    if let Poll::Ready(result) = trial.work.as_mut().poll(cx) {
-                        return Poll::Ready(RaceStep::Opened(i, Box::new(result)));
-                    }
-                }
-                Poll::Pending
-            });
-            let step = tokio::select! {
-                biased;
-                step = progress => step,
-                grant = self.bootstrap_grant(owner, remaining.as_slice(), next_start), if can_start => RaceStep::StartNext(grant),
-            };
-
-            match step {
-                RaceStep::StartNext(grant) => {
-                    let rank = remaining.next()?;
-                    let (index, candidate) = (rank.index, rank.candidate.clone());
-                    let Some((grant, permit)) = grant else {
-                        continue;
-                    };
-                    let at = self.cache.clock_domain().now();
-                    if deadline.is_some_and(|end| at >= end) {
-                        return None;
-                    }
-                    self.cache.prime(candidate.key(), &candidate);
-                    let work = prepare_bootstrap(
-                        candidate.clone(),
-                        self.cache.clock_domain(),
-                        sequence.clone(),
-                        (at, {
-                            let attempt =
-                                crate::util::saturating_deadline(at, self.attempt_timeout);
-                            deadline.map_or(attempt, |d| attempt.min(d))
-                        }),
-                        grant,
-                        permit.start_handle(),
-                        credential.clone(),
-                    );
-                    opening.push(OpeningTrial {
-                        candidate,
-                        index,
-                        permit,
-                        work: Box::pin(work),
-                    });
-                    next_start = crate::util::saturating_deadline(at, CONTROLLER_STAGGER);
-                }
-                RaceStep::Opened(i, opened) => {
-                    let trial = opening.remove(i);
-                    match *opened {
-                        Ok(carrier) => {
-                            ready.push_back((trial.candidate, trial.index, trial.permit, carrier));
-                        }
-                        Err(report) => {
-                            self.record(&trial.candidate, report.outcome, true);
-                            trials.push(report);
-                            next_start = self.cache.clock_domain().now();
-                        }
-                    }
-                }
-                RaceStep::Established(session, report) => {
-                    let index = establishing.take()?.index;
-                    trials.push(report);
-                    if let Some(session) = session {
-                        let cancelled = ready
-                            .into_iter()
-                            .map(|(candidate, ..)| candidate)
-                            .chain(opening.into_iter().map(|trial| trial.candidate));
-                        trials
-                            .results
-                            .extend(cancelled.map(|candidate| CandidateResult {
-                                kind: candidate.kind,
-                                variant: candidate.variant.clone(),
-                                outcome: CandidateOutcome::Cancelled,
-                                joined: false,
-                                error: None,
-                            }));
-                        return Some((index, session));
-                    }
-                    next_start = self.cache.clock_domain().now();
-                }
-            }
-        }
-    }
-
-    async fn bootstrap_grant(
-        &self,
-        owner: &Owner,
-        remaining: &[Ranked<D>],
-        next_start: Instant,
-    ) -> Option<(Grant, AttemptPermit)> {
         struct PendingDemand<'a>(&'a Owner);
         impl Drop for PendingDemand<'_> {
             fn drop(&mut self) {
@@ -1444,39 +1422,380 @@ impl<D: Driver> ChoiceSource<D> {
             }
         }
 
-        let candidate = &remaining.first()?.candidate;
-        let gate = self.dial_after.gate(&candidate.id);
-        super::deadline::sleep::<D>(self.cache.clock_domain(), Some(next_start)).await;
         let _demand = PendingDemand(owner);
-        let mut domain_changed = owner.subscribe();
-        let mut cache_changed = self.cache.subscribe();
+        let clock = self.cache.clock_domain();
+        // Only a granted attempt fixes a candidate's key. Future starts
+        // rank the remaining registrations afresh on every wake.
+        let candidates = self.registry();
+        let mut race = OpenRace::<'_, D> {
+            runs: Vec::new(),
+            used: candidates.iter().map(|c| !c.can_bootstrap()).collect(),
+            first: vec![None; candidates.len()],
+            again: vec![None; candidates.len()],
+            start_after: span.asked,
+        };
+        drop(candidates);
+        let mut ended = false;
         loop {
-            match self.grant_attempt(owner, candidate, 1, false, true, &gate) {
-                Ok(grant) => return Some(grant),
-                Err(
-                    ControllerBlock::Cooling
-                    | ControllerBlock::RecoveryWait
-                    | ControllerBlock::PeerRetry
-                    | ControllerBlock::RefusalBackoff
-                    | ControllerBlock::DialAfter
-                    | ControllerBlock::InFlight
-                    | ControllerBlock::OwnerClosed,
-                ) => return None,
-                Err(_) => {
-                    tokio::select! {
-                        _ = domain_changed.changed() => {}
-                        _ = cache_changed.changed() => {}
+            let mut domain = owner.subscribe();
+            let mut cache = self.cache.subscribe();
+            let mut registry = self.registry.subscribe();
+            let now = clock.now();
+            self.review(&mut race, trials, now);
+            let mut next = None;
+            let mut full = false;
+            // What runs at the deadline still decides the session's fate.
+            if !ended && race.used.contains(&false) {
+                if now < race.start_after {
+                    next = Some(race.start_after);
+                } else {
+                    let mut pass = OpenPass {
+                        waiting: &mut trials.waiting,
+                        retry: None,
+                        others: race.running(),
+                        full: false,
+                    };
+                    match self.open_next(owner, &race, span, now, &mut pass) {
+                        Ok(Some((rank, grant, permit))) => {
+                            trials.waiting = None;
+                            let run =
+                                self.dial(rank, grant, permit, sequence, span, credential.as_ref());
+                            race.used[run.index] = true;
+                            race.first[run.index].get_or_insert(now);
+                            race.runs.push(run);
+                            race.start_after =
+                                crate::util::saturating_deadline(now, CONTROLLER_STAGGER);
+                            continue;
+                        }
+                        Ok(None) => (next, full) = (pass.retry, pass.full),
+                        Err(OpenRefused) => return None,
                     }
                 }
             }
+            if !full {
+                owner.blocked();
+            }
+            Self::shake_hands(&mut race, config, now);
+            if race.runs.is_empty() && (ended || !race.used.contains(&false)) {
+                return None;
+            }
+            for run in &race.runs {
+                if let RunStage::Handshake { overdue, .. } = run.stage
+                    && !run.late
+                {
+                    next = super::deadline::earlier(next, Some(overdue));
+                }
+            }
+            let progress = std::future::poll_fn(|cx| {
+                for (i, run) in race.runs.iter_mut().enumerate() {
+                    let step = match &mut run.stage {
+                        RunStage::Dialing(work) => work
+                            .as_mut()
+                            .poll(cx)
+                            .map(|opened| RaceStep::Opened(i, Box::new(opened))),
+                        RunStage::Dialed(_) => Poll::Pending,
+                        RunStage::Handshake { work, .. } => work
+                            .as_mut()
+                            .poll(cx)
+                            .map(|(session, report)| RaceStep::Established(i, session, report)),
+                    };
+                    if step.is_ready() {
+                        return step;
+                    }
+                    let _ = run.watch.as_mut().poll(cx);
+                }
+                Poll::Pending
+            });
+            let step = tokio::select! {
+                biased;
+                step = progress => step,
+                () = super::deadline::sleep::<D>(clock, span.deadline), if !ended => RaceStep::Ended,
+                _ = domain.changed() => RaceStep::Changed,
+                _ = cache.changed() => RaceStep::Changed,
+                _ = registry.changed() => RaceStep::Changed,
+                () = super::deadline::sleep::<D>(clock, next) => RaceStep::Changed,
+            };
+            match step {
+                RaceStep::Ended => ended = true,
+                RaceStep::Changed => {}
+                RaceStep::Opened(i, opened) => match *opened {
+                    Ok(carrier) => race.runs[i].stage = RunStage::Dialed(carrier),
+                    Err(report) => self.fail(&mut race, i, report, trials),
+                },
+                RaceStep::Established(i, None, report) => self.fail(&mut race, i, report, trials),
+                RaceStep::Established(i, Some(session), report) => {
+                    let run = race.runs.remove(i);
+                    run.permit.confirm();
+                    Self::record(&run.permit, &report);
+                    trials.push(report);
+                    for run in &race.runs {
+                        trials.push(cancelled(&run.candidate));
+                    }
+                    return Some((run.index, session));
+                }
+            }
         }
+    }
+
+    fn fail(
+        &self,
+        race: &mut OpenRace<'_, D>,
+        i: usize,
+        report: TrialResult,
+        trials: &mut BootstrapError,
+    ) {
+        let run = race.runs.remove(i);
+        Self::record(&run.permit, &report);
+        trials.push(report);
+        race.failed(&run, self.moved(&run), self.cache.clock_domain().now());
+    }
+
+    /// Whether the candidate has another key now.
+    fn moved(&self, run: &OpenRun<'_, D>) -> bool {
+        run.permit
+            .start_handle()
+            .moved(self.candidate(run.index).key())
+    }
+
+    /// Follows what the cache, the network and the registry did to the
+    /// attempts.
+    fn review(&self, race: &mut OpenRace<'_, D>, trials: &mut BootstrapError, now: Instant) {
+        let mut i = 0;
+        while i < race.runs.len() {
+            let run = &race.runs[i];
+            let start = run.permit.start_handle();
+            let moved = self.moved(run);
+            let state = start.progress();
+            if moved || state.stopped {
+                if moved {
+                    start.leave();
+                }
+                let run = race.runs.remove(i);
+                trials.push(cancelled(&run.candidate));
+                race.failed(&run, moved, now);
+                continue;
+            }
+            if let RunStage::Handshake { overdue, .. } = run.stage
+                && now >= overdue
+                && !state.overdue
+            {
+                start.overdue(now, 0.0, None);
+            }
+            let state = start.progress();
+            if state.outdated && !run.outdated {
+                let index = run.index;
+                let run = &mut race.runs[i];
+                (run.late, run.outdated) = (true, true);
+                race.afresh(index);
+                race.start_after = now;
+            } else if state.overdue && !run.late {
+                race.overdue(i, now);
+            }
+            i += 1;
+        }
+    }
+
+    fn dial<'a>(
+        &'a self,
+        rank: Ranked<D>,
+        grant: Grant,
+        permit: AttemptPermit,
+        sequence: &Arc<AtomicU64>,
+        span: OpenSpan,
+        credential: Option<&Arc<dyn crate::CarrierCredential>>,
+    ) -> OpenRun<'a, D> {
+        let clock = self.cache.clock_domain();
+        let start = permit.start_handle();
+        let at = start.reserved();
+        let attempt = crate::util::saturating_deadline(at, self.attempt_timeout);
+        let deadline = span.deadline.map_or(attempt, |d| attempt.min(d));
+        let work = prepare_bootstrap(
+            rank.candidate.clone(),
+            clock,
+            sequence.clone(),
+            (at, deadline),
+            grant,
+            start.clone(),
+            credential.cloned(),
+        );
+        let watch = async move {
+            let (_fixed, mut end) = tokio::sync::watch::channel(deadline);
+            start.until_overdue::<D>(&mut end).await;
+            start.overdue(clock.now(), 0.0, None);
+            start.offer_permits::<D>(&end).await;
+            std::future::pending::<()>().await;
+        };
+        OpenRun {
+            candidate: rank.candidate,
+            index: rank.index,
+            permit,
+            stage: RunStage::Dialing(Box::pin(work)),
+            watch: Box::pin(watch),
+            late: false,
+            outdated: false,
+        }
+    }
+
+    /// Starts the next handshake unless one runs that is not overdue.
+    fn shake_hands<'a>(race: &mut OpenRace<'a, D>, config: &'a Arc<Config>, now: Instant) {
+        let mut runs = race.runs.iter();
+        if runs.any(|run| !run.late && matches!(run.stage, RunStage::Handshake { .. })) {
+            return;
+        }
+        let dialed = |run: &&mut OpenRun<'a, D>| matches!(run.stage, RunStage::Dialed(_));
+        let Some(run) = race.runs.iter_mut().find(dialed) else {
+            return;
+        };
+        let pending = RunStage::Dialing(Box::pin(std::future::pending()));
+        let RunStage::Dialed(opened) = std::mem::replace(&mut run.stage, pending) else {
+            unreachable!("a dialed run");
+        };
+        // The dial shows how fast the path answers.
+        let usual = opened
+            .open_time
+            .saturating_mul(3)
+            .clamp(Duration::from_secs(1), Duration::from_secs(3));
+        let candidate = run.candidate.clone();
+        run.stage = RunStage::Handshake {
+            work: Box::pin(async move { establish_bootstrap(&candidate, config, opened).await }),
+            overdue: crate::util::saturating_deadline(now, usual),
+        };
+    }
+
+    /// The next candidate an open may try, with its attempt.
+    ///
+    /// Untried candidates and those that do not cool go first. The host
+    /// asked for a session, so once nothing else is left to try, the
+    /// candidate whose cooldown ends first is tried now.
+    fn open_next(
+        &self,
+        owner: &Owner,
+        race: &OpenRace<'_, D>,
+        span: OpenSpan,
+        at: Instant,
+        pass: &mut OpenPass<'_>,
+    ) -> Result<Option<(Ranked<D>, Grant, AttemptPermit)>, OpenRefused> {
+        *pass.waiting = None;
+        let mut ranked = self.ranked();
+        ranked.retain(|rank| !race.used[rank.index]);
+        ranked.sort_by_key(|rank| race.first[rank.index].is_some());
+        let mut cooling = Vec::new();
+        for rank in ranked {
+            let mut times = self.cache.open_times(
+                rank.candidate.key(),
+                &rank.candidate,
+                (span.asked, span.most, at),
+            );
+            times.ready = times.ready.max(race.again[rank.index]);
+            match self.hold_open(owner, &rank.candidate, times, at, pass) {
+                OpenHold::Waits => continue,
+                OpenHold::Cools => {
+                    cooling.push((times, rank));
+                    continue;
+                }
+                OpenHold::Due => {}
+            }
+            if let Some((grant, permit)) = self.try_open(owner, &rank.candidate, at, pass)? {
+                return Ok(Some((rank, grant, permit)));
+            }
+            if pass.full {
+                return Ok(None);
+            }
+        }
+        if pass.others {
+            return Ok(None);
+        }
+        cooling.sort_by_key(|(times, _)| times.until);
+        for (times, rank) in cooling {
+            if let Some(ready) = times.ready.filter(|&ready| ready > at) {
+                pass.wait(times.reason(), ready);
+                break;
+            }
+            if let Some((grant, permit)) = self.try_open(owner, &rank.candidate, at, pass)? {
+                return Ok(Some((rank, grant, permit)));
+            }
+            if pass.full {
+                break;
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the candidate's pause, its cooldown or the host holds it back
+    /// in an open, noting until when.
+    fn hold_open(
+        &self,
+        owner: &Owner,
+        candidate: &Candidate<D>,
+        times: super::cache::OpenTimes,
+        at: Instant,
+        pass: &mut OpenPass<'_>,
+    ) -> OpenHold {
+        let start = StartKind::Open;
+        let gate = self.dial_after.gate(&candidate.id);
+        let after = gate.blocked(at);
+        let ready = times.ready.filter(|&ready| ready > at);
+        if after.is_none() && times.held.is_none() && ready.is_none() {
+            return OpenHold::Due;
+        }
+        let host = super::cache::HostGates::of(Some(&gate), start, at);
+        let admission = self
+            .cache
+            .candidate_admission(candidate.key(), candidate, start, host);
+        let peer = self
+            .cache
+            .next_candidate_retry(candidate.key(), candidate, start, at);
+        let cools = times.held.is_some();
+        let (hold, reason) = match admission {
+            Err(crate::RetryAdmission::PeerRetry) => (OpenHold::Waits, ControllerBlock::PeerRetry),
+            _ if after.is_some() => (OpenHold::Waits, ControllerBlock::DialAfter),
+            _ if cools => (OpenHold::Cools, times.reason()),
+            _ => (OpenHold::Waits, times.reason()),
+        };
+        // A candidate that only pauses goes first once it is ready.
+        pass.others |= after.is_some() || !cools && reason != ControllerBlock::PeerRetry;
+        if let Some(until) = peer.max(after).max(ready).max(times.held) {
+            pass.wait(reason, until);
+        }
+        self.suppress_due(owner, candidate, start, reason);
+        hold
+    }
+
+    fn try_open(
+        &self,
+        owner: &Owner,
+        candidate: &Candidate<D>,
+        at: Instant,
+        pass: &mut OpenPass<'_>,
+    ) -> Result<Option<(Grant, AttemptPermit)>, OpenRefused> {
+        let gate = self.dial_after.gate(&candidate.id);
+        match self.grant_attempt(owner, candidate, 1, StartKind::Open, true, &gate) {
+            Ok(granted) => return Ok(Some(granted)),
+            Err(ControllerBlock::OwnerClosed | ControllerBlock::QueueFull) => {
+                return Err(OpenRefused);
+            }
+            Err(ControllerBlock::Execution | ControllerBlock::Cleanup) => pass.full = true,
+            Err(ControllerBlock::PeerRetry) => {
+                let retry = self.cache.next_candidate_retry(
+                    candidate.key(),
+                    candidate,
+                    StartKind::Open,
+                    at,
+                );
+                if let Some(retry) = retry {
+                    pass.wait(ControllerBlock::PeerRetry, retry);
+                }
+            }
+            Err(_) => pass.others = true,
+        }
+        Ok(None)
     }
 
     pub(super) fn suppress_due(
         &self,
         owner: &Owner,
         candidate: &Candidate<D>,
-        start: super::cache::StartKind,
+        start: StartKind,
         reason: ControllerBlock,
     ) {
         let key = candidate.key();
@@ -1492,25 +1811,26 @@ impl<D: Driver> ChoiceSource<D> {
         owner: &Owner,
         candidate: &Candidate<D>,
         cleanup: usize,
-        recovery: bool,
+        start: StartKind,
         keep_pending: bool,
         gate: &super::controller::DialGate,
     ) -> Result<(Grant, AttemptPermit), ControllerBlock> {
         let key = candidate.key();
         let suppress = |reason| {
             let block = ControllerBlock::from_admission(reason);
-            self.suppress_due(owner, candidate, gate.start_kind(recovery), block);
+            self.suppress_due(owner, candidate, start, block);
             block
         };
         let at = self.cache.clock_domain().now();
         if let Err(reason) = self.cache.candidate_admission(
             key,
             candidate,
-            recovery,
-            gate.recovery_cutoff(),
-            super::cache::HostGates::of(Some(gate), recovery, at),
+            start,
+            super::cache::HostGates::of(Some(gate), start, at),
         ) {
-            owner.blocked();
+            if !keep_pending {
+                owner.blocked();
+            }
             return Err(suppress(reason));
         }
         let mut refused = None;
@@ -1522,7 +1842,7 @@ impl<D: Driver> ChoiceSource<D> {
             keep_pending,
             || {
                 self.cache
-                    .begin(key, candidate, recovery, Some(gate.clone()))
+                    .begin(key, candidate, start, Some(gate.clone()))
                     .map(|permit| permit.with_opportunity(owner.starts.clone()))
                     .map_err(|reason| {
                         refused = Some(reason);
@@ -1531,7 +1851,9 @@ impl<D: Driver> ChoiceSource<D> {
             },
         );
         if let Some(reason) = refused {
-            owner.blocked();
+            if !keep_pending {
+                owner.blocked();
+            }
             suppress(reason);
         } else if let Err(
             block @ (ControllerBlock::Execution
@@ -1539,22 +1861,33 @@ impl<D: Driver> ChoiceSource<D> {
             | ControllerBlock::QueueFull),
         ) = grant
         {
-            self.suppress_due(owner, candidate, gate.start_kind(recovery), block);
+            self.suppress_due(owner, candidate, start, block);
+            let due = match start {
+                StartKind::Open => true,
+                StartKind::Recovery { stagger, .. } => stagger.is_none_or(|due| due <= at),
+                StartKind::Ordinary => false,
+            };
+            if due && block != ControllerBlock::QueueFull {
+                owner.stop_silent(at);
+            }
         }
-        grant
+        grant.map(|(grant, permit)| {
+            let work = grant.work();
+            (grant, permit.with_work(work))
+        })
     }
 
     /// Charges an attempt's outcome to the key it started under.
-    fn record(&self, candidate: &Candidate<D>, feedback: CandidateOutcome, start_cooling: bool) {
-        let outcome = match feedback {
+    fn record(permit: &AttemptPermit, trial: &TrialResult) {
+        let outcome = match trial.outcome {
+            _ if trial.expired => return permit.start_handle().timed_out(),
             CandidateOutcome::Usable => CacheOutcome::Usable,
             CandidateOutcome::Refused | CandidateOutcome::Failed | CandidateOutcome::TimedOut => {
                 CacheOutcome::Failed
             }
             CandidateOutcome::Cancelled => return,
         };
-        self.cache
-            .record(candidate.key(), candidate, outcome, start_cooling);
+        permit.start_handle().handshake(outcome, None);
     }
 
     pub(super) fn feedback(&self, candidate: &Candidate<D>) -> FeedbackSource {
@@ -1571,6 +1904,23 @@ pub(super) struct FeedbackSource {
     cache: CarrierCache,
     key: super::cache::Key,
     outage: Option<super::cache::OutageLog>,
+}
+
+/// A drop whose charge waits for what the pipe's connection tells.
+#[cfg(feature = "tokio")]
+pub(super) struct DueDrop {
+    source: FeedbackSource,
+    outcome: CacheOutcome,
+    observation: CarrierObservation,
+}
+
+#[cfg(feature = "tokio")]
+impl DueDrop {
+    pub(super) fn charge(mut self, failure: Option<Arc<crate::CarrierFailureEvent>>) {
+        self.observation.physical_failure = failure;
+        self.source.observation(self.outcome, self.observation);
+        self.source.cache.fault_charged(&self.source.key);
+    }
 }
 
 impl FeedbackSource {

@@ -1,6 +1,7 @@
 //! A listener for the std driver: the steps of the tokio one, on the caller's thread. New
 //! sessions are accepted and Joins verified over the same `ListenerCore` and session
-//! operations. Split carriers, lanes and admissions are tokio's.
+//! operations, and carriers pass the same admission ([`entry`]). Split carriers and
+//! lanes are tokio's.
 //!
 //! What both listeners decide is decided once: the first record's classification, the
 //! slots, stalls and evictions, and whether a new session is admitted
@@ -11,7 +12,6 @@
 //! too would mean one listener over both I/O models, the blocking one emulated with
 //! futures or the other way round, at the cost of a thread or a task per carrier.
 
-use crate::atomic::AtomicU64;
 use std::collections::{HashMap, VecDeque};
 use std::io;
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
@@ -25,22 +25,28 @@ use super::blocking::{
 };
 use super::bootstrap::{CarrierSetup, Queued, SetupHost, SetupListener};
 use super::handle::{self, Driver, Shared};
-use super::setup::{Authority, CommitError, ListenerLock, Setup, SlotTable, Transfer};
+use super::setup::{
+    AdmissionCounts, AdmissionVariants, Authority, CommitError, ListenerLock, Setup, SlotTable,
+    Transfer,
+};
 use crate::proto::VarInt;
 use crate::proto::exporter::CarrierExporter;
 use crate::proto::listener::{
-    AdmissionStats, CarrierId, CarrierIdentity, Classified, Entered, HandleError, ListenerConfig,
-    ListenerCore, ListenerLimits, ListenerStats, RejectAction, RejectError, RejectInfo, Slot,
+    CarrierId, CarrierIdentity, Classified, Entered, HandleError, ListenerConfig, ListenerCore,
+    ListenerLimits, ListenerStats, RejectAction, RejectError, RejectInfo, Slot,
 };
 use crate::proto::record::Framing;
 use crate::proto::session::{CarrierError, CarrierPayment, Config};
 use crate::proto::setup::{Close, Ending, SetupClock};
 use crate::shaping::EstablishReceipts;
 
+mod entry;
+pub use entry::{Entry, Fallback, Takeover};
+
 /// Where a carrier comes from.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PipeHint {
-    /// The carrier's source, for the per-source limit and the transform.
+    /// The carrier's source, for its share of the slots and the transform.
     pub source: Option<SocketAddr>,
 }
 
@@ -67,10 +73,44 @@ impl std::fmt::Debug for InboundTransform {
     }
 }
 
+/// What a blocking [`Listener`] runs on its carriers beside its configuration.
+#[derive(Debug, Clone, Default)]
+pub struct ListenerHooks {
+    /// What every carrier passes through before its first record is read.
+    pub inbound_transform: Option<InboundTransform>,
+    /// Given the carriers the admission hands back
+    /// ([`AdmissionVerdict::Fallback`](crate::AdmissionVerdict::Fallback),
+    /// [`AdmissionVerdict::Takeover`](crate::AdmissionVerdict::Takeover)); without one
+    /// they are stalled.
+    pub fallback: Option<Fallback>,
+}
+
+impl ListenerHooks {
+    /// With an inbound transform.
+    #[must_use]
+    pub fn with_inbound_transform(mut self, transform: InboundTransform) -> Self {
+        self.inbound_transform = Some(transform);
+        self
+    }
+
+    /// With a fallback.
+    #[must_use]
+    pub fn with_fallback(mut self, fallback: Fallback) -> Self {
+        self.fallback = Some(fallback);
+        self
+    }
+}
+
+impl From<InboundTransform> for ListenerHooks {
+    fn from(transform: InboundTransform) -> Self {
+        Self::default().with_inbound_transform(transform)
+    }
+}
+
 #[derive(Default)]
 struct Counts {
     common: super::setup::ListenerCounts,
-    stall_overflow: AtomicU64,
+    admission: AdmissionCounts,
 }
 
 struct State {
@@ -79,10 +119,8 @@ struct State {
     accept: VecDeque<Queued<Session>>,
     /// The closers of the carriers being set up: eviction and `close` end their calls.
     carriers: HashMap<CarrierId, Arc<Closer>>,
-    /// The slots of stalled carriers evicted for a new carrier, until each saw it.
-    evicted_slots: Vec<Slot>,
-    /// The stalled carriers by slot: an eviction ends their setup at once.
-    stalled: Vec<(Slot, CarrierId)>,
+    /// The carriers that hold a slot, to end the one a new carrier displaces.
+    places: HashMap<Slot, CarrierId>,
     closed: bool,
     /// The addresses `serve` accepts on, which `close` connects to so that
     /// a blocked accept returns.
@@ -102,6 +140,11 @@ type Target = Option<Arc<Shared<Blocking>>>;
 struct Inner {
     config: Arc<Config>,
     transform: Option<InboundTransform>,
+    admission: Option<crate::Admission>,
+    fallback: Option<Fallback>,
+    trusted: crate::TrustedProxies,
+    /// Draws the admission's stall duration of a source.
+    stall_key: crate::util::HmacSha256,
     /// What the setups of its carriers share.
     host: Arc<SetupHost>,
     /// The longest stall of a refused Establish, drawn.
@@ -236,9 +279,9 @@ fn wake_stopped(st: &State, id: Option<CarrierId>, wakes: &mut super::wake::Wake
 /// socket with [`Listener::serve`], and take sessions with [`Listener::accept`]. Cheap to
 /// clone. A carrier needs a closer for the timeouts to end a blocked call: `PipeIo::from_tcp`
 /// has one, others take [`PipeIo::with_closer`]; one without is not taken
-/// ([`HandleError::SetupFailed`]). Admission and the Tokio fallback are
-/// available on the Tokio listener. Supply a blocking transform to
-/// [`Listener::new`] for blocking carrier setup.
+/// ([`HandleError::SetupFailed`]). The admission of its [`ListenerConfig`] decides as on the
+/// tokio listener; the fallback and the inbound transform are blocking ones
+/// ([`ListenerHooks`]).
 #[derive(Clone)]
 pub struct Listener {
     inner: Arc<Inner>,
@@ -263,8 +306,7 @@ impl SlotTable for Inner {
     fn release(&self, slot: Slot) {
         let mut st = self.lock();
         st.core.release(slot);
-        st.evicted_slots.retain(|&e| e != slot);
-        st.stalled.retain(|s| s.0 != slot);
+        st.places.remove(&slot);
     }
 
     fn commit(
@@ -291,8 +333,9 @@ impl SlotTable for Inner {
 type Pending = super::setup::Registration<Inner>;
 
 impl Listener {
-    /// A listener of sessions of `config`. The admission, the fallback and the tokio
-    /// transform of `limits` belong to the tokio driver's listener and must be unset.
+    /// A listener of sessions of `config`. The fallback and the inbound transform are
+    /// those of `hooks`; the ones of `limits` are futures of the tokio driver's listener
+    /// and must be unset.
     ///
     /// # Errors
     ///
@@ -302,35 +345,30 @@ impl Listener {
     pub fn new(
         config: impl Into<Arc<Config>>,
         limits: ListenerConfig,
-        transform: Option<InboundTransform>,
+        hooks: ListenerHooks,
     ) -> Result<Self, crate::ConnectError> {
-        Self::with_stall_max(
-            config,
-            limits,
-            transform,
-            crate::proto::admission::draw_stall_max(),
-        )
+        let stall_max = limits
+            .admission
+            .as_ref()
+            .map_or_else(crate::proto::admission::draw_stall_max, |a| {
+                a.stall_interval().1
+            });
+        Self::with_stall_max(config, limits, hooks, stall_max)
     }
 
     /// [`Listener::new`] with the longest stall of a refused Establish.
     fn with_stall_max(
         config: impl Into<Arc<Config>>,
         limits: ListenerConfig,
-        transform: Option<InboundTransform>,
+        hooks: ListenerHooks,
         stall_max: Duration,
     ) -> Result<Self, crate::ConnectError> {
         use crate::ConnectError::InvalidConfig;
-        if limits.admission.is_some() {
-            return Err(InvalidConfig(crate::InvalidConfig::new(
-                "ListenerConfig::admission",
-                "the std driver's listener runs no admission",
-            )));
-        }
         #[cfg(feature = "tokio")]
         if limits.inbound_transform.is_some() || limits.fallback.is_some() {
             return Err(InvalidConfig(crate::InvalidConfig::new(
                 "ListenerConfig::inbound_transform",
-                "the std driver's listener runs no tokio transform or fallback",
+                "the std driver's listener takes its transform and fallback as ListenerHooks",
             )));
         }
         limits.validate().map_err(InvalidConfig)?;
@@ -344,10 +382,18 @@ impl Listener {
             account.ledger.clone(),
             locators.pending.clone(),
         ));
+        let mut stall_key = [0u8; 32];
+        for c in stall_key.as_chunks_mut::<8>().0 {
+            *c = crate::util::random_u64().to_le_bytes();
+        }
         let inner = Arc::new(Inner {
             locators,
             config,
-            transform,
+            transform: hooks.inbound_transform,
+            admission: limits.admission.clone(),
+            fallback: hooks.fallback,
+            trusted: limits.trusted_proxies.clone(),
+            stall_key: crate::util::HmacSha256::new(&stall_key),
             host,
             stall_max,
             st: Mutex::new(State {
@@ -355,8 +401,7 @@ impl Listener {
                 live: super::setup::Sessions::default(),
                 accept: VecDeque::new(),
                 carriers: HashMap::new(),
-                stalled: Vec::new(),
-                evicted_slots: Vec::new(),
+                places: HashMap::new(),
                 stop_wakers: Vec::new(),
                 stop_key: 0,
                 closed: false,
@@ -386,9 +431,19 @@ impl Listener {
     /// The [`HandleError`] that says why the carrier was not used; the carrier
     /// is closed.
     pub fn handle_pipe(&self, pipe: PipeIo, hint: PipeHint) -> Result<(), HandleError> {
+        self.take(pipe, hint, None)
+    }
+
+    /// [`Self::handle_pipe`] with the carrier's outer handshake, if it is still to run.
+    fn take(
+        &self,
+        pipe: PipeIo,
+        hint: PipeHint,
+        outer: Option<entry::Outer<'_>>,
+    ) -> Result<(), HandleError> {
         let incoming = Setup::new(Authority::listener(&self.inner), pipe);
         let mut carrier = None;
-        let r = self.handle(incoming, hint, &mut carrier);
+        let r = self.handle(incoming, hint, outer, &mut carrier);
         match (&carrier, &r) {
             (Some(carrier), r) => carrier.conclude(r),
             (None, Err(e)) => SetupListener::count(&*self.inner, e),
@@ -401,7 +456,8 @@ impl Listener {
     fn handle(
         &self,
         mut incoming: Carrier,
-        hint: PipeHint,
+        mut hint: PipeHint,
+        outer: Option<entry::Outer<'_>>,
         set_up: &mut Option<CarrierSetup>,
     ) -> Result<(), HandleError> {
         let (held, pipe) = incoming.parts();
@@ -419,7 +475,8 @@ impl Listener {
         };
         let interrupt = super::setup::Interrupt::new(closer);
         let closer = interrupt.closer();
-        // Its slots first, before anything is read: none, and it is closed at once.
+        // Its slot first, before anything is read: none, and it is closed at once.
+        let mut displaced = None;
         let mut wakes = super::wake::WakeList::default();
         let arrived = SetupListener::now(inner);
         let id = held.reserve(&self.inner, || {
@@ -432,25 +489,25 @@ impl Listener {
             }
             let slot = match inner.counts.common.enter(&mut st.core, key) {
                 Entered::Taken { slot, evicted } => {
-                    if let Some(e) = evicted {
-                        // Woken below, after the lock. Out of setup now, as
-                        // on the tokio listener: its waits end.
-                        st.evicted_slots.push(e);
-                        if let Some(i) = st.stalled.iter().position(|s| s.0 == e) {
-                            let (_, gone) = st.stalled.swap_remove(i);
-                            st.carriers.remove(&gone);
-                            wake_stopped(&st, Some(gone), &mut wakes);
-                        }
+                    // Out of setup now: its waits end, and its calls once
+                    // the lock is released.
+                    if let Some(gone) = evicted.and_then(|old| st.places.remove(&old)) {
+                        displaced = st.carriers.remove(&gone);
+                        wake_stopped(&st, Some(gone), &mut wakes);
                     }
                     slot
                 }
-                Entered::SourceFull | Entered::Full => return Err(HandleError::Refused),
+                Entered::Full => return Err(HandleError::Refused),
             };
             let id = st.core.open(None, pipe.handshake_framing());
             st.carriers.insert(id, closer.clone());
+            st.places.insert(slot, id);
             Ok((slot, id))
         })?;
         drop(wakes);
+        if let Some(close) = displaced {
+            close(Shutdown::Both);
+        }
         let attachment = pipe.attachment.get_or_insert_default().clone();
         held.bind(&attachment);
         held.register(id);
@@ -459,7 +516,11 @@ impl Listener {
             id,
         });
         let times = SetupClock::new(arrived, &self.limits());
-        times.begin_first(arrived);
+        // Otherwise the first record is next once those are over.
+        let staged = outer.is_some() || inner.admission.is_some();
+        if !staged {
+            times.begin_first(arrived);
+        }
         let identity = CarrierIdentity {
             info: hint.source.map_or_else(crate::CarrierInfo::new, |source| {
                 crate::CarrierInfo::new()
@@ -483,7 +544,39 @@ impl Listener {
             // The listener closed meanwhile.
             return alarm.finish(pipe, Ending::stopped());
         }
+        let mut bound_prefix = None;
+        if staged {
+            let mut served = false;
+            let passed = incoming.prepare_blocking(|held, pipe| {
+                let owners = (&carrier, &alarm, &interrupt);
+                let mut entry = Entry::new((&self.inner, &pending), owners, held, hint);
+                let passed = entry.run(pipe, outer);
+                passed.map_err(|stopped| match stopped {
+                    entry::Stopped::Served => {
+                        served = true;
+                        HandleError::NotAdmitted
+                    }
+                    entry::Stopped::Failed(HandleError::NotAdmitted) if entry.gave_way() => {
+                        HandleError::Refused
+                    }
+                    entry::Stopped::Failed(why) => why,
+                })
+            });
+            incoming = match passed {
+                Ok(passed) => passed.map(|(mut pipe, passed)| {
+                    hint.source = passed.source;
+                    bound_prefix = passed.bound_prefix;
+                    pipe.attachment = Some(attachment.clone());
+                    pipe
+                }),
+                Err(_) if served => return Ok(()),
+                Err(why) => return Err(why),
+            };
+            let (_, pipe) = incoming.parts();
+            inner.lock().core.set_framing(id, pipe.handshake_framing());
+        }
         if let Some(t) = &inner.transform {
+            let (_, pipe) = incoming.parts();
             pipe.setup = Some(carrier.clone());
             let adopt = |mut pipe: PipeIo| {
                 interrupt.replace(pipe.shared_closer().ok_or(HandleError::SetupFailed)?)?;
@@ -498,6 +591,7 @@ impl Listener {
             inner.lock().core.set_framing(id, pipe.handshake_framing());
         }
         let (held, pipe) = incoming.parts();
+        pipe.bound_prefix = bound_prefix;
         if let Some(exporter) = pipe.exporter_ref().filter(|e| !e.is_resolved()) {
             let stop = async {
                 let _ = super::hooks::first(inner.stopped(Some(id)), alarm.watchdog.ended()).await;
@@ -774,9 +868,8 @@ impl Listener {
     }
 
     /// The reject policy for `info`, refused at `refused`: closed, or stalled without a
-    /// byte until [`super::setup::stall_end`], the listener closes or a new carrier evicts it, keeping its slots; closed at once, counted as
-    /// `stall_overflow`, when its source holds its maximum of stalls or the listener's
-    /// stalls hold half of `max_pending`.
+    /// byte until [`super::setup::stall_end`], the listener closes or a new carrier
+    /// displaces it, keeping its slot.
     fn reject_action(
         &self,
         (info, refused): (&RejectInfo, Instant),
@@ -800,11 +893,8 @@ impl Listener {
             };
             let mut st = self.inner.lock();
             if st.closed || !st.core.stall(slot) {
-                drop(st);
-                self.inner.counts.stall_overflow.fetch_add(1, Relaxed);
                 return;
             }
-            st.stalled.push((slot, id));
             drop(st);
             if held.stall().is_err() {
                 return;
@@ -928,7 +1018,10 @@ impl Listener {
                         return Err(HandleError::Refused);
                     }
                     st.live.queue(session.shared().id)?;
-                    authority.release_published_slot(|slot| st.core.release(slot));
+                    authority.release_published_slot(|slot| {
+                        st.core.release(slot);
+                        st.places.remove(&slot);
+                    });
                     st.accept.push_back(carrier.publish(session));
                     inner.counts.common.sessions.fetch_add(1, Relaxed);
                     drop(st);
@@ -1002,6 +1095,7 @@ impl Listener {
             overhead: pipe.overhead(),
             max_record: pipe.record_limit(),
             kind: pipe.carrier(),
+            variant: pipe.variant().cloned(),
             reports_failure: pipe.reports_failure,
             payment,
         };
@@ -1162,7 +1256,7 @@ impl Listener {
                 }
             };
             if acc.sends_on_pipe() {
-                pipe.register_carrier_stats();
+                pipe.register_carrier_stats(super::NOTSENT_LOWAT_MULTIPATH);
             }
             // A pipe held for its activation hook: spawned after the hook.
             let mut held = None;
@@ -1290,13 +1384,28 @@ impl Listener {
         }
     }
 
-    /// Accepts on `tcp`, one thread per carrier, until the listener closes.
+    /// Accepts on `tcp`, one thread per carrier, until the listener closes. The PROXY
+    /// protocol header of an intermediary the listener trusts to send one is read first
+    /// ([`ListenerConfig::trusted_proxies`]).
     ///
     /// # Errors
     ///
     /// Only the error of setting `tcp` non-blocking; accept errors are
     /// waited out.
     pub fn serve(&self, tcp: &TcpListener) -> io::Result<()> {
+        if self.inner.trusted.proxy_protocol() {
+            return self.adapter().serve_with(tcp, |_, pipe| Ok(Some(pipe)));
+        }
+        self.serve_carriers(tcp, |l, pipe, hint| {
+            let _ = l.handle_pipe(pipe, hint);
+        })
+    }
+
+    fn serve_carriers(
+        &self,
+        tcp: &TcpListener,
+        handle: impl Fn(&Self, PipeIo, PipeHint) + Send + Sync + 'static,
+    ) -> io::Result<()> {
         // Blocking accepts: `close` wakes a waiting one with a connection of
         // its own to the socket's address.
         tcp.set_nonblocking(false)?;
@@ -1314,7 +1423,7 @@ impl Listener {
             }
             st.serving.push(wake);
         }
-        let served = self.accept_loop(|| tcp.accept());
+        let served = self.accept_loop(|| tcp.accept(), &Arc::new(handle));
         self.inner.lock().serving.retain(|a| *a != wake);
         served
     }
@@ -1322,6 +1431,7 @@ impl Listener {
     fn accept_loop(
         &self,
         mut accept: impl FnMut() -> io::Result<(TcpStream, SocketAddr)>,
+        handle: &Arc<impl Fn(&Self, PipeIo, PipeHint) + Send + Sync + 'static>,
     ) -> io::Result<()> {
         loop {
             let accepted = accept();
@@ -1330,13 +1440,13 @@ impl Listener {
             }
             match accepted {
                 Ok((stream, peer)) => {
-                    let l = self.clone();
+                    let (l, handle) = (self.clone(), handle.clone());
                     let spawned =
                         thread::Builder::new()
                             .name("zmux-carrier".into())
                             .spawn(move || {
                                 let hint = PipeHint { source: Some(peer) };
-                                let _ = l.handle_pipe(PipeIo::from_tcp(stream), hint);
+                                handle(&l, PipeIo::from_tcp(stream), hint);
                             });
                     if spawned.is_err() {
                         thread::sleep(super::ACCEPT_BACKOFF);
@@ -1515,10 +1625,13 @@ impl Listener {
     #[must_use]
     pub fn stats(&self) -> ListenerStats {
         let c = &self.inner.counts;
-        c.common.snapshot(AdmissionStats {
-            stall_overflow: c.stall_overflow.load(Relaxed),
-            ..AdmissionStats::default()
-        })
+        c.common.snapshot(c.admission.snapshot())
+    }
+
+    /// What the admission decided, by the labels of its decisions.
+    #[must_use]
+    pub fn variant_stats(&self) -> AdmissionVariants {
+        self.inner.counts.admission.variants()
     }
 }
 
@@ -1536,6 +1649,46 @@ impl ListenerAdapter<'_> {
     /// nowhere else.
     pub fn count_setup_failure(&self) {
         SetupListener::count(&*self.listener.inner, &HandleError::SetupFailed);
+    }
+
+    /// [`Listener::handle_pipe`] of a carrier whose outer handshake (TLS, a WebSocket
+    /// upgrade) is still to run: `outer` runs it on the calling thread, the carrier
+    /// holding its slot and bounded by the listener's `handshake_timeout`, and returns the
+    /// carrier it made (see [`PipeIo::layered`]), or `None` when it ended the connection
+    /// itself ([`Entry::stall`], [`Entry::fall_back`], a refused request). The admission
+    /// and the inbound transform follow, and the first record's timeout starts after them.
+    ///
+    /// # Errors
+    ///
+    /// As for [`Listener::handle_pipe`]; a handshake that failed is
+    /// [`HandleError::SetupFailed`], or [`HandleError::NotAdmitted`] where an admission
+    /// counts it.
+    pub fn handle_with(
+        &self,
+        pipe: PipeIo,
+        hint: PipeHint,
+        outer: impl FnOnce(&mut Entry<'_>, PipeIo) -> io::Result<Option<PipeIo>>,
+    ) -> Result<(), HandleError> {
+        self.listener.take(pipe, hint, Some(Box::new(outer)))
+    }
+
+    /// [`Listener::serve`] with `outer` as the handshake of every connection
+    /// ([`ListenerAdapter::handle_with`]).
+    ///
+    /// # Errors
+    ///
+    /// As for [`Listener::serve`].
+    pub fn serve_with(
+        &self,
+        tcp: &TcpListener,
+        outer: impl Fn(&mut Entry<'_>, PipeIo) -> io::Result<Option<PipeIo>> + Send + Sync + 'static,
+    ) -> io::Result<()> {
+        self.listener.serve_carriers(tcp, move |l, pipe, hint| {
+            let _ = l.adapter().handle_with(pipe, hint, |entry, mut pipe| {
+                entry.read_proxy_header(&mut pipe)?;
+                outer(entry, pipe)
+            });
+        })
     }
 }
 
@@ -1878,14 +2031,19 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    use super::{InboundTransform, Listener, PipeHint};
+    use super::{InboundTransform, Listener, ListenerHooks, PipeHint};
     use crate::driver::blocking::PipeIo;
     use crate::proto::listener::{HandleError, ListenerConfig, Refused, RejectError};
     use crate::proto::session::Config;
 
     #[test]
     fn serve_goes_on_after_an_accept_error() {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(
+            Config::default(),
+            ListenerConfig::default(),
+            ListenerHooks::default(),
+        )
+        .unwrap();
         let (reentered, accepting) = mpsc::channel();
         let (closed, resume) = mpsc::channel();
         let limit = Duration::from_secs(30);
@@ -1893,15 +2051,18 @@ mod tests {
             let listener = listener.clone();
             std::thread::spawn(move || {
                 let mut attempts = 0;
-                listener.accept_loop(|| {
-                    attempts += 1;
-                    if attempts == 2 {
-                        reentered.send(()).unwrap();
-                        resume.recv_timeout(limit).unwrap();
-                    }
-                    assert!(attempts <= 2);
-                    Err(std::io::ErrorKind::ConnectionAborted.into())
-                })
+                listener.accept_loop(
+                    || {
+                        attempts += 1;
+                        if attempts == 2 {
+                            reentered.send(()).unwrap();
+                            resume.recv_timeout(limit).unwrap();
+                        }
+                        assert!(attempts <= 2);
+                        Err(std::io::ErrorKind::ConnectionAborted.into())
+                    },
+                    &std::sync::Arc::new(|_: &Listener, _, _| {}),
+                )
             })
         };
         accepting.recv_timeout(limit).unwrap();
@@ -1912,7 +2073,12 @@ mod tests {
 
     #[test]
     fn ended_session_leaves_registry_before_closed_returns() {
-        let listener = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let listener = Listener::new(
+            Config::default(),
+            ListenerConfig::default(),
+            ListenerHooks::default(),
+        )
+        .unwrap();
         let (near, far) = pair();
         let setup = {
             let l = listener.clone();
@@ -1927,7 +2093,7 @@ mod tests {
         setup.join().unwrap().unwrap();
         let server = listener.accept().unwrap();
         assert_eq!(listener.inner.lock().live.accepted().len(), 1);
-        client.close(crate::VarInt::ZERO, b"");
+        let _ = client.close(crate::VarInt::ZERO, b"");
         server.closed().unwrap();
         assert!(listener.inner.lock().live.accepted().is_empty());
     }
@@ -1942,7 +2108,12 @@ mod tests {
             ..Default::default()
         });
         for fail_writer in [false, true] {
-            let listener = Listener::new(config.clone(), ListenerConfig::default(), None).unwrap();
+            let listener = Listener::new(
+                config.clone(),
+                ListenerConfig::default(),
+                ListenerHooks::default(),
+            )
+            .unwrap();
             let (near, far) = pair();
             let l = listener.clone();
             let setup = std::thread::spawn(move || {
@@ -2003,7 +2174,7 @@ mod tests {
                 p,
             ))
         });
-        Listener::with_stall_max(config, limits, Some(t), stall_max).unwrap()
+        Listener::with_stall_max(config, limits, t.into(), stall_max).unwrap()
     }
 
     fn pair() -> (TcpStream, TcpStream) {
@@ -2068,8 +2239,7 @@ mod tests {
                 accepting.handle_pipe(PipeIo::from_tcp(server), from(1))
             });
             assert_eq!(handled.join().unwrap(), Err(HandleError::Rejected));
-            let key = ListenerLimits::default().source_key(from(1).source.unwrap().ip());
-            assert_eq!(l.inner.lock().core.stalled(key).1, 1);
+            assert_eq!(l.inner.lock().core.stalled(), 1);
             tokio::time::timeout(Duration::from_secs(30), async {
                 while timers.recv().await.unwrap() != deadline {}
             })
@@ -2086,74 +2256,26 @@ mod tests {
             ..Default::default()
         };
         let l = refusing(Config::default(), 2, limits, long);
-        let key = ListenerLimits::default().source_key([192, 0, 2, 1].into());
         let (client, server) = pair();
         let accepting = l.clone();
         let handled =
             std::thread::spawn(move || accepting.handle_pipe(PipeIo::from_tcp(server), from(1)));
         assert_eq!(handled.join().unwrap(), Err(HandleError::Rejected));
-        assert_eq!(l.inner.lock().core.stalled(key).1, 0);
+        assert_eq!(l.inner.lock().core.stalled(), 0);
         closed_silently(client);
     }
 
-    /// A source keeps a slot for a new attempt: with `max_pending_per_source` 2 it stalls
-    /// one carrier, and the next refused one from it is closed at once; another source
-    /// still stalls. `close` ends the stalls.
-    ///
-    /// The setup result and the source stall count are observed independently.
-    #[test]
-    fn a_source_with_its_stalls_full_is_closed_at_once() {
-        let hour = Duration::from_secs(3600);
-        let limits = ListenerConfig {
-            limits: ListenerLimits {
-                max_pending_per_source: 2,
-                handshake_timeout: Some(hour),
-                ..ListenerLimits::default()
-            },
-            ..Default::default()
-        };
-        let l = refusing(Config::default(), 1, limits, hour);
-        let stalled = |key| l.inner.lock().core.stalled(key).1;
-        let key = ListenerLimits::default().source_key([192, 0, 2, 1].into());
-        let other_addr = SocketAddr::from(([198, 51, 100, 1], 3));
-        let other_key = ListenerLimits::default().source_key(other_addr.ip());
-        let (c1, s1) = pair();
-        assert_eq!(
-            l.handle_pipe(PipeIo::from_tcp(s1), from(1)),
-            Err(HandleError::Rejected)
-        );
-        let (c3, s3) = pair();
-        let hint = PipeHint {
-            source: Some(other_addr),
-        };
-        assert_eq!(
-            l.handle_pipe(PipeIo::from_tcp(s3), hint),
-            Err(HandleError::Rejected)
-        );
-        assert_eq!((stalled(key), stalled(other_key)), (1, 1));
-        let (c2, s2) = pair();
-        assert_eq!(
-            l.handle_pipe(PipeIo::from_tcp(s2), from(2)),
-            Err(HandleError::Rejected)
-        );
-        closed_silently(c2);
-        assert_eq!((stalled(key), stalled(other_key)), (1, 1));
-        l.close();
-        closed_silently(c1);
-        closed_silently(c3);
-    }
-
-    /// A carrier from a source that holds its share is closed at once, before anything is
+    /// A carrier from a source that holds every slot is closed at once, before anything is
     /// read, without the reject policy, and counted as refused.
     #[test]
-    fn a_carrier_over_its_source_limit_is_closed_at_once() {
+    fn a_carrier_without_a_slot_is_closed_at_once() {
         use crate::proto::listener::{OnReject, RejectAction};
         let reasons = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let seen = reasons.clone();
         let limits = ListenerConfig {
             limits: ListenerLimits {
                 first_record_timeout: Duration::from_secs(3600),
-                max_pending_per_source: 3,
+                max_pending: Some(3),
                 handshake_timeout: Some(Duration::from_secs(3600)),
                 ..ListenerLimits::default()
             },
@@ -2164,7 +2286,7 @@ mod tests {
             ..Default::default()
         };
         let (transform, entering) = track_setups();
-        let l = Listener::new(Config::default(), limits, Some(transform)).unwrap();
+        let l = Listener::new(Config::default(), limits, transform.into()).unwrap();
         let mut held = Vec::new();
         for port in 1..=3 {
             let (c, s) = pair();
@@ -2193,11 +2315,11 @@ mod tests {
         }
     }
 
-    /// With /24 and /56 source prefixes, addresses of one prefix share the per-source
-    /// bound and addresses of another prefix do not; values past the family's
+    /// With /24 and /56 source prefixes, the addresses of one prefix are one source, whose
+    /// newest carrier ends for one of another prefix once it holds every slot; values past the family's
     /// length are the configuration error.
     #[test]
-    fn source_prefixes_aggregate_the_per_source_bound() {
+    fn source_prefixes_aggregate_sources() {
         for bad in [(Some(33), None), (None, Some(129))] {
             let limits = ListenerConfig {
                 limits: ListenerLimits {
@@ -2207,12 +2329,12 @@ mod tests {
                 },
                 ..Default::default()
             };
-            assert!(Listener::new(Config::default(), limits, None).is_err());
+            assert!(Listener::new(Config::default(), limits, ListenerHooks::default()).is_err());
         }
         let limits = ListenerConfig {
             limits: ListenerLimits {
                 first_record_timeout: Duration::from_secs(3600),
-                max_pending_per_source: 2,
+                max_pending: Some(2),
                 source_prefix_v4: Some(24),
                 source_prefix_v6: Some(56),
                 handshake_timeout: Some(Duration::from_secs(3600)),
@@ -2221,7 +2343,7 @@ mod tests {
             ..Default::default()
         };
         let (transform, entering) = track_setups();
-        let l = Listener::new(Config::default(), limits, Some(transform)).unwrap();
+        let l = Listener::new(Config::default(), limits, transform.into()).unwrap();
         let at = |ip: &str| PipeHint {
             source: Some(SocketAddr::new(ip.parse().unwrap(), 4000)),
         };
@@ -2242,31 +2364,32 @@ mod tests {
                     c,
                     std::thread::spawn(move || lh.handle_pipe(PipeIo::from_tcp(s), hint)),
                 ));
-            }
-            for _ in 0..2 {
+                // The second is the newest.
                 entering.recv_timeout(WATCHDOG).unwrap();
             }
-            // A third address of the prefix: its share is taken.
+            // A third address of the prefix: no slot for it.
             let (c, s) = pair();
             assert_eq!(
                 l.handle_pipe(PipeIo::from_tcp(s), at(same)),
                 Err(HandleError::Refused)
             );
             closed_silently(c);
-            // Another prefix has its own share.
+            // Another prefix takes the place of its newest carrier.
             let (c, s) = pair();
             let (lh, hint) = (l.clone(), at(other));
-            held.push((
-                c,
-                std::thread::spawn(move || lh.handle_pipe(PipeIo::from_tcp(s), hint)),
-            ));
+            let task = std::thread::spawn(move || lh.handle_pipe(PipeIo::from_tcp(s), hint));
             entering.recv_timeout(WATCHDOG).unwrap();
+            let (mut gone, ended) = held.pop().unwrap();
+            // Its parameters may be out already.
+            let _ = gone.read_to_end(&mut Vec::new());
+            assert_eq!(ended.join().unwrap(), Err(HandleError::Refused));
+            held.push((c, task));
             for (c, t) in held {
                 drop(c);
                 let _ = t.join().unwrap();
             }
         }
-        assert_eq!(l.stats().refused, 2);
+        assert_eq!(l.stats().refused, 4);
         l.close();
     }
 
@@ -2278,9 +2401,8 @@ mod tests {
         }
     }
 
-    /// The listener's bound: stalls hold at most half of it (beyond, `stall_overflow`); a
-    /// new carrier with every slot taken evicts the oldest stall, and is closed at once,
-    /// counted as refused, when none is stalled.
+    /// A new carrier with every slot taken evicts the oldest stall, and is closed at
+    /// once, counted as refused, when none is stalled and its source has its share.
     #[test]
     fn the_global_bound_evicts_the_oldest_stall() {
         use crate::proto::listener::{OnReject, RejectAction};
@@ -2307,9 +2429,10 @@ mod tests {
             }
             Ok(pipe)
         });
-        let l = Listener::with_stall_max(Config::default(), limits, Some(transform), hour).unwrap();
+        let l =
+            Listener::with_stall_max(Config::default(), limits, transform.into(), hour).unwrap();
         let total = |l: &Listener| l.inner.lock().core.held(0).0;
-        let stalls = |l: &Listener| l.inner.lock().core.stalled(0).0;
+        let stalls = |l: &Listener| l.inner.lock().core.stalled();
         let refused = |port: u16| {
             let (c, s) = pair();
             assert_eq!(
@@ -2335,18 +2458,17 @@ mod tests {
         let mut stopped = std::pin::pin!(l.inner.stopped(Some(first)));
         let cx = &mut std::task::Context::from_waker(&waker);
         assert!(stopped.as_mut().poll(cx).is_pending());
-        // Half of 2 is stalled: the next is closed at once.
         let c2 = refused(2);
-        closed_silently(c2);
-        assert_eq!(l.stats().admission.stall_overflow, 1);
+        assert_eq!((total(&l), stalls(&l)), (2, 2));
+        // Every slot taken: the older stall goes, then the other.
         let (c3, t3) = silent(3);
-        entering.recv_timeout(WATCHDOG).unwrap();
-        assert_eq!(total(&l), 2);
-        // Every slot taken: the stall goes.
-        let (c4, t4) = silent(4);
         wake.recv_timeout(WATCHDOG).unwrap();
         assert!(stopped.as_mut().poll(cx).is_ready());
         closed_silently(c1);
+        entering.recv_timeout(WATCHDOG).unwrap();
+        assert_eq!(stalls(&l), 1);
+        let (c4, t4) = silent(4);
+        closed_silently(c2);
         entering.recv_timeout(WATCHDOG).unwrap();
         assert_eq!(total(&l), 2);
         assert_eq!(stalls(&l), 0);
@@ -2374,7 +2496,12 @@ mod tests {
     /// parameters, so that the peer reads why, as the tokio and Go listeners.
     #[test]
     fn blocking_session_refusal() {
-        let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let l = Listener::new(
+            Config::default(),
+            ListenerConfig::default(),
+            ListenerHooks::default(),
+        )
+        .unwrap();
         l.drain(b"maintenance");
         let (c, s) = pair();
         let client = std::thread::spawn(move || {
@@ -2412,7 +2539,12 @@ mod tests {
     /// An accept loop's setup failures are counted, as with the tokio listener.
     #[test]
     fn setup_failures_are_counted() {
-        let l = Listener::new(Config::default(), ListenerConfig::default(), None).unwrap();
+        let l = Listener::new(
+            Config::default(),
+            ListenerConfig::default(),
+            ListenerHooks::default(),
+        )
+        .unwrap();
         l.adapter().count_setup_failure();
         l.adapter().count_setup_failure();
         assert_eq!(l.stats().setup_failures, 2);

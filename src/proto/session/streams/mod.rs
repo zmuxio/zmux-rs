@@ -18,11 +18,14 @@ use std::collections::{HashMap, VecDeque};
 use std::hash::BuildHasherDefault;
 
 use super::CoreEvent;
-use super::stream::{self, ChunkPool, Offer, RecvPart, SendPart, Slab, Stream, StreamKey};
+use super::stream::{self, Blocked, ChunkPool, Offer, RecvPart, SendPart, Slab, Stream, StreamKey};
 use super::{config, di};
+use crate::proto::frame::Dir;
 use crate::util::IdHasher;
 
 use flow::RemoteStage;
+#[cfg(test)]
+pub(super) use flow::regular_delta;
 pub(super) use flow::{LocalDir, RecvFlow, RemoteDir, SendFlow, Stopped};
 pub(super) use share::SHARE_FLOOR;
 use spare::Spare;
@@ -33,6 +36,7 @@ type IdMap = HashMap<u64, StreamKey, BuildHasherDefault<IdHasher>>;
 #[derive(Debug, Default)]
 struct StreamIndex {
     room: Vec<share::RoomRequest>,
+    waiting: Waiting,
     /// Sum before clipping to u64, so closing a large window is exact.
     local_recv_window: u128,
     ids: IdMap,
@@ -119,6 +123,26 @@ pub(crate) struct Streams {
     capacity_waiters: Vec<StreamKey>,
     /// Discarded streams whose keys may still be in `capacity_waiters`.
     capacity_gone: usize,
+}
+
+/// Written bytes that wait for the peer, over the stream directions.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Waiting {
+    /// Beyond the window of their stream.
+    window: u64,
+    /// Of streams not open yet, per type.
+    unopened: [u64; 2],
+}
+
+impl Waiting {
+    /// The sum that counts `blocked` of a direction of type `dir`.
+    fn slot(&mut self, blocked: Blocked, dir: Dir) -> &mut u64 {
+        if blocked.unopened {
+            &mut self.unopened[di(dir)]
+        } else {
+            &mut self.window
+        }
+    }
 }
 
 impl Streams {
@@ -293,12 +317,6 @@ impl Streams {
         })
     }
 
-    pub(super) fn drop_tuner(&mut self, key: StreamKey) {
-        if let Some(t) = self.recv_mut(key).and_then(|r| r.tuner.take()) {
-            self.index.get_or_insert_default().spare.put_tuner(Some(t));
-        }
-    }
-
     pub(super) fn set_stream_window(&mut self, key: StreamKey, window: u64) {
         let r = self.recv_mut(key).expect("receiving stream");
         let old = std::mem::replace(&mut r.window, window);
@@ -311,11 +329,6 @@ impl Streams {
     /// Whether memory pressure is set.
     pub(super) fn memory_pressure(&self) -> bool {
         self.memory_pressure
-    }
-
-    pub(super) fn reset_trials(&mut self) {
-        self.recv_flow.tuner.pressure();
-        self.slab.discard_growth_samples();
     }
 
     pub(super) fn set_memory_pressure(&mut self, on: bool) -> bool {
@@ -470,7 +483,8 @@ impl Streams {
         ld.next_index += 1;
         s.id = Some(id);
         self.index.get_or_insert_default().ids.insert(id, key);
-        Some(s)
+        self.sync_waiting(key);
+        self.slab.get_mut(key)
     }
 
     /// A local bidirectional stream's receiving part leaves `n_local` of
@@ -498,7 +512,7 @@ impl Streams {
             self.stream_updates -= 1;
         }
         if let Some(send) = &s.send {
-            self.drop_holder(send);
+            self.drop_holder(s.dir, send);
             if send.cold().capacity_wait.is_some() {
                 // The stale key stays (a wake skips it); the list is
                 // compacted once at least half of it may be stale:
@@ -534,8 +548,7 @@ impl Streams {
         if let Some(send) = s.send {
             spare.put_send(send.buf);
         }
-        if let Some(mut recv) = s.recv {
-            spare.put_tuner(recv.tuner.take());
+        if let Some(recv) = s.recv {
             debug_assert_eq!(recv.held(), 0);
         }
     }
@@ -782,8 +795,7 @@ impl Streams {
                 .iter()
                 .map(|d| d.accept.capacity())
                 .sum::<usize>();
-        self.recv_flow.tuner.memory()
-            + self.slab.memory()
+        self.slab.memory()
             + self.index.as_deref().map_or(0, StreamIndex::heap_bytes)
             + self.chunks.memory(&self.slab)
             + self.sched.heap_bytes()

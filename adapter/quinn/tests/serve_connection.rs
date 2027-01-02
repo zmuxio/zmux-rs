@@ -30,10 +30,10 @@ struct Rig {
 }
 
 impl Rig {
-    fn new(admission: Option<Admission>, per_source: usize) -> Self {
+    fn new(admission: Option<Admission>, max_pending: usize) -> Self {
         let mut lc = ListenerConfig::default();
         lc.admission = admission;
-        lc.limits.max_pending_per_source = per_source;
+        lc.limits.max_pending = Some(max_pending);
         Self::with_listener(lc)
     }
 
@@ -220,7 +220,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
         .await
         .unwrap();
         let accepted = rig.listener.accept().await.unwrap();
-        assert_eq!(accepted.observation().pipe_stats()[0].lanes_in, 1);
+        assert_eq!(accepted.pipes()[0].lanes().receive.len(), 1);
 
         let (mut send, mut recv) = connection.open_bi().await.unwrap();
         send.write_all(b"blocked setup").await.unwrap();
@@ -262,7 +262,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
             }
         };
         tokio::join!(transfer, receive);
-        assert!(accepted.observation().pipe_stats()[0].lanes_in > 1);
+        assert!(accepted.pipes()[0].lanes().receive.len() > 1);
 
         // A later bidirectional stream can reach QUIC's bounded queue. It
         // never reaches the listener, and closing the final pipe reaps it.
@@ -277,7 +277,7 @@ async fn stopping_admission_reaps_setup_and_keeps_existing_lanes() {
             .is_pending()
         );
         assert_eq!(rig.listener.stats().sessions, 1);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = accepted.closed().await;
         service.wait().await.unwrap();
         let _ = connection.closed().await;
@@ -305,7 +305,7 @@ async fn an_adopted_connection_stays_open_after_its_last_pipe() {
         .await
         .unwrap();
         let accepted = rig.listener.accept().await.unwrap();
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = accepted.closed().await;
         drop((client, accepted, carrier, service));
         tokio::time::sleep(Duration::from_millis(300)).await;

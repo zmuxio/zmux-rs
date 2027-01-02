@@ -82,8 +82,8 @@ async fn the_write_overhead_reaches_the_shaper_factory() {
 }
 
 #[tokio::test]
-async fn pipe_stats_start_native_sampling_on_explicit_read() {
-    use zmux::{CarrierCounts, CarrierSource, PipeDirection};
+async fn traffic_samples_the_connection_and_looking_does_not() {
+    use zmux::{CarrierCounters, CarrierSource};
 
     let (a, b) = tokio::io::duplex(1 << 16);
     let calls = Arc::new(AtomicU64::new(0));
@@ -92,10 +92,11 @@ async fn pipe_stats_start_native_sampling_on_explicit_read() {
     let io = PipeIo::new(a)
         .with_carrier_conn(zmux::CarrierConnId::new(&owner))
         .with_carrier_counters(CarrierSource::Quinn, move || {
-            Some(CarrierCounts::Quic {
-                packets_sent: count.fetch_add(1, Relaxed),
-                packets_lost: 0,
-            })
+            Some(CarrierCounters::new(
+                zmux::LossUnit::QuicPackets,
+                count.fetch_add(1, Relaxed),
+                0,
+            ))
         });
     let (client, server) = tokio::join!(
         Session::start(io, zmux::Role::Client, Config::default()),
@@ -103,37 +104,33 @@ async fn pipe_stats_start_native_sampling_on_explicit_read() {
     );
     let client = client.unwrap();
     let server = server.unwrap();
-    assert_eq!(calls.load(Relaxed), 0);
-    assert!(
-        server
-            .observation()
-            .pipe_stats()
-            .remove(0)
-            .carrier_sample
-            .is_none()
-    );
+    let attached = calls.load(Relaxed);
+    assert!(attached <= 1, "one baseline at most: {attached}");
+    // Looking starts nothing.
+    for _ in 0..3 {
+        assert_eq!(server.snapshot().carriers, []);
+        let _ = client.snapshot();
+    }
+    tokio::task::yield_now().await;
+    assert_eq!(calls.load(Relaxed), attached);
 
-    let pipe = client.pipes().remove(0);
-    assert!(pipe.stats().unwrap().carrier_sample.is_none());
+    let mut send = client.open_uni(None).await.unwrap();
+    send.write_all(b"traffic").await.unwrap();
     let initial = tokio::time::timeout(Duration::from_secs(30), async {
         loop {
-            if let Some(sample) = pipe.stats().unwrap().carrier_sample {
+            if let Some(sample) = client.snapshot().carriers.pop() {
                 break sample;
             }
             tokio::task::yield_now().await;
         }
     })
     .await
-    .expect("the requested native sample was never published");
-    assert_eq!(initial.direction, PipeDirection::Out);
-    assert_eq!(initial.generation, 0);
-    assert_eq!(
-        initial.counts,
-        Some(CarrierCounts::Quic {
-            packets_sent: 0,
-            packets_lost: 0,
-        })
-    );
+    .expect("traffic did not have the carrier sampled");
+    let pipe = client.pipes().remove(0).stats();
+    assert_eq!(pipe.send.unwrap().carrier_id, Some(initial.carrier_id));
+    assert_eq!(initial.restarts, 0);
+    let counters = initial.counters.get().unwrap();
+    assert_eq!(counters.unit, zmux::LossUnit::QuicPackets);
 }
 
 #[tokio::test]
@@ -188,9 +185,8 @@ async fn receive_only_pipes_never_register_or_query() {
             } else {
                 server.pipe(added.id()).unwrap()
             };
-            let stats = receive.stats().unwrap();
-            assert!(stats.outbound.is_none());
-            assert!(stats.carrier_sample.is_none());
+            let stats = receive.stats();
+            assert!(stats.send.is_none());
             assert_eq!(receive_calls.load(Relaxed), 0);
         }
     })

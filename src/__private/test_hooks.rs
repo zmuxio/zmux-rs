@@ -28,6 +28,17 @@ pub fn advance_recovery(cache: &crate::control::CarrierCache, key: &str, kind: c
     cache.fixture_advance_recovery(key, kind);
 }
 
+/// The waits a key's recovery sequence drew since its last reset.
+#[cfg(feature = "tokio")]
+#[must_use]
+pub fn recovery_advances(
+    cache: &crate::control::CarrierCache,
+    key: &str,
+    kind: crate::CarrierKind,
+) -> u64 {
+    cache.fixture_recovery_advances(key, kind)
+}
+
 /// Candidate order used for opening a connection.
 #[cfg(feature = "tokio")]
 #[must_use]
@@ -135,6 +146,13 @@ pub fn splice_receive_state(
     session.fixture_splice_receive_state(stream)
 }
 
+/// The listener's slots in use.
+#[cfg(feature = "tokio")]
+#[must_use]
+pub fn listener_slots(listener: &crate::Listener) -> usize {
+    listener.slots()
+}
+
 /// Subscribes to committed listener counts.
 #[cfg(feature = "tokio")]
 #[must_use]
@@ -179,6 +197,15 @@ pub fn sample_scheduler_path(
     rate: Option<u64>,
 ) {
     core.sample_fixture_path(pipe, rtt, rate);
+}
+
+/// The delivery rate the scheduler estimates for a pipe.
+#[must_use]
+pub fn delivery_rate(
+    core: &crate::proto::session::SessionCore,
+    pipe: crate::PipeId,
+) -> Option<u64> {
+    core.fixture_delivery_rate(pipe)
 }
 
 /// Reads the scheduler's effective weights for the fixture's active tier.

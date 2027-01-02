@@ -28,8 +28,9 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use super::super::CoreEvent;
-use super::super::stream::{Age, SendPart, StreamKey};
+use super::super::stream::{Age, Blocked, SendPart, Stream, StreamKey};
 use super::Streams;
+use crate::proto::frame::Dir;
 
 /// Entry `at` of the waiting writers as a stream records it: one entry per
 /// stream slot at most, and slots are `u32`.
@@ -282,6 +283,7 @@ impl Streams {
     /// more bytes than its floor. `true` when it left the fair share: a larger share for the
     /// others, whose writers are to be woken.
     pub(in super::super) fn sync_holder(&mut self, key: StreamKey) -> bool {
+        self.sync_waiting(key);
         let Some(send) = self.send(key) else {
             return false;
         };
@@ -315,8 +317,71 @@ impl Streams {
         }
     }
 
+    /// What of a direction waits for the peer.
+    fn waiting_of(stream: &Stream) -> Blocked {
+        let Some(send) = stream.send.as_ref().filter(|s| !s.state.is_terminal()) else {
+            return Blocked::default();
+        };
+        let unsent = send.buf.len();
+        if stream.id.is_none() {
+            return Blocked {
+                bytes: unsent,
+                unopened: true,
+            };
+        }
+        let end = send.offset + send.preamble_left as u64 + unsent;
+        Blocked {
+            bytes: end.saturating_sub(send.max_data).min(unsent),
+            unopened: false,
+        }
+    }
+
+    /// Counts anew what of a direction waits for the peer, after its data, its
+    /// window or its identifier changed.
+    pub(in super::super) fn sync_waiting(&mut self, key: StreamKey) {
+        let Some(stream) = self.slab.get_mut(key) else {
+            return;
+        };
+        let blocked = Self::waiting_of(stream);
+        let dir = stream.dir;
+        let Some(send) = &mut stream.send else {
+            return;
+        };
+        let before = std::mem::replace(&mut send.waits.blocked, blocked);
+        if before != blocked {
+            let waiting = &mut self.index.get_or_insert_default().waiting;
+            *waiting.slot(before, dir) -= before.bytes;
+            *waiting.slot(blocked, dir) += blocked.bytes;
+        }
+    }
+
+    /// The written bytes that wait for a stream window, and those of streams
+    /// that the peer does not let open.
+    pub(in super::super) fn waiting(&self) -> (u64, u64) {
+        let waiting = self.index.as_deref().map(|i| i.waiting);
+        let waiting = waiting.unwrap_or_default();
+        #[cfg(debug_assertions)]
+        {
+            let mut all = super::Waiting::default();
+            for stream in self.slab.keys().filter_map(|k| self.slab.get(k)) {
+                let blocked = Self::waiting_of(stream);
+                *all.slot(blocked, stream.dir) += blocked.bytes;
+            }
+            debug_assert_eq!(all, waiting, "waiting bytes out of step");
+        }
+        let limited = (0..2)
+            .filter(|&d| self.local_dirs[d].next_index >= self.local_dirs[d].peer_max)
+            .map(|d| waiting.unopened[d])
+            .sum();
+        (waiting.window, limited)
+    }
+
     /// A stream leaves the table: it no longer counts in the fair share.
-    pub(super) fn drop_holder(&mut self, send: &SendPart) {
+    pub(super) fn drop_holder(&mut self, dir: Dir, send: &SendPart) {
+        let blocked = send.waits.blocked;
+        if let Some(index) = self.index.as_deref_mut() {
+            *index.waiting.slot(blocked, dir) -= blocked.bytes;
+        }
         if send.waiter.is_some() {
             self.waiters_gone += 1;
         }

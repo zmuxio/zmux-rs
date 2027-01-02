@@ -88,5 +88,5 @@ async fn client(addr: &str, authed: bool) {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("REFUSED {e}"),
     }
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
 }

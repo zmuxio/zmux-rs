@@ -324,7 +324,7 @@ macro_rules! memory_fields {
 memory_fields! {
     generation, committed, net_releasable, reserved_uncommitted, preamble_unsent,
     preamble_in_flight, flight_bytes, foreign, capsule_backing, datagram_metadata,
-    receive_descriptor_capacity, core_committed, carrier_committed, asyncio_committed,
+    core_committed, carrier_committed, asyncio_committed,
     asyncio_queued, asyncio_flushing, live_unique_backing, unfulfilled_credit_reserve,
     metadata_reserve, unspent_progress_workspace, loaned, gap_pinned, workspace_in_use,
     datagram_backing, carrier_backing, send_buffered, retained, recv_buffered,
@@ -556,8 +556,7 @@ impl MemoryBudget {
         }
         m.pressure = cut.pressure;
         m.committed = cut.used;
-        m.overflow = state.total.max(state.descriptors) > u128::from(u64::MAX);
-        m.receive_descriptor_capacity = u64::try_from(state.descriptors).unwrap_or(u64::MAX);
+        m.overflow = state.total > u128::from(u64::MAX);
         m.carrier_backing = u64::try_from(state.carrier_growth).unwrap_or(u64::MAX);
         m.carrier_committed = m.carrier_committed.saturating_add(m.carrier_backing);
         let (idle, delta) = self.0.cache_cut();
@@ -1080,7 +1079,6 @@ struct LedgerState {
     host: Option<Box<BudgetHost>>,
     snapshot: Snapshot,
     total: u128,
-    descriptors: u128,
     carrier_growth: u128,
 
     sequence: u64,
@@ -1252,7 +1250,6 @@ impl Ledger {
                     waits: None,
                     host: public.then(Box::default),
                     total: 0,
-                    descriptors: 0,
                     carrier_growth: 0,
                     sequence: 0,
                     coalesced: 0,
@@ -1666,12 +1663,6 @@ impl Ledger {
             u64::try_from(growth).unwrap_or(u64::MAX),
             writes,
         )
-    }
-
-    pub(crate) fn descriptor_capacity(&self, old: u64, new: u64) {
-        let mut state = self.lock();
-        state.descriptors = state.descriptors - u128::from(old) + u128::from(new);
-        state.snapshot.generation = state.snapshot.generation.wrapping_add(1);
     }
 
     fn lock(&self) -> MutexGuard<'_, LedgerState> {
@@ -2751,15 +2742,17 @@ impl Drop for WriteRoot {
         // No lock in the common case. The last *potential* ledger owner
         // takes the registry lock before decrementing to zero, which
         // serializes the release against accepting another view of this root.
-        if self
-            .0
-            .refs
-            .try_update(Ordering::AcqRel, Ordering::Acquire, |refs| {
-                (refs > 1).then(|| refs - 1)
-            })
-            .is_ok()
-        {
-            return;
+        let mut refs = self.0.refs.load(Ordering::Acquire);
+        while refs > 1 {
+            match self.0.refs.compare_exchange_weak(
+                refs,
+                refs - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(now) => refs = now,
+            }
         }
         self.release_last();
     }
@@ -3293,6 +3286,23 @@ impl Reservation {
         true
     }
 
+    /// Raises the grant to `bytes` if the budget has that much to spare:
+    /// not under pressure, nor while a stream waits for room.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn grow_optional(&mut self, bytes: u64) -> bool {
+        let Some(added) = bytes.checked_sub(self.bytes).filter(|&n| n != 0) else {
+            return true;
+        };
+        let mut state = self.ledger.lock();
+        if self.ledger.optional_room(&state) < added {
+            return false;
+        }
+        self.bytes = bytes;
+        self.ledger.settle(&mut state, 0, added);
+        self.ledger.publish(state);
+        true
+    }
+
     pub(crate) fn release_epoch(&self) -> u64 {
         self.ledger.released.load(Ordering::Acquire) >> 1
     }
@@ -3464,12 +3474,21 @@ impl ReceiveWindow {
                         .find(|&(&turn, &count)| turn != self.turn() || count > 1)
                 })
                 .map_or(0, |(&turn, _)| turn);
-            let host = self
-                .ledger
-                .optional_room(state)
-                .saturating_sub(self.keep)
-                .saturating_sub(1);
-            (host.saturating_sub(other).min(listener), host.min(listener))
+            let room = self.ledger.optional_room(state);
+            // Credit cannot be taken back, so growth up to a listener's
+            // limit would lock out later sessions. It leaves the quarter
+            // that must be free again for pressure to end.
+            let quarter = match self.growth_limit {
+                Some(_) => state.snapshot.limit.map_or(0, |limit| limit / 4),
+                None => 0,
+            };
+            let host = room.saturating_sub(self.keep).saturating_sub(1);
+            (
+                host.saturating_sub(other)
+                    .min(room.saturating_sub(quarter))
+                    .min(listener),
+                host.min(listener),
+            )
         } else {
             (listener, listener)
         };

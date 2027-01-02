@@ -73,10 +73,9 @@ impl Ended {
 
     pub(in super::super) fn stats(&self) -> super::super::StreamStats {
         let mut s = self.last.stats.clone();
-        if let Some(d) = &self.datagrams {
-            s.datagrams_dropped_recv = d.counts.dropped_recv;
-            s.datagrams_expired_recv = d.counts.expired_recv;
-            s.datagram_bytes_received = d.counts.bytes_received;
+        if let Some((d, receive)) = self.datagrams.as_ref().zip(s.receive.as_mut()) {
+            receive.datagrams_dropped = d.counts.dropped_recv;
+            receive.datagram_bytes_read = d.counts.bytes_received;
         }
         s
     }

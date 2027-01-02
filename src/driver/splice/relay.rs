@@ -207,6 +207,8 @@ struct Group {
     request: Option<Request>,
     hook: Option<PendingHook>,
     original_header: Option<crate::Chunk>,
+    /// It arrived after the datagrams that precede the source's FIN.
+    late: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -630,6 +632,16 @@ struct PendingReset {
     through: Option<u64>,
 }
 
+/// The datagrams that precede the source's FIN.
+#[derive(Default)]
+struct Tail {
+    /// The last of them: the newest one that had arrived once the source's
+    /// reliable data was read.
+    last: Option<u64>,
+    /// The queue budget refused the next datagram.
+    blocked: bool,
+}
+
 struct Relay<'a> {
     r: &'a RecvStream,
     w: &'a SendStream,
@@ -673,6 +685,7 @@ struct Relay<'a> {
     output_start: u64,
     complete_output: u64,
     source: Source,
+    tail: Tail,
     /// If the source reports a reset again after the reliable read is exhausted,
     /// its announced size is still the original value.
     read_exhausted: bool,
@@ -804,6 +817,7 @@ impl<'a> Relay<'a> {
             output_start,
             complete_output: output_start,
             source: Source::Open,
+            tail: Tail::default(),
             read_exhausted: false,
             flush: None,
             end: None,
@@ -1085,7 +1099,7 @@ impl<'a> Relay<'a> {
         match source {
             Poll::Ready(Ok(Upstream::Readable(n))) => {
                 if n == 0 {
-                    self.source = Source::Drained;
+                    self.drain_source();
                 }
                 Some(n)
             }
@@ -1106,6 +1120,41 @@ impl<'a> Relay<'a> {
             }
             Poll::Pending => None,
         }
+    }
+
+    fn drain_source(&mut self) {
+        self.source = Source::Drained;
+        self.tail.last = Some(self.r.newest_datagram());
+    }
+
+    /// Whether a datagram from before the source's FIN can still go ahead
+    /// of the target's. One that a hook defers, a pause stops or the queue
+    /// budget refuses does not hold the FIN, and a limiter or a running
+    /// hook holds it no longer than any queued unit waits.
+    fn holds_fin(&mut self, cx: &mut Context<'_>, now: Instant) -> bool {
+        if self.paused {
+            return false;
+        }
+        let Some(tail) = self.tail.last else {
+            return false;
+        };
+        let limits = self.limits;
+        self.datagrams.groups.iter_mut().any(|group| {
+            if group.late {
+                false
+            } else if group.hook.is_some() || group.request.is_some() {
+                limits
+                    .wait_deadline(group.admitted)
+                    .is_none_or(|end| now < end)
+            } else {
+                group.readiness.ready(cx, now)
+            }
+        }) || (self.dg_wait.is_some()
+            && !self.tail.blocked
+            && self
+                .r
+                .oldest_datagram()
+                .is_some_and(|oldest| oldest <= tail))
     }
 
     fn observe_reset(&mut self, code: VarInt, size: u64) {
@@ -1381,6 +1430,7 @@ impl<'a> Relay<'a> {
             request: None,
             hook: None,
             original_header: header,
+            late: false,
         };
         if let Some(deadline) = options.and_then(|options| options.deadline) {
             group.readiness.expire_by(deadline.into());
@@ -1489,7 +1539,7 @@ impl<'a> Relay<'a> {
             group.readiness.expires_at,
             group
                 .waiting_since
-                .and_then(|_| self.wait_deadline(group.admitted)),
+                .and_then(|_| self.limits.wait_deadline(group.admitted)),
         ]
         .into_iter()
         .flatten()
@@ -1618,14 +1668,18 @@ impl<'a> Relay<'a> {
                     .as_ref()
                     .is_some_and(|roots| size <= roots.remaining(queue_limit))
         };
-        let (context, data, remaining, copied) = match self.r.poll_splice_datagram(
+        let (context, order, data, remaining, copied) = match self.r.poll_splice_datagram(
             cx,
             self.dg_wait.as_mut().expect("live datagram reader"),
             self.bounds.packet,
             fits_root,
             fits_copy,
         ) {
-            Poll::Pending | Poll::Ready(Err(StreamError::BorrowLimit)) => return false,
+            Poll::Pending => return false,
+            Poll::Ready(Err(StreamError::BorrowLimit)) => {
+                self.tail.blocked = true;
+                return false;
+            }
             Poll::Ready(Err(_)) => {
                 self.dg_wait = None;
                 return false;
@@ -1639,11 +1693,13 @@ impl<'a> Relay<'a> {
             }
             Poll::Ready(Ok(SpliceDatagram::Data {
                 context,
+                order,
                 data,
                 remaining,
                 copied,
-            })) => (context, data, remaining, copied),
+            })) => (context, order, data, remaining, copied),
         };
+        self.tail.blocked = false;
         let context = VarInt::from_u64(context).expect("decoded datagram context");
         let now = self.now();
         let generation = self.commands.as_ref().map(Inbox::start_source_batch);
@@ -1663,6 +1719,7 @@ impl<'a> Relay<'a> {
             None,
             None,
         );
+        group.late = self.tail.last.is_some_and(|tail| order > tail);
         if group.hook.is_some() {
             self.datagrams.push(group);
         } else if group.items.is_empty() {
@@ -1692,8 +1749,10 @@ impl<'a> Relay<'a> {
         Some(roots)
     }
 
-    fn datagram_policy(&self) -> SendPolicy {
-        if self.packets && self.source.open() && self.end.is_none() {
+    /// Fallback ends with the target's FIN, and for the datagrams after it
+    /// with the source's.
+    fn datagram_policy(&self, group: &Group) -> SendPolicy {
+        if self.packets && !group.late && self.source.reset().is_none() && self.end.is_none() {
             self.packet_policy
         } else {
             SendPolicy::DatagramOnly
@@ -1710,7 +1769,12 @@ impl<'a> Relay<'a> {
         };
         let options = group.options.expect("resolved datagram options");
         self.w
-            .datagram_group(context.into_inner(), sizes, options, self.datagram_policy())
+            .datagram_group(
+                context.into_inner(),
+                sizes,
+                options,
+                self.datagram_policy(group),
+            )
             .map(|class| match class {
                 PacketRepresentation::Capsule => DatagramClass::Capsules,
                 PacketRepresentation::Datagram { .. } => DatagramClass::Datagram,
@@ -1831,7 +1895,7 @@ impl<'a> Relay<'a> {
             context.into_inner(),
             &data,
             options,
-            self.datagram_policy(),
+            self.datagram_policy(&group),
             self.handoffs
                 .as_ref()
                 .map(|handoffs| Prepayment::new(handoffs, group.grant.as_mut().map(Grant::prepaid)))
@@ -1927,6 +1991,9 @@ impl<'a> Relay<'a> {
             return true;
         }
         if self.source.drained() && self.reliable.groups.is_empty() {
+            if self.holds_fin(cx, now) {
+                return false;
+            }
             let _ = self
                 .r
                 .poll_read_chunk(cx.waker(), &mut self.r_wait.ticket, 1);
@@ -2072,7 +2139,7 @@ impl<'a> Relay<'a> {
                 Poll::Ready(Some(bytes))
             }
             Poll::Ready(Ok(None)) => {
-                self.source = Source::Drained;
+                self.drain_source();
                 Poll::Ready(None)
             }
             Poll::Ready(Err(StreamError::Reset { code, .. })) => {
@@ -2095,6 +2162,7 @@ impl<'a> Relay<'a> {
     fn assemble(&mut self, cx: &mut Context<'_>, now: Instant, readable: Option<usize>) -> bool {
         let mut assembly = self.assembly.take().expect("one capsule in flight");
         if self
+            .limits
             .wait_deadline(assembly.admission.at)
             .is_some_and(|deadline| now >= deadline)
         {
@@ -2638,10 +2706,6 @@ impl<'a> Relay<'a> {
         self.clock.now().into()
     }
 
-    fn wait_deadline(&self, admitted: Instant) -> Option<Instant> {
-        admitted.checked_add(self.limits.wait_cap?)
-    }
-
     /// Refreshes the fixture gauges at the point the direction idles.
     #[cfg(feature = "test-hooks")]
     fn publish_gauges(&self) {
@@ -2684,9 +2748,16 @@ impl<'a> Relay<'a> {
             .filter(|group| group.deadline_active())
             .flat_map(|group| [group.readiness.expires_at, group.readiness.ready_at])
             .chain(
+                self.datagrams
+                    .groups
+                    .iter()
+                    .filter(|group| self.tail.last.is_some() && !group.late)
+                    .map(|group| self.limits.wait_deadline(group.admitted)),
+            )
+            .chain(
                 self.assembly
                     .iter()
-                    .map(|a| self.wait_deadline(a.admission.at)),
+                    .map(|a| self.limits.wait_deadline(a.admission.at)),
             )
             .flatten()
             .filter(|at| *at > now)

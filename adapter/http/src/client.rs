@@ -14,7 +14,7 @@ use hyper_util::rt::TokioIo;
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::TcpStream;
 use zmux::CarrierConnId;
-use zmux::adapter::redirect::{self, RedirectError};
+use zmux::adapter::redirect::{self, Origin, RedirectError};
 use zmux::adapter::within;
 use zmux::control::Candidate;
 use zmux::{
@@ -24,12 +24,23 @@ use zmux_http_head::InputCheck;
 
 use crate::Options;
 use crate::body::{self, BodyReader, PipeBody};
+use crate::classify::PairField;
 use crate::input;
 use crate::tls::BindingSlot;
 use zmux_rustls::TlsBinding;
 
 pub(crate) fn hyper_err(e: hyper::Error) -> io::Error {
     io::Error::other(e)
+}
+
+/// Adds the caller's `headers` to a carrier request that has its own.
+pub(super) fn add_headers<B>(
+    request: &mut Request<B>,
+    headers: &http::HeaderMap,
+    pair_field: Option<&PairField>,
+) -> io::Result<()> {
+    let reserved = pair_field.map(|field| field.name().as_str());
+    zmux_http_head::add_headers(request.headers_mut(), headers, reserved.as_slice())
 }
 
 /// What one carrier request is: its direction and its pairing token.
@@ -62,13 +73,14 @@ struct Sent<F> {
 pub(super) fn request_head(
     method: Method,
     version: Version,
-    authority: &str,
+    Origin {
+        secure, authority, ..
+    }: &Origin,
     path: &str,
-    https: bool,
 ) -> http::request::Builder {
     let request = Request::builder().method(method).version(version);
     if version == Version::HTTP_2 {
-        let scheme = if https { "https" } else { "http" };
+        let scheme = if *secure { "https" } else { "http" };
         request.uri(format!("{scheme}://{authority}{path}"))
     } else {
         request.uri(path).header(http::header::HOST, authority)
@@ -76,6 +88,11 @@ pub(super) fn request_head(
 }
 
 impl Options {
+    /// The origin of carrier requests to `authority`.
+    fn origin(&self, authority: &str) -> Origin {
+        Origin::new(self.https, authority)
+    }
+
     /// The request of a carrier: a `GET` for a downlink, a `POST` whose
     /// body is fed by the returned writer otherwise, the prefix of
     /// [`Options::credential`] first on a body and its header form on a
@@ -87,7 +104,7 @@ impl Options {
     /// after a fresh prefix ([`body::Abort::repeat`]).
     fn carrier_request(
         &self,
-        authority: &str,
+        origin: &Origin,
         path: &str,
         version: Version,
         head: &Head,
@@ -96,7 +113,7 @@ impl Options {
     ) -> io::Result<(Request<PipeBody>, Option<BodyFeed>)> {
         let get = head.direction == PipeDirection::In;
         let method = if get { Method::GET } else { Method::POST };
-        let mut req = request_head(method, version, authority, path, self.https);
+        let mut req = request_head(method, version, origin, path);
         if let Some(p) = &head.pair {
             self.pair_field.check_ticket_header(
                 self.credential
@@ -130,9 +147,10 @@ impl Options {
                 (body, Some((writer, abort)))
             }
         };
-        let req = req
+        let mut req = req
             .body(body)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        add_headers(&mut req, &self.headers, Some(&self.pair_field))?;
         Ok((req, writer))
     }
 
@@ -154,17 +172,6 @@ impl Options {
         let mut options = self.clone();
         options.credential = selected.cloned();
         std::borrow::Cow::Owned(options)
-    }
-
-    /// These options at the path of `target`'s URL, when it is of the
-    /// same origin as its base.
-    fn at(&self, target: &HttpTarget, request: &zmux::OpenRequest) -> Self {
-        let url = target.url();
-        let mut o = self.for_request(&DialRequest::from(request)).into_owned();
-        if redirect::same_origin(&url, target.base()) {
-            path_of(&url).clone_into(&mut o.path);
-        }
-        o
     }
 }
 
@@ -190,16 +197,16 @@ pub(crate) struct Connected {
 
 /// Makes a new connection to the carriers' endpoint, whatever its type: for
 /// a request repeated at a redirect's URL, and for exchange requests.
-pub(crate) type Redial = Arc<dyn Fn() -> BoxFuture<io::Result<Connected>> + Send + Sync>;
+pub(crate) type Redial = Arc<dyn Fn(Origin) -> BoxFuture<io::Result<Connected>> + Send + Sync>;
 
 pub(crate) fn redial<C, F, IO>(connect: Arc<C>) -> Redial
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    Arc::new(move || {
-        let f = connect();
+    Arc::new(move |origin| {
+        let f = connect(origin);
         Box::pin(async move {
             let (io, info) = f.await?;
             Ok(Connected {
@@ -211,19 +218,19 @@ where
     })
 }
 
-/// Sends a carrier's request again at a path: its response.
+/// Sends a carrier's request again at a URL: its response.
 type Resend = Arc<dyn Fn(String) -> BoxFuture<io::Result<ResponseFuture>> + Send + Sync>;
 
 /// How a carrier request follows redirects, as [`redirect::check`]
-/// allows and only within its origin (the connection's endpoint), up to
-/// [`Options::max_redirects`]: the request is repeated whole, with a fresh
+/// allows, up to [`Options::max_redirects`]: the request is repeated whole, with a fresh
 /// credential and every uplink byte written so far, up to
 /// [`body::REPLAY_MAX`].
 pub(crate) struct Follow {
     url: String,
     method: &'static str,
     max: usize,
-    target: Option<Arc<HttpTarget>>,
+    /// Every request goes out on one connection, so within its origin.
+    one_connection: bool,
     body: Option<body::Abort>,
     resend: Resend,
 }
@@ -234,7 +241,7 @@ impl Follow {
         authority: &str,
         head: &Head,
         body: Option<&BodyFeed>,
-        target: Option<Arc<HttpTarget>>,
+        one_connection: bool,
         resend: Resend,
     ) -> Self {
         Self {
@@ -245,20 +252,20 @@ impl Follow {
                 "POST"
             },
             max: options.max_redirects,
-            target,
+            one_connection,
             body: body.map(|(_, a)| a.clone()),
             resend,
         }
     }
 
-    /// The first response that is not a redirect, and its URL.
-    async fn run(&self, mut resp: Response<Incoming>) -> io::Result<(Response<Incoming>, String)> {
+    /// The first response that is not a redirect.
+    async fn run(&self, mut resp: Response<Incoming>) -> io::Result<Response<Incoming>> {
         let mut url = self.url.clone();
         let mut hops = 0;
         loop {
             let status = resp.status().as_u16();
             if !redirect::is_redirect(status) {
-                return Ok((resp, url));
+                return Ok(resp);
             }
             let location = location(&resp);
             // The redirect's body is not the carrier's.
@@ -266,8 +273,8 @@ impl Follow {
             let refuse =
                 |reason| RedirectError::new(status, location.clone().unwrap_or_default(), reason);
             let next = redirect::check(&url, self.method, status, location.as_deref())?;
-            if !redirect::same_origin(&next, &url) {
-                return Err(refuse("another origin over the carrier's connections").into());
+            if self.one_connection && !redirect::same_origin(&next, &url) {
+                return Err(refuse("another origin over the carrier's connection").into());
             }
             if hops >= self.max {
                 return Err(refuse("too many redirects").into());
@@ -276,8 +283,11 @@ impl Follow {
                 return Err(refuse("the uplink is past the replay bound").into());
             }
             hops += 1;
-            resp = (self.resend)(path_of(&next).to_owned())
-                .await?
+            resp = (self.resend)(next.clone())
+                .await
+                .map_err(|e| {
+                    redirect::connect_error(status, location.as_deref().unwrap_or_default(), e)
+                })?
                 .await
                 .map_err(hyper_err)?;
             url = next;
@@ -351,7 +361,7 @@ impl ResponseReader {
     /// With `request`, the request body of the same exchange learns the
     /// outcome: its writes fail as the response did
     /// ([`body::Abort::await_response`]). With `follow`, redirects are
-    /// followed, and its target records the URL they led to.
+    /// followed within this request.
     fn new<F>(
         timeout: Duration,
         resp: F,
@@ -370,20 +380,13 @@ impl ResponseReader {
                 let resp = resp.await.map_err(hyper_err)?;
                 match &follow {
                     Some(f) => f.run(resp).await,
-                    None => Ok((resp, String::new())),
+                    None => Ok(resp),
                 }
             });
             let Some(response) = zmux::__private::while_open(tx.closed(), response).await else {
                 return;
             };
-            let r = response.and_then(|(resp, url)| Ok((answered(resp)?, url)));
-            if let Some(t) = follow.as_ref().and_then(|f| f.target.as_ref()) {
-                match &r {
-                    Ok((_, url)) => t.redirected(url),
-                    Err(_) => t.reset(),
-                }
-            }
-            let r = r.map(|(resp, _)| resp).map_err(CarrierError::from);
+            let r = response.and_then(answered).map_err(CarrierError::from);
             match (&r, request) {
                 (Ok(_), Some(a)) => a.answered(),
                 (Err(e), Some(a)) => a.fail(e.clone()),
@@ -496,14 +499,33 @@ fn split_heads() -> io::Result<(Head, Head)> {
 /// The TCP connect's error, and those of [`dial_http1_carrier_over`].
 pub async fn dial_http1(addr: &str, options: &Options) -> io::Result<PipeIo> {
     let a: Arc<str> = addr.into();
-    Http1Dial::new(move || tcp(a.clone()), addr, options)
-        .open(Head::of(&DialRequest::bidi()), options, None)
+    let setup = options.socket_setup.clone();
+    Http1Dial::new(plain(a, setup, options.https), addr, options)
+        .open(Head::of(&DialRequest::bidi()), options)
         .await
 }
 
+/// Connects over TCP to `addr`, whose requests `https` says to be of a
+/// secure origin; what a redirect upgrades to TLS it cannot connect to.
+pub(crate) fn plain(
+    addr: Arc<str>,
+    setup: Option<zmux::TcpSetup>,
+    https: bool,
+) -> impl Fn(Origin) -> BoxFuture<io::Result<(TcpStream, CarrierInfo)>> + Send + Sync + 'static {
+    move |origin| {
+        if origin.secure && !https {
+            return Box::pin(std::future::ready(Err(io::ErrorKind::Unsupported.into())));
+        }
+        Box::pin(tcp(addr.clone(), setup.clone()))
+    }
+}
+
 /// A TCP connection to `addr` (`host:port`), with its metadata.
-pub(crate) async fn tcp(addr: Arc<str>) -> io::Result<(TcpStream, CarrierInfo)> {
-    let tcp = zmux::__private::connect_tcp(&*addr).await?;
+async fn tcp(
+    addr: Arc<str>,
+    setup: Option<zmux::TcpSetup>,
+) -> io::Result<(TcpStream, CarrierInfo)> {
+    let tcp = zmux::__private::connect_tcp(&*addr, setup.as_ref()).await?;
     let _ = tcp.set_nodelay(true);
     let mut info = CarrierInfo::new();
     if let Ok(peer) = tcp.peer_addr() {
@@ -587,7 +609,6 @@ where
         &options.for_request(request),
         Head::of(request),
         None,
-        None,
     )
     .await
 }
@@ -598,7 +619,6 @@ async fn send_http1<IO>(
     options: &Options,
     head: Head,
     redial: Option<Redial>,
-    target: Option<Arc<HttpTarget>>,
 ) -> io::Result<PipeIo>
 where
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
@@ -607,32 +627,34 @@ where
     // connection it goes out on.
     let slot = (options.https && head.direction == PipeDirection::Bidi)
         .then(|| BindingSlot::new(TlsBinding::of(&io)));
+    let origin = options.origin(authority);
     let (resp, body) =
-        http1_request((io, info), authority, options, &options.path, &head, None).await?;
+        http1_request((io, info), &origin, options, &options.path, &head, None).await?;
     let follow = redial.map(|redial| {
         let abort = body.as_ref().map(|(_, a)| a.clone());
-        let (a, o, h) = (Arc::<str>::from(authority), options.clone(), head.clone());
+        let (o, h) = (options.clone(), head.clone());
         let slot = slot.clone();
-        let resend: Resend = Arc::new(move |path| {
-            let (redial, a, o, h, abort, slot) = (
+        let resend: Resend = Arc::new(move |url| {
+            let (redial, o, h, abort, slot) = (
                 redial.clone(),
-                a.clone(),
                 o.clone(),
                 h.clone(),
                 abort.clone(),
                 slot.clone(),
             );
             Box::pin(async move {
-                let conn = redial().await?;
+                let origin = Origin::of(&url).ok_or(io::ErrorKind::InvalidInput)?;
+                let conn = redial(origin.clone()).await?;
                 if let Some(slot) = &slot {
                     slot.set(conn.binding);
                 }
                 let on = (conn.io, &conn.info);
-                let (resp, _) = http1_request(on, &a, &o, &path, &h, abort.as_ref()).await?;
+                let path = path_of(&url);
+                let (resp, _) = http1_request(on, &origin, &o, path, &h, abort.as_ref()).await?;
                 Ok(resp)
             })
         });
-        Follow::new(options, authority, &head, body.as_ref(), target, resend)
+        Follow::new(options, authority, &head, body.as_ref(), false, resend)
     });
     let io = carrier(options.timeout, Sent { head, body, resp }, follow);
     Ok(match &slot {
@@ -645,7 +667,7 @@ where
 /// stream with metadata `info`, closed once the request is done.
 async fn http1_request<IO>(
     (io, info): (IO, &CarrierInfo),
-    authority: &str,
+    origin: &Origin,
     options: &Options,
     path: &str,
     head: &Head,
@@ -663,14 +685,15 @@ where
     let (driver, check) = input::connection(conn);
     tokio::spawn(driver);
     let (req, body) =
-        options.carrier_request(authority, path, Version::HTTP_11, head, repeat, info)?;
+        options.carrier_request(origin, path, Version::HTTP_11, head, repeat, info)?;
     let resp = sender.send_request(req);
     // One request per connection: it closes once this one is done.
     drop(sender);
     Ok((checked_response(resp, Some(check)), body))
 }
 
-/// A split bootstrap over two HTTP/1.1 connections that `connect` makes, each
+/// A split bootstrap over two HTTP/1.1 connections that `connect` makes (given
+/// the [`Origin`] to connect to, as in [`candidate`]), each
 /// with its metadata as [`dial_http1_carrier_over`] takes them (one pipe from
 /// two one-way carriers): an uplink `POST` and a downlink `GET` with one
 /// fresh pairing token in `Zmux-Pipe-Pair`, combined into pipe pair 0
@@ -690,11 +713,11 @@ pub async fn dial_http1_split_with<C, F, IO>(
     options: &Options,
 ) -> io::Result<PipeIo>
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    split_http1(Arc::new(connect), authority, options, None).await
+    split_http1(Arc::new(connect), authority, options).await
 }
 
 struct SplitPair {
@@ -708,8 +731,7 @@ impl SplitPair {
         F: Future<Output = io::Result<PipeIo>>,
     {
         let (up, down) = split_heads()?;
-        let up = open(up).await?;
-        let down = open(down).await?;
+        let (up, down) = tokio::try_join!(open(up), open(down))?;
         Ok(Self { up, down })
     }
 
@@ -731,7 +753,7 @@ struct Http1Dial<C> {
 
 impl<C, F, IO> Http1Dial<C>
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -745,21 +767,8 @@ where
         })
     }
 
-    async fn open(
-        &self,
-        head: Head,
-        options: &Options,
-        target: Option<Arc<HttpTarget>>,
-    ) -> io::Result<PipeIo> {
-        open_http1(
-            &self.connect,
-            &self.again,
-            &self.authority,
-            options,
-            head,
-            target,
-        )
-        .await
+    async fn open(&self, head: Head, options: &Options) -> io::Result<PipeIo> {
+        open_http1(&self.connect, &self.again, &self.authority, options, head).await
     }
 }
 
@@ -769,38 +778,28 @@ async fn open_http1<C, F, IO>(
     authority: &str,
     options: &Options,
     head: Head,
-    target: Option<Arc<HttpTarget>>,
 ) -> io::Result<PipeIo>
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
-    let (io, info) = connect().await?;
-    send_http1(
-        (io, &info),
-        authority,
-        options,
-        head,
-        Some(again.clone()),
-        target,
-    )
-    .await
+    let (io, info) = connect(options.origin(authority)).await?;
+    send_http1((io, &info), authority, options, head, Some(again.clone())).await
 }
 
 async fn split_http1<C, F, IO>(
     connect: Arc<C>,
     authority: &str,
     options: &Options,
-    target: Option<Arc<HttpTarget>>,
 ) -> io::Result<PipeIo>
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let again = redial(connect.clone());
-    SplitPair::open(|head| open_http1(&connect, &again, authority, options, head, target.clone()))
+    SplitPair::open(|head| open_http1(&connect, &again, authority, options, head))
         .await
         .map(SplitPair::bootstrap)
 }
@@ -812,7 +811,8 @@ where
 /// The TCP connects' errors, and those of [`dial_http1_split_with`].
 pub async fn dial_http1_split(addr: &str, options: &Options) -> io::Result<PipeIo> {
     let a: Arc<str> = addr.into();
-    dial_http1_split_with(move || tcp(a.clone()), addr, options).await
+    let setup = options.socket_setup.clone();
+    dial_http1_split_with(plain(a, setup, options.https), addr, options).await
 }
 
 /// A [`Dial`] for the session's helpers (pools, rejoins, joins of
@@ -821,7 +821,7 @@ pub async fn dial_http1_split(addr: &str, options: &Options) -> io::Result<PipeI
 /// each [`DialRequest`] asks for ([`dial_http1_carrier_over`]).
 pub fn http1_dial<C, F, IO>(connect: C, authority: &str, options: &Options) -> Dial
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -829,12 +829,8 @@ where
     Dial::new(move |request: DialRequest| {
         let dial = dial.clone();
         async move {
-            dial.open(
-                Head::of(&request),
-                &dial.options.for_request(&request),
-                None,
-            )
-            .await
+            dial.open(Head::of(&request), &dial.options.for_request(&request))
+                .await
         }
     })
 }
@@ -852,6 +848,7 @@ pub struct Http2Connection {
 }
 
 struct H2Inner {
+    id: CarrierConnId,
     input: Option<InputCheck>,
     sender: http2::SendRequest<PipeBody>,
     authority: String,
@@ -878,7 +875,7 @@ impl Http2Connection {
     ///
     /// The TCP connect's error, and those of [`Http2Connection::handshake`].
     pub async fn dial(addr: &str, options: Options) -> io::Result<Self> {
-        let (io, info) = tcp(addr.into()).await?;
+        let (io, info) = tcp(addr.into(), options.socket_setup.clone()).await?;
         Self::handshake(io, addr, options, &info).await
     }
 
@@ -918,15 +915,23 @@ impl Http2Connection {
     {
         let binding = TlsBinding::of(&io).filter(|_| options.https);
         let exec = input::Executor::default();
+        let id = CarrierConnId::multiplexed();
+        let io = input::Transport(zmux_rustls::Input(io), id.clone());
         let (sender, conn) = within(options.timeout, async {
-            http2::handshake::<_, _, PipeBody>(exec.clone(), TokioIo::new(zmux_rustls::Input(io)))
+            http2::handshake::<_, _, PipeBody>(exec.clone(), TokioIo::new(io))
                 .await
                 .map_err(hyper_err)
         })
         .await?;
-        tokio::spawn(conn);
+        let control = id.clone();
+        tokio::spawn(async move {
+            if let Err(error) = conn.await {
+                control.connection_failed(hyper_err(error));
+            }
+        });
         Ok(Self {
             inner: Arc::new(H2Inner {
+                id,
                 input: exec.input(),
                 sender,
                 authority: authority.to_owned(),
@@ -940,7 +945,7 @@ impl Http2Connection {
     /// The connection's identity, as its pipes report it.
     #[must_use]
     pub fn conn_id(&self) -> CarrierConnId {
-        CarrierConnId::new(&self.inner)
+        self.inner.id.clone()
     }
 
     /// A carrier of `request`'s direction on a new request of the
@@ -963,11 +968,9 @@ impl Http2Connection {
         }
         let options = self.inner.options.for_request(request);
         if request.split {
-            self.open_split_at(&options, None)
-                .await
-                .map(SplitPair::bootstrap)
+            self.open_split_at(&options).await.map(SplitPair::bootstrap)
         } else {
-            self.open_at(Head::of(request), &options, None).await
+            self.open_at(Head::of(request), &options).await
         }
     }
 
@@ -980,28 +983,18 @@ impl Http2Connection {
     /// `Other` when the pairing token cannot be drawn, and those of
     /// [`Http2Connection::open_pipe`] for either request.
     pub async fn open_split(&self) -> io::Result<PipeIo> {
-        self.open_split_at(&self.inner.options, None)
+        self.open_split_at(&self.inner.options)
             .await
             .map(SplitPair::bootstrap)
     }
 
-    async fn open_split_at(
-        &self,
-        options: &Options,
-        target: Option<Arc<HttpTarget>>,
-    ) -> io::Result<SplitPair> {
-        SplitPair::open(|head| self.open_at(head, options, target.clone())).await
+    async fn open_split_at(&self, options: &Options) -> io::Result<SplitPair> {
+        SplitPair::open(|head| self.open_at(head, options)).await
     }
 
     /// A carrier request at `options`' path; its redirects are followed on
-    /// further requests of the connection, `target` recording where they
-    /// led.
-    async fn open_at(
-        &self,
-        head: Head,
-        options: &Options,
-        target: Option<Arc<HttpTarget>>,
-    ) -> io::Result<PipeIo> {
+    /// further requests of the connection.
+    async fn open_at(&self, head: Head, options: &Options) -> io::Result<PipeIo> {
         let (resp, body) = within(
             options.timeout,
             self.inner.send(options, &head, &options.path, None),
@@ -1010,22 +1003,18 @@ impl Http2Connection {
         let abort = body.as_ref().map(|(_, a)| a.clone());
         let (inner, h) = (self.inner.clone(), head.clone());
         let retry = Arc::new(options.clone());
-        let resend: Resend = Arc::new(move |path| {
+        let resend: Resend = Arc::new(move |url| {
             let options = retry.clone();
             let (inner, h, abort) = (inner.clone(), h.clone(), abort.clone());
             Box::pin(async move {
-                let (resp, _) = inner.send(&options, &h, &path, abort.as_ref()).await?;
+                let (resp, _) = inner
+                    .send(&options, &h, path_of(&url), abort.as_ref())
+                    .await?;
                 Ok(resp)
             })
         });
-        let follow = Follow::new(
-            options,
-            &self.inner.authority,
-            &head,
-            body.as_ref(),
-            target,
-            resend,
-        );
+        let authority = &self.inner.authority;
+        let follow = Follow::new(options, authority, &head, body.as_ref(), true, resend);
         let bidi = head.direction == PipeDirection::Bidi;
         let io = carrier(options.timeout, Sent { head, body, resp }, Some(follow));
         let io = match io.carrier() {
@@ -1093,7 +1082,7 @@ impl H2Inner {
         let mut sender = self.sender.clone();
         sender.ready().await.map_err(hyper_err)?;
         let (req, body) = options.carrier_request(
-            &self.authority,
+            &options.origin(&self.authority),
             path,
             Version::HTTP_2,
             head,
@@ -1168,32 +1157,16 @@ impl Drop for Reading {
 
 // ---- candidates of carrier modes ---------------------------------------------------
 
-/// Binds selection, redirect metadata and failure reset to the same target.
+/// Keeps the configured URL as the candidate identity.
 fn targeted_candidate<F>(
     kind: CarrierKind,
     target: Arc<HttpTarget>,
-    open: impl Fn(Arc<HttpTarget>, zmux::OpenRequest) -> F + Send + Sync + 'static,
+    open: impl Fn(zmux::OpenRequest) -> F + Send + Sync + 'static,
 ) -> Candidate
 where
     F: Future<Output = io::Result<PipeIo>> + Send + 'static,
 {
-    let named = target.clone();
-    Candidate::new(
-        kind.name(),
-        kind,
-        zmux::CarrierOpener::single(move |request| {
-            let result = open(target.clone(), request);
-            let target = target.clone();
-            async move {
-                let result = result.await;
-                if result.is_err() {
-                    target.reset();
-                }
-                result
-            }
-        }),
-    )
-    .with_target(named)
+    Candidate::new(kind.name(), kind, zmux::CarrierOpener::single(open)).with_target(target)
 }
 
 /// A [`Candidate`] of [`CarrierKind::Streaming`]: a bidirectional
@@ -1202,10 +1175,16 @@ where
 /// is given the metadata of the connection it goes out on, a redirect's new
 /// one among them. It passes intermediaries that forward both bodies at once.
 ///
+/// `connect` is given the [`Origin`] to connect to: that of the configured
+/// URL, or the `https` one of the same host after a redirect to it. One that
+/// makes no TLS connections fails an unexpected secure origin with
+/// [`io::ErrorKind::Unsupported`]. A carrier is declared secure
+/// ([`Options::https`]) only when it started at an `https` URL.
+///
 /// ```no_run
 /// # fn example(tls: tokio_rustls::TlsConnector,
 /// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) {
-/// let connect = move || {
+/// let connect = move |_| {
 ///     let (tls, name) = (tls.clone(), name.clone());
 ///     async move {
 ///         let tcp = tokio::net::TcpStream::connect("192.0.2.1:443").await?;
@@ -1222,18 +1201,17 @@ where
 /// ```
 pub fn candidate<C, F, IO>(connect: C, authority: &str, options: &Options) -> Candidate
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let dial = Http1Dial::new(connect, authority, options);
     let target = Arc::new(HttpTarget::new(options.url(authority, &options.path)));
-    targeted_candidate(CarrierKind::Streaming, target, move |target, request| {
+    targeted_candidate(CarrierKind::Streaming, target, move |request| {
         let dial = dial.clone();
         async move {
-            let options = dial.options.at(&target, &request);
-            dial.open(Head::of(&DialRequest::bidi()), &options, Some(target))
-                .await
+            let options = dial.options.for_request(&DialRequest::from(&request));
+            dial.open(Head::of(&DialRequest::bidi()), &options).await
         }
     })
 }
@@ -1247,29 +1225,25 @@ where
 /// TLS-terminating intermediary.
 pub fn candidate_split<C, F, IO>(connect: C, authority: &str, options: &Options) -> Candidate
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
     let dial = Http1Dial::new(connect, authority, options);
 
     let target = Arc::new(HttpTarget::new(options.url(authority, &options.path)));
-    targeted_candidate(
-        CarrierKind::Split,
-        target.clone(),
-        move |target, request| {
-            let dial = dial.clone();
-            async move {
-                let options = dial.options.at(&target, &request);
-                SplitPair::open(|head| dial.open(head, &options, Some(target.clone())))
-                    .await
-                    .map(|pair| match request.stage {
-                        zmux::OpenStage::Bootstrap => pair.bootstrap(),
-                        zmux::OpenStage::Join => pair.join_carrier(),
-                    })
-            }
-        },
-    )
+    targeted_candidate(CarrierKind::Split, target, move |request| {
+        let dial = dial.clone();
+        async move {
+            let options = dial.options.for_request(&DialRequest::from(&request));
+            SplitPair::open(|head| dial.open(head, &options))
+                .await
+                .map(|pair| match request.stage {
+                    zmux::OpenStage::Bootstrap => pair.bootstrap(),
+                    zmux::OpenStage::Join => pair.join_carrier(),
+                })
+        }
+    })
 }
 
 /// A [`Candidate`] of [`CarrierKind::Exchange`]: an exchange carrier
@@ -1283,7 +1257,7 @@ pub fn candidate_exchange<C, F, IO>(
     options: &crate::ExchangeOptions,
 ) -> Candidate
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -1305,18 +1279,14 @@ impl Http2Connection {
     #[must_use]
     pub fn candidate(&self) -> Candidate {
         let conn = self.clone();
-        targeted_candidate(
-            CarrierKind::Streaming,
-            self.target(),
-            move |target, request| {
-                let conn = conn.clone();
-                async move {
-                    let options = conn.inner.options.at(&target, &request);
-                    let head = Head::of(&DialRequest::bidi());
-                    conn.open_at(head, &options, Some(target)).await
-                }
-            },
-        )
+        targeted_candidate(CarrierKind::Streaming, self.target(), move |request| {
+            let conn = conn.clone();
+            async move {
+                let options = conn.inner.options.for_request(&DialRequest::from(&request));
+                let head = Head::of(&DialRequest::bidi());
+                conn.open_at(head, &options).await
+            }
+        })
     }
 
     /// A target at the URL of the connection's carriers.
@@ -1333,21 +1303,42 @@ impl Http2Connection {
         let conn = self.clone();
 
         let target = self.target();
-        targeted_candidate(
-            CarrierKind::Split,
-            target.clone(),
-            move |target, request| {
-                let conn = conn.clone();
-                async move {
-                    let options = conn.inner.options.at(&target, &request);
-                    conn.open_split_at(&options, Some(target))
-                        .await
-                        .map(|pair| match request.stage {
-                            zmux::OpenStage::Bootstrap => pair.bootstrap(),
-                            zmux::OpenStage::Join => pair.join_carrier(),
-                        })
+        targeted_candidate(CarrierKind::Split, target.clone(), move |request| {
+            let conn = conn.clone();
+            async move {
+                let options = conn.inner.options.for_request(&DialRequest::from(&request));
+                conn.open_split_at(&options)
+                    .await
+                    .map(|pair| match request.stage {
+                        zmux::OpenStage::Bootstrap => pair.bootstrap(),
+                        zmux::OpenStage::Join => pair.join_carrier(),
+                    })
+            }
+        })
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn split_failure_cancels_the_other_open() {
+    for blocked in [PipeDirection::Out, PipeDirection::In] {
+        let guard = Arc::new(());
+        let mut started = 0;
+        let mut open = Box::pin(SplitPair::open(|head| {
+            started += 1;
+            let guard = guard.clone();
+            async move {
+                if head.direction == blocked {
+                    std::future::pending::<()>().await;
                 }
-            },
-        )
+                drop(guard);
+                Err(io::ErrorKind::ConnectionRefused.into())
+            }
+        }));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(matches!(open.as_mut().poll(&mut cx), Poll::Ready(Err(_))));
+        drop(open);
+        assert_eq!(started, 2);
+        assert_eq!(Arc::strong_count(&guard), 1);
     }
 }

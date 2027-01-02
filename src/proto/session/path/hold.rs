@@ -293,9 +293,11 @@ impl SessionCore {
                 peer: after.1,
             },
         });
-        self.check_standby_takeover();
         let now = self.now;
+        self.review_service(now);
+        self.check_standby_takeover();
         self.after_pipe_change(now);
+        self.release_deferred_joins(now);
         self.check_hold_settled(pipe.0);
     }
 

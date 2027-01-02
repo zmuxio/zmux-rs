@@ -9,7 +9,7 @@ use crate::blocking::CarrierOpener;
 use crate::blocking::control::Candidate;
 #[cfg(feature = "tokio")]
 use crate::control::Candidate;
-use crate::driver::capacity_change::OpenerLifetime;
+use crate::driver::capacity_change::OpenerAdmission as _;
 
 #[path = "../../../tests/common/cache_vectors.rs"]
 pub(super) mod cache_vectors;
@@ -106,7 +106,7 @@ fn retry_cache() -> (CarrierCacheConfig, cache_vectors::VectorClock, Candidate) 
     let clock = cache_vectors::VectorClock::new(wall);
     let mut config = CarrierCacheConfig::default().with_wall_clock(move || wall.into());
     config.clock_domain = crate::ClockDomain::with_source(clock.clone());
-    config.backoff = Backoff::new(Duration::from_mins(1), Duration::from_mins(1));
+    config.backoff = Backoff::new(Duration::from_secs(60), Duration::from_secs(60));
     config.backoff.jitter = 0.0;
     let candidate = Candidate::new(
         "test",
@@ -123,9 +123,10 @@ fn late_attempt_uses_the_remaining_key_demand() {
     let cache = CarrierCache::new(config).unwrap();
     let key = candidate_key("aliases", &candidate);
     cache.recovery_demand(&key, true);
-    let permit = cache.begin("aliases", &candidate, true, None).unwrap();
+    let permit = cache
+        .begin("aliases", &candidate, StartKind::RECOVERY, None)
+        .unwrap();
     let start = permit.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
     cache.recovery_demand(&key, true);
     cache.recovery_demand(&key, false);
@@ -141,27 +142,30 @@ fn late_attempt_uses_the_remaining_key_demand() {
             .is_ok()
     );
     drop(permit);
-    drop(host);
     assert!(matches!(
-        cache.begin("aliases", &candidate, true, None),
+        cache.begin("aliases", &candidate, StartKind::RECOVERY, None),
         Err(RetryAdmission::RecoveryWait)
     ));
     cache.recovery_demand(&key, false);
-    assert!(cache.begin("aliases", &candidate, true, None).is_ok());
+    assert!(
+        cache
+            .begin("aliases", &candidate, StartKind::RECOVERY, None)
+            .is_ok()
+    );
 }
 
 #[test]
-fn recovery_cadence_uses_one_sample_per_failure_and_waits_for_the_host() {
+fn recovery_cadence_uses_one_sample_per_failure() {
     let (mut config, clock, candidate) = retry_cache();
     config.recovery_sample = || 1.0;
     let cache = CarrierCache::new(config).unwrap();
     cache.recovery_demand(&candidate_key("route", &candidate), true);
-    let begin = || cache.begin("route", &candidate, true, None);
+    let begin = || cache.begin("route", &candidate, StartKind::RECOVERY, None);
     cache.record("route", &candidate, CacheOutcome::Failed, true);
-    for seconds in [1, 2, 4, 8, 16, 32, 60, 60] {
+    // Half of the time since the first attempt, which the waits lengthen.
+    for millis in [1000, 1000, 1000, 1500, 2250, 3375] {
         let permit = begin().unwrap();
         let start = permit.start_handle();
-        let host = OpenerLifetime(&start);
         start.start().unwrap();
         assert!(
             permit
@@ -175,11 +179,8 @@ fn recovery_cadence_uses_one_sample_per_failure_and_waits_for_the_host() {
                 .is_ok()
         );
         drop(permit);
-        // The recovery time gate comes before the token the host still holds.
-        assert!(matches!(begin(), Err(RetryAdmission::RecoveryWait)));
-        drop(host);
         clock.advance(
-            Duration::from_secs(seconds)
+            Duration::from_millis(millis)
                 .checked_sub(Duration::from_nanos(1))
                 .unwrap(),
         );
@@ -188,9 +189,7 @@ fn recovery_cadence_uses_one_sample_per_failure_and_waits_for_the_host() {
     }
     let permit = begin().unwrap();
     let start = permit.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
-    drop(host);
     assert!(matches!(begin(), Err(RetryAdmission::AlreadyInFlight)));
     permit.confirm();
     drop(permit);
@@ -207,10 +206,11 @@ fn recovery_cadence_is_independent_of_cooling_and_not_exported() {
     let cache = CarrierCache::new(config.clone()).unwrap();
     let key = candidate_key("route", &candidate);
     cache.recovery_demand(&key, true);
-    for _ in 0..3 {
-        let permit = cache.begin("route", &candidate, true, None).unwrap();
+    for _ in 0..5 {
+        let permit = cache
+            .begin("route", &candidate, StartKind::RECOVERY, None)
+            .unwrap();
         let start = permit.start_handle();
-        let host = OpenerLifetime(&start);
         start.start().unwrap();
         let at = cache.clock_domain().now();
         assert!(
@@ -219,7 +219,6 @@ fn recovery_cadence_is_independent_of_cooling_and_not_exported() {
                 .is_ok()
         );
         drop(permit);
-        drop(host);
         clock.advance(
             cache
                 .retry_metrics("route", candidate.kind(), "")
@@ -231,13 +230,13 @@ fn recovery_cadence_is_independent_of_cooling_and_not_exported() {
         (m.recovery_nominal, m.recovery_sampled, m.recovery_retry_at)
     };
     let before = cadence(&cache);
-    assert_eq!(before.0, Duration::from_secs(4));
+    assert_eq!(before.0, Duration::from_millis(2250));
     let level = cache.score("route", candidate.kind(), "").cooldown_level;
     cache.record("route", &candidate, CacheOutcome::Failed, true);
     cache.record("route", &candidate, CacheOutcome::ShortDrop, true);
     assert!(cache.score("route", candidate.kind(), "").cooldown_level > level);
     assert_eq!(cadence(&cache), before, "score cooling moved recovery");
-    clock.advance(Duration::from_mins(2));
+    clock.advance(Duration::from_secs(120));
     assert_eq!(cadence(&cache), before, "cooling expiry moved recovery");
 
     let loaded = CarrierCache::new(config).unwrap();
@@ -325,7 +324,7 @@ fn snapshot_keeps_the_level_without_delaying_recovery() {
     loaded.import(&snapshot).unwrap();
     assert_eq!(loaded.score("route", kind, "").cooldown_level, 2);
     assert!(matches!(
-        loaded.begin("route", &candidate, false, None),
+        loaded.begin("route", &candidate, StartKind::Ordinary, None),
         Err(RetryAdmission::Cooling)
     ));
 
@@ -377,33 +376,39 @@ fn authenticated_refusal_defers_every_attempt_on_the_same_key() {
     let cache = CarrierCache::new(config).unwrap();
     cache.record("route", &candidate, CacheOutcome::Failed, true);
     clock.advance(Duration::from_secs(5));
-    let permit = cache.begin("route", &candidate, true, None).unwrap();
+    let permit = cache
+        .begin("route", &candidate, StartKind::RECOVERY, None)
+        .unwrap();
     assert!(permit.start_handle().start().is_ok());
-    drop(OpenerLifetime(&permit.start_handle()));
-    let refusal: std::io::Error = CarrierRetryAfter::new(Duration::from_mins(2)).into();
+    let refusal: std::io::Error = CarrierRetryAfter::new(Duration::from_secs(120)).into();
     permit.record_refusal(&std::io::Error::other(refusal));
     permit.record_refusal(&CarrierRetryAfter::new(Duration::from_secs(1)).into());
     drop(permit);
     // Ordinary cooldown, where it gates, comes before the peer retry.
-    for (early, reason) in [
-        (false, RetryAdmission::Cooling),
-        (true, RetryAdmission::PeerRetry),
+    for (start, reason) in [
+        (StartKind::Ordinary, RetryAdmission::Cooling),
+        (StartKind::Open, RetryAdmission::PeerRetry),
+        (StartKind::RECOVERY, RetryAdmission::PeerRetry),
     ] {
         assert_eq!(
-            cache.begin("route", &candidate, early, None).err(),
+            cache.begin("route", &candidate, start, None).err(),
             Some(reason)
         );
     }
-    assert!(cache.begin("other", &candidate, false, None).is_ok());
-    clock.advance(Duration::from_mins(2) - Duration::from_nanos(1));
+    assert!(
+        cache
+            .begin("other", &candidate, StartKind::Ordinary, None)
+            .is_ok()
+    );
+    clock.advance(Duration::from_secs(120) - Duration::from_nanos(1));
     assert!(matches!(
-        cache.begin("route", &candidate, true, None),
+        cache.begin("route", &candidate, StartKind::RECOVERY, None),
         Err(RetryAdmission::PeerRetry)
     ));
     clock.advance(Duration::from_nanos(1));
     assert!(
         cache
-            .begin("route", &candidate, false, None)
+            .begin("route", &candidate, StartKind::Ordinary, None)
             .unwrap()
             .start_handle()
             .start()
@@ -424,10 +429,10 @@ fn degradation_is_rechecked_at_opener_start_before_later_gates() {
     let schedule = DialSchedule::default();
     let gate = || schedule.gate(&id).with_degradation(crate::Directions::SEND);
     let ordinary = cache
-        .begin("ordinary", &candidate, false, Some(gate()))
+        .begin("ordinary", &candidate, StartKind::Ordinary, Some(gate()))
         .unwrap();
     let recovery = cache
-        .begin("recovery", &candidate, true, Some(gate()))
+        .begin("recovery", &candidate, StartKind::RECOVERY, Some(gate()))
         .unwrap();
     let now = clock.now();
     schedule.degrade(&id, crate::Directions::SEND, now + Duration::from_secs(5));
@@ -453,10 +458,10 @@ fn refusal_backoff_follows_the_keys_timed_gates_at_opener_start() {
     let schedule = DialSchedule::default();
     let gate = || schedule.gate(&id).with_degradation(crate::Directions::SEND);
     let ordinary = cache
-        .begin("ordinary", &candidate, false, Some(gate()))
+        .begin("ordinary", &candidate, StartKind::Ordinary, Some(gate()))
         .unwrap();
     let recovery = cache
-        .begin("recovery", &candidate, true, Some(gate()))
+        .begin("recovery", &candidate, StartKind::RECOVERY, Some(gate()))
         .unwrap();
     let now = clock.now();
     let refusal = Some(now + Duration::from_secs(7));
@@ -486,7 +491,12 @@ fn dial_after_is_candidate_scoped_and_rechecked_at_opener_start() {
     clock.advance(Duration::from_secs(5));
 
     let reserved = cache
-        .begin(key, &candidate, true, Some(schedule.gate(&id)))
+        .begin(
+            key,
+            &candidate,
+            StartKind::RECOVERY,
+            Some(schedule.gate(&id)),
+        )
         .unwrap();
     let after = initial + Duration::from_secs(70);
     schedule.set(id.clone(), Some(after));
@@ -498,22 +508,36 @@ fn dial_after_is_candidate_scoped_and_rechecked_at_opener_start() {
 
     // Another candidate in the same cache keeps its opportunity in this episode.
     let independent = cache
-        .begin(key, &candidate, true, Some(schedule.gate(&other)))
+        .begin(
+            key,
+            &candidate,
+            StartKind::RECOVERY,
+            Some(schedule.gate(&other)),
+        )
         .unwrap();
     drop(independent);
     clock.advance(Duration::from_secs(65) - Duration::from_nanos(1));
     assert!(matches!(
-        cache.begin(key, &candidate, true, Some(schedule.gate(&id))),
+        cache.begin(
+            key,
+            &candidate,
+            StartKind::RECOVERY,
+            Some(schedule.gate(&id))
+        ),
         Err(RetryAdmission::DialAfter)
     ));
     clock.advance(Duration::from_nanos(1));
     for _ in 0..2 {
         let admitted = cache
-            .begin(key, &candidate, true, Some(schedule.gate(&id)))
+            .begin(
+                key,
+                &candidate,
+                StartKind::RECOVERY,
+                Some(schedule.gate(&id)),
+            )
             .unwrap();
 
         assert_eq!(admitted.start_handle().start(), Ok(()));
-        drop(OpenerLifetime(&admitted.start_handle()));
         drop(admitted);
         clock.advance(Duration::from_nanos(1));
     }
@@ -530,11 +554,11 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     let (config, clock, candidate) = retry_cache();
     let reset = config.health_reset;
     let cache = CarrierCache::new(config).unwrap();
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
     let initial = clock.now();
     let kind = candidate.kind();
     let key = "route";
-    let span = Duration::from_mins(1);
+    let span = Duration::from_secs(60);
     let peer = Arc::new(());
     let physical = crate::adapter::CarrierFailureReport::new(
         crate::CarrierConnId::new(&peer),
@@ -567,13 +591,14 @@ fn cooldown_events_publish_committed_waits_and_one_reset_per_sequence() {
     assert_eq!(cache.score(key, kind, "").cooldown_level, 1);
     assert!(events.try_recv().is_err());
     clock.advance(Duration::from_secs(5));
-    let permit = cache.begin(key, &candidate, true, None).unwrap();
+    let permit = cache
+        .begin(key, &candidate, StartKind::RECOVERY, None)
+        .unwrap();
     assert!(matches!(
-        cache.begin(key, &candidate, true, None),
+        cache.begin(key, &candidate, StartKind::RECOVERY, None),
         Err(RetryAdmission::AlreadyInFlight)
     ));
     permit.start_handle().start().unwrap();
-    drop(OpenerLifetime(&permit.start_handle()));
     drop(permit);
     assert!(events.try_recv().is_err());
     let metrics = cache.retry_metrics(key, kind, "");
@@ -668,9 +693,10 @@ fn recovery_cadence_uses_terminal_time_and_current_demand() {
     let (config, clock, candidate) = retry_cache();
     let cache = CarrierCache::new(config).unwrap();
     let key = candidate_key("terminal", &candidate);
-    let permit = cache.begin("terminal", &candidate, true, None).unwrap();
+    let permit = cache
+        .begin("terminal", &candidate, StartKind::RECOVERY, None)
+        .unwrap();
     let start = permit.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
     let at = cache.clock_domain().now();
     // A later owner can add demand while the attempt is still live.
@@ -699,16 +725,16 @@ fn recovery_cadence_uses_terminal_time_and_current_demand() {
             .recovery_retry_at,
         None
     );
-    drop(host);
 }
 
 #[test]
 fn attributed_failure_after_verified_reply_cools_without_a_second_handshake() {
     let (config, _, candidate) = retry_cache();
     let cache = CarrierCache::new(config).unwrap();
-    let permit = cache.begin("post-reply", &candidate, false, None).unwrap();
+    let permit = cache
+        .begin("post-reply", &candidate, StartKind::Ordinary, None)
+        .unwrap();
     let start = permit.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
     let at = cache.clock_domain().now();
     start.replied(at);
@@ -733,13 +759,13 @@ fn attributed_failure_after_verified_reply_cools_without_a_second_handshake() {
     assert_eq!(score.success_weight, 1.0);
     assert_eq!(score.attempts, 1);
     assert_eq!(score.cooldown_level, 1);
-    drop(host);
 }
 
 fn outage_failure(cache: &CarrierCache, name: &str, candidate: &Candidate, log: &OutageLog) {
-    let permit = cache.begin(name, candidate, true, None).unwrap();
+    let permit = cache
+        .begin(name, candidate, StartKind::RECOVERY, None)
+        .unwrap();
     let start = permit.start_handle();
-    let host = OpenerLifetime(&start);
     start.start().unwrap();
     let at = cache.clock_domain().now();
     assert!(
@@ -768,7 +794,6 @@ fn outage_failure(cache: &CarrierCache, name: &str, candidate: &Candidate, log: 
         at,
         Some(log),
     );
-    drop(host);
 }
 
 fn outage_cache() -> (CarrierCache, cache_vectors::VectorClock, Candidate) {
@@ -784,7 +809,7 @@ fn outage_cache() -> (CarrierCache, cache_vectors::VectorClock, Candidate) {
 #[test]
 fn outage_success_retracts_provisional_failures() {
     let (cache, _, candidate) = outage_cache();
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
     let log = OutageLog::new(cache.clone());
     log.observe(false);
     outage_failure(&cache, "a", &candidate, &log);
@@ -803,7 +828,11 @@ fn outage_success_retracts_provisional_failures() {
         let metrics = cache.retry_metrics(name, candidate.kind(), "");
         assert_eq!(metrics.recovery_retry_at, None, "{name}");
     }
-    assert!(cache.begin("b", &candidate, false, None).is_ok());
+    assert!(
+        cache
+            .begin("b", &candidate, StartKind::Ordinary, None)
+            .is_ok()
+    );
     let mut retracted = 0;
     while let Ok(event) = events.try_recv() {
         retracted += usize::from(matches!(event, CooldownEvent::Retracted { .. }));
@@ -820,7 +849,7 @@ fn failure_with_a_pipe_cools_normally() {
     log.connected();
     assert_eq!(cache.score("b", candidate.kind(), "").cooldown_level, 1);
     assert!(matches!(
-        cache.begin("b", &candidate, false, None),
+        cache.begin("b", &candidate, StartKind::Ordinary, None),
         Err(RetryAdmission::Cooling)
     ));
 }
@@ -843,15 +872,19 @@ fn outage_retries_follow_recovery_cadence() {
     let (cache, clock, candidate) = outage_cache();
     let log = OutageLog::new(cache.clone());
     log.observe(false);
-    for seconds in [1, 2, 4, 8] {
+    for millis in [1000, 1000, 1000, 1500] {
         outage_failure(&cache, "a", &candidate, &log);
         assert!(cache.score("a", candidate.kind(), "").cooldown.is_none());
         assert!(matches!(
-            cache.begin("a", &candidate, true, None),
+            cache.begin("a", &candidate, StartKind::RECOVERY, None),
             Err(RetryAdmission::RecoveryWait)
         ));
-        clock.advance(Duration::from_secs(seconds));
-        drop(cache.begin("a", &candidate, true, None).unwrap());
+        clock.advance(Duration::from_millis(millis));
+        drop(
+            cache
+                .begin("a", &candidate, StartKind::RECOVERY, None)
+                .unwrap(),
+        );
     }
 }
 
@@ -897,41 +930,49 @@ fn reset_cooldown_clears_level_and_cadence() {
             .recovery_retry_at,
         None
     );
-    assert!(cache.begin("b", &candidate, false, None).is_ok());
+    assert!(
+        cache
+            .begin("b", &candidate, StartKind::Ordinary, None)
+            .is_ok()
+    );
     assert!(!cache.reset_cooldown("b", candidate.kind(), ""));
     assert_eq!(cache.reset_cooldowns(), 0);
 }
 
+/// A session that ends at its grace deadline waits at most half of what was
+/// left when the wait was drawn, or the minimum; others keep the key's wait.
 #[test]
-fn recovery_wait_is_capped_at_the_session_cutoff() {
-    let (cache, clock, candidate) = outage_cache();
-    let log = OutageLog::new(cache.clone());
-    for seconds in [1, 2, 4, 8, 16, 32] {
-        outage_failure(&cache, "a", &candidate, &log);
-        clock.advance(Duration::from_secs(seconds));
+fn a_session_near_its_grace_bounds_the_recovery_wait() {
+    let seconds = Duration::from_secs;
+    let began = crate::ClockDomain::default().now();
+    let now = began + seconds(100);
+    let mut recovery = RecoveryCadence::default();
+    recovery.advance((began, began), RECOVERY_BACKOFF, 1.0);
+    recovery.advance((now, now), RECOVERY_BACKOFF, 1.0);
+    let retry = Some(now + seconds(50));
+    assert_eq!(recovery.retry_at, retry);
+    for (grace, want) in [
+        (None, retry),
+        (Some(now + seconds(30)), Some(now + seconds(15))),
+        (Some(now + seconds(1)), Some(now + seconds(1))),
+        (Some(now), retry),
+        (Some(now + seconds(200)), retry),
+    ] {
+        assert_eq!(recovery.gate(grace), want, "{grace:?}");
     }
-    outage_failure(&cache, "a", &candidate, &log);
-    let now = cache.clock_domain().now();
-    let retry = cache
-        .retry_metrics("a", candidate.kind(), "")
-        .recovery_retry_at
-        .unwrap();
-    let cutoff = now + Duration::from_secs(5);
-    assert!(cutoff < retry);
-    assert_eq!(
-        cache.next_candidate_retry("a", &candidate, true, Some(cutoff)),
-        Some(cutoff)
-    );
-    clock.advance(Duration::from_secs(5));
-    assert!(
-        cache
-            .candidate_admission("a", &candidate, true, Some(cutoff), HostGates::default())
-            .is_ok()
-    );
-    assert!(matches!(
-        cache.candidate_admission("a", &candidate, true, None, HostGates::default()),
-        Err(RetryAdmission::RecoveryWait)
-    ));
+}
+
+/// An attempt's own duration counts towards the distance of the next one.
+#[test]
+fn a_slow_attempt_shortens_the_wait_after_it() {
+    let seconds = Duration::from_secs;
+    let began = crate::ClockDomain::default().now();
+    let mut recovery = RecoveryCadence::default();
+    recovery.advance((began, began + seconds(10)), RECOVERY_BACKOFF, 1.0);
+    assert_eq!(recovery.sampled, seconds(1));
+    let started = began + seconds(90);
+    recovery.advance((started, began + seconds(100)), RECOVERY_BACKOFF, 1.0);
+    assert_eq!(recovery.sampled, seconds(40));
 }
 
 #[test]
@@ -984,29 +1025,6 @@ fn an_outage_commits_at_most_one_round_per_key() {
     }
     drop(log);
     assert_eq!(cache.score("b", candidate.kind(), "").cooldown_level, 1);
-}
-
-#[test]
-fn recovery_gate_ignores_a_cutoff_that_had_passed() {
-    let at = crate::ClockDomain::default().now();
-    let recovery = RecoveryCadence {
-        nominal: Duration::from_mins(1),
-        sampled: Duration::from_mins(1),
-        retry_at: Some(at + Duration::from_mins(1)),
-    };
-    let retry = recovery.retry_at;
-    for (cutoff, want) in [
-        (None, retry),
-        (
-            Some(at + Duration::from_secs(10)),
-            Some(at + Duration::from_secs(10)),
-        ),
-        (Some(at), retry),
-        (at.checked_sub(Duration::from_secs(1)), retry),
-        (Some(at + Duration::from_mins(2)), retry),
-    ] {
-        assert_eq!(recovery_gate(&recovery, cutoff), want, "{cutoff:?}");
-    }
 }
 
 #[test]
@@ -1066,7 +1084,7 @@ fn last_fault_survives_a_health_reset() {
     let cache = CarrierCache::new(config).unwrap();
     let at = cache.clock_domain().now();
     cache.record("route", &candidate, CacheOutcome::Failed, true);
-    clock.advance(reset + Duration::from_mins(2));
+    clock.advance(reset + Duration::from_secs(120));
     let healthy = CarrierObservation {
         duration: reset,
         ..CarrierObservation::default()
@@ -1080,8 +1098,11 @@ fn last_fault_survives_a_health_reset() {
         )
         .unwrap();
     assert_eq!(cache.score("route", candidate.kind(), "").cooldown_level, 0);
-    // The quota affinity return hold still counts from the fault.
-    assert_eq!(cache.fault_since("route", &candidate), Some(at));
+    // The wait completed before the reset, so its end started the hold.
+    assert_eq!(
+        cache.fault_since("route", &candidate),
+        Some(at + Duration::from_secs(60))
+    );
 }
 
 /// The key's entry counts a blocked start once per (demand
@@ -1169,10 +1190,7 @@ fn a_recovery_start_counts_only_once_its_retry_arrived() {
             "recovery",
             &candidate,
             &owner.opportunity(&key, slot),
-            StartKind::Recovery {
-                cutoff: None,
-                stagger: None,
-            },
+            StartKind::RECOVERY,
             crate::control::ControllerBlock::Capacity,
         );
     };
@@ -1222,7 +1240,7 @@ fn a_recovery_start_counts_only_once_its_stagger_passed() {
             &candidate,
             &owner.opportunity(&key, slot),
             StartKind::Recovery {
-                cutoff: None,
+                grace: None,
                 stagger: Some(stagger),
             },
             crate::control::ControllerBlock::Capacity,
@@ -1241,7 +1259,9 @@ fn a_recovery_start_counts_only_once_its_stagger_passed() {
 fn suppressions_use_the_controller_reason_names() {
     let (config, _, candidate) = retry_cache();
     let cache = CarrierCache::new(config).unwrap();
-    let held = cache.begin("named", &candidate, false, None).unwrap();
+    let held = cache
+        .begin("named", &candidate, StartKind::Ordinary, None)
+        .unwrap();
     held.start_handle()
         .suppress(crate::control::ControllerBlock::InFlight);
     drop(held);
@@ -1276,7 +1296,7 @@ fn outage_retraction_after_survival() {
         None,
     );
     drop_member();
-    clock.advance(Duration::from_mins(1));
+    clock.advance(Duration::from_secs(60));
     cache.report_journaled(
         &key,
         CacheOutcome::Survived,
@@ -1288,4 +1308,357 @@ fn outage_retraction_after_survival() {
     log.observe(false);
     log.observe(true);
     assert_eq!(cache.score("a", candidate.kind(), "").cooldown_level, 0);
+}
+
+#[test]
+fn quiet_reset_uses_sample_end_and_preserves_shared_gates() {
+    let (mut config, clock, candidate) = retry_cache();
+    config.backoff.min = Duration::from_secs(1);
+    let reset = config.health_reset;
+    let cache = CarrierCache::new(config).unwrap();
+    let key = candidate_key("shared", &candidate);
+    for _ in 0..2 {
+        cache.recovery_demand(&key, true);
+    }
+    cache.record("shared", &candidate, CacheOutcome::Rejected, true);
+    let peer = clock.now() + Duration::from_secs(3600);
+    {
+        let mut entries = cache.entries();
+        let entry = entries.get_mut(&key).unwrap();
+        entry.defer_until(peer);
+        entry
+            .recovery
+            .advance((clock.now(), clock.now()), RECOVERY_BACKOFF, 0.5);
+    }
+    let metrics = || cache.retry_metrics("shared", candidate.kind(), "");
+    let score = || cache.score("shared", candidate.kind(), "");
+    let mut events = cache.subscribe_cooldown(DEFAULT_COOLDOWN_BACKLOG);
+    clock.advance(Duration::from_secs(50));
+    assert_eq!(metrics().remaining, Duration::from_secs(10));
+    clock.advance(
+        (reset + Duration::from_secs(10))
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap(),
+    );
+    assert_eq!(score().cooldown_level, 1);
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(metrics().elapsed, None);
+    assert_eq!(score().cooldown_level, 0);
+    assert!(matches!(events.try_recv(), Ok(CooldownEvent::Reset { .. })));
+    assert!(events.try_recv().is_err());
+    assert_eq!(metrics().recovery_nominal, Duration::from_secs(1));
+    for start in [StartKind::Ordinary, StartKind::RECOVERY] {
+        assert_eq!(
+            cache.next_candidate_retry("shared", &candidate, start, clock.now()),
+            Some(peer)
+        );
+        cache.recovery_demand(&key, false);
+    }
+    cache.record("shared", &candidate, CacheOutcome::Failed, true);
+    assert_eq!(metrics().remaining, Duration::from_secs(1));
+    clock.advance(reset + Duration::from_secs(1));
+    cache.record("shared", &candidate, CacheOutcome::Failed, true);
+    assert_eq!(score().cooldown_level, 1);
+}
+
+#[test]
+fn completed_and_cancelled_waits_survive_multiple_provisional_drops() {
+    for completed in [false, true] {
+        let (config, clock, candidate) = retry_cache();
+        let cache = CarrierCache::new(config).unwrap();
+        let key = candidate_key("a", &candidate);
+        let start = clock.now();
+        cache.record("a", &candidate, CacheOutcome::Failed, true);
+        if completed {
+            clock.advance(Duration::from_secs(60));
+        }
+        let expected = clock.now();
+        assert!(cache.reset_cooldown("a", candidate.kind(), ""));
+        assert_eq!(cache.fault_since("a", &candidate), Some(expected));
+        let log = OutageLog::new(cache.clone());
+        for _ in 0..2 {
+            clock.advance(Duration::from_secs(1));
+            log.with(true, |journal| {
+                cache.report_journaled(
+                    &key,
+                    CacheOutcome::ShortDrop,
+                    CarrierObservation::default(),
+                    journal,
+                );
+            });
+        }
+        log.observe(false);
+        log.observe(true);
+        assert_eq!(
+            cache.fault_since("a", &candidate),
+            Some(expected),
+            "{start:?}"
+        );
+    }
+}
+
+#[test]
+fn snapshot_preserves_original_successes_and_idle_across_restart() {
+    let (config, clock, candidate) = retry_cache();
+    let start = clock.now();
+    let cache = CarrierCache::new(config.clone()).unwrap();
+    let kind = candidate.kind();
+    clock.advance(Duration::from_secs(4));
+    for delay in [3, 2, 0, 1] {
+        cache
+            .report(
+                "a",
+                kind,
+                "",
+                CacheOutcome::Usable,
+                CarrierObservation {
+                    at: Some(start + Duration::from_secs(delay)),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    cache.record("a", &candidate, CacheOutcome::Failed, true);
+    clock.advance(Duration::from_secs(90));
+    let bytes = cache.export().unwrap();
+    let doc: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let row = &doc["entries"][0];
+    assert_eq!(
+        row["success_ages_ns"],
+        serde_json::json!([91_000_000_000_i64, 92_000_000_000_i64, 93_000_000_000_i64])
+    );
+    assert_eq!(row["cooling"]["idle_ns"], 30_000_000_000_i64);
+    let next = config
+        .clone()
+        .with_wall_clock(|| SystemTime::UNIX_EPOCH + Duration::from_secs(10));
+    let loaded = CarrierCache::new(next).unwrap();
+    loaded.import(&bytes).unwrap();
+    assert_eq!(loaded.fault_since("a", &candidate), None);
+    let after: serde_json::Value = serde_json::from_slice(&loaded.export().unwrap()).unwrap();
+    assert_eq!(
+        after["entries"][0]["cooling"]["idle_ns"],
+        40_000_000_000_i64
+    );
+    assert_eq!(
+        after["entries"][0]["success_ages_ns"][2],
+        103_000_000_000_i64
+    );
+    clock.advance(
+        config
+            .health_reset
+            .checked_sub(Duration::from_secs(40) + Duration::from_nanos(1))
+            .unwrap(),
+    );
+    assert_eq!(loaded.score("a", kind, "").cooldown_level, 1);
+    clock.advance(Duration::from_nanos(1));
+    assert_eq!(loaded.score("a", kind, "").cooldown_level, 0);
+}
+
+#[test]
+fn snapshot_rejects_invalid_ages_atomically() {
+    let (config, clock, candidate) = retry_cache();
+    let source = CarrierCache::new(config.clone()).unwrap();
+    for name in ["a", "b"] {
+        for _ in 0..3 {
+            source.record(name, &candidate, CacheOutcome::Failed, true);
+        }
+    }
+    clock.advance(Duration::from_nanos(2));
+    let doc: serde_json::Value = serde_json::from_slice(&source.export().unwrap()).unwrap();
+    let cache = CarrierCache::new(config).unwrap();
+    for ages in [
+        vec![-1],
+        vec![1],
+        vec![3, 2],
+        vec![2, 2, 2, 2],
+        vec![2, 2, 2],
+        vec![],
+    ] {
+        let mut invalid = doc.clone();
+        let row = &mut invalid["entries"][1];
+        match ages.len() {
+            0 => row["cooling"]["idle_ns"] = 1.into(),
+            3 => row["history"]["attempts"] = 2.into(),
+            _ => {}
+        }
+        row["success_ages_ns"] = serde_json::json!(ages);
+        assert_eq!(
+            cache.import(&serde_json::to_vec(&invalid).unwrap()),
+            Err(CarrierCacheError::Value)
+        );
+        assert_eq!(cache.stats().entries, 0);
+    }
+}
+
+#[test]
+#[cfg(feature = "tokio")]
+fn delayed_report_survives_reconnect_without_extending_backoff() {
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config).unwrap();
+    let record = |observation| {
+        cache
+            .report(
+                "a",
+                candidate.kind(),
+                "",
+                CacheOutcome::ShortDrop,
+                observation,
+            )
+            .unwrap();
+    };
+    let start = clock.now();
+    let peer_delay = Duration::from_secs(180);
+    let first = crate::CarrierConnId::multiplexed();
+    let weak = first.clone().into_weak();
+    first.connection_failed(std::io::Error::from(CarrierRetryAfter::new(peer_delay)));
+    let delayed = crate::__private::test_hooks::carrier_failure_observation(
+        start,
+        first.failure_report(None).unwrap(),
+    );
+    drop(first);
+    record(delayed.clone());
+    clock.advance(Duration::from_secs(5));
+    let replacement = crate::CarrierConnId::multiplexed();
+    replacement.connection_failed(std::io::ErrorKind::BrokenPipe);
+    record(crate::__private::test_hooks::carrier_failure_observation(
+        clock.now(),
+        replacement.failure_report(None).unwrap(),
+    ));
+    let until = clock.now() + Duration::from_secs(60);
+    clock.advance(Duration::from_secs(5));
+    assert!(weak.is_live());
+    record(delayed);
+    assert!(!weak.is_live());
+    assert_eq!(cache.retry_metrics("a", candidate.kind(), "").faults, 2);
+    assert_eq!(cache.fault_since("a", &candidate), Some(until));
+    assert_eq!(
+        cache.entries()[&candidate_key("a", &candidate)].hard_retry,
+        Some(start + peer_delay)
+    );
+}
+
+#[test]
+fn physical_rounds_deduplicate_across_lanes_and_eviction_in_any_order() {
+    let (mut config, clock, candidate) = retry_cache();
+    config.max_entries = NonZeroUsize::new(1);
+    let cache = CarrierCache::new(config).unwrap();
+    let connection = Arc::new(());
+    let lanes = [OutageLog::new(cache.clone()), OutageLog::new(cache.clone())];
+    let report = |lane: usize, round| {
+        let report = crate::adapter::CarrierFailureReport::new(
+            crate::CarrierConnId::new(&connection),
+            std::num::NonZeroU64::new(round).unwrap(),
+            std::io::ErrorKind::ConnectionReset,
+        );
+        let observation =
+            crate::__private::test_hooks::carrier_failure_observation(clock.now(), report);
+        lanes[lane].with(true, |journal| {
+            cache.report_journaled(
+                &candidate_key("a", &candidate),
+                CacheOutcome::ShortDrop,
+                observation,
+                journal,
+            );
+        });
+    };
+    for (lane, round) in [(0, 2), (1, 1), (0, 1), (1, 2)] {
+        report(lane, round);
+    }
+    assert_eq!(cache.retry_metrics("a", candidate.kind(), "").faults, 2);
+    cache.record("b", &candidate, CacheOutcome::Usable, false);
+    report(1, 1);
+    assert_eq!(cache.retry_metrics("a", candidate.kind(), "").faults, 0);
+    report(0, 3);
+    assert_eq!(cache.retry_metrics("a", candidate.kind(), "").faults, 1);
+}
+
+#[test]
+fn quantizer_and_shared_key_notifications_observe_commits() {
+    let (config, clock, candidate) = retry_cache();
+    let weak = Arc::new(std::sync::OnceLock::<std::sync::Weak<Inner>>::new());
+    let check = weak.clone();
+    let cache = CarrierCache::new(config.with_rtt_quantizer(move |rtt| {
+        let inner = check.get().unwrap().upgrade().unwrap();
+        assert!(inner.entries.try_lock().is_ok());
+        rtt
+    }))
+    .unwrap();
+    weak.set(Arc::downgrade(&cache.0)).unwrap();
+    cache
+        .report(
+            "a",
+            candidate.kind(),
+            "",
+            CacheOutcome::Performance,
+            CarrierObservation::measured(None, Some(Duration::from_millis(10)), 0),
+        )
+        .unwrap();
+    assert!(cache.score("a", candidate.kind(), "").rtt.is_some());
+    assert!(cache.rank_at("a", candidate.kind(), "", clock.now()).score > 0.0);
+    let mut watcher = cache.subscribe();
+    let permit = cache
+        .begin("a", &candidate, StartKind::Ordinary, None)
+        .unwrap();
+    assert!(watcher.has_changed().unwrap());
+    watcher.borrow_and_update();
+    drop(permit);
+    assert!(watcher.has_changed().unwrap());
+    watcher.borrow_and_update();
+    cache.import(&cache.export().unwrap()).unwrap();
+    assert!(!watcher.has_changed().unwrap());
+}
+
+#[test]
+fn an_import_shortens_a_cooldown_beyond_the_longest() {
+    let (mut config, clock, candidate) = retry_cache();
+    config.backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(30 * 60));
+    config.backoff.jitter = 0.2;
+    let longest = config.longest_backoff().wait_upper();
+    let source = CarrierCache::new(config.clone()).unwrap();
+    source.record("a", &candidate, CacheOutcome::Failed, true);
+    let mut snapshot: serde_json::Value =
+        serde_json::from_slice(&source.export().unwrap()).unwrap();
+    snapshot["entries"][0]["cooling"]["remaining_ms"] = (longest.as_secs() * 1000 + 1).into();
+    let cache = CarrierCache::new(config).unwrap();
+    cache
+        .import(&serde_json::to_vec(&snapshot).unwrap())
+        .unwrap();
+    let left = || cache.score("a", candidate.kind(), "").cooldown;
+    clock.advance(longest.checked_sub(Duration::from_millis(1)).unwrap());
+    assert!(left().is_some());
+    clock.advance(Duration::from_millis(1));
+    assert!(left().is_none());
+}
+
+#[test]
+fn imported_zero_remainder_is_bounded_by_nominal_and_positive_remainder_runs_first() {
+    let (config, clock, candidate) = retry_cache();
+    let cache = CarrierCache::new(config.clone()).unwrap();
+    cache.record("a", &candidate, CacheOutcome::Failed, true);
+    let active = cache.export().unwrap();
+    clock.advance(Duration::from_secs(10 * 60));
+    let mut older: serde_json::Value = serde_json::from_slice(&cache.export().unwrap()).unwrap();
+    older["entries"][0]["cooling"]
+        .as_object_mut()
+        .unwrap()
+        .remove("idle_ns");
+    let past = CarrierCache::new(config.clone()).unwrap();
+    past.import(&serde_json::to_vec(&older).unwrap()).unwrap();
+    let advanced = CarrierCache::new(
+        config.with_wall_clock(|| SystemTime::UNIX_EPOCH + Duration::from_secs(10 * 60)),
+    )
+    .unwrap();
+    advanced.import(&active).unwrap();
+    clock.advance(
+        Duration::from_secs(60)
+            .checked_sub(Duration::from_nanos(1))
+            .unwrap(),
+    );
+    for loaded in [&past, &advanced] {
+        assert_eq!(loaded.score("a", candidate.kind(), "").cooldown_level, 1);
+    }
+    clock.advance(Duration::from_nanos(1));
+    for loaded in [&past, &advanced] {
+        assert_eq!(loaded.score("a", candidate.kind(), "").cooldown_level, 0);
+    }
 }

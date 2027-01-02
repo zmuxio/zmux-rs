@@ -40,7 +40,7 @@
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 mod accept;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-mod account;
+pub(crate) mod account;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod accounting;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -57,6 +57,8 @@ pub(crate) mod blocking;
 pub(crate) mod blocking_listen;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod cache;
+#[cfg(all(feature = "blocking", not(loom)))]
+pub(crate) mod layer;
 #[cfg(all(
     test,
     zmux_dev_checkout,
@@ -89,14 +91,16 @@ pub(crate) mod channel;
 pub(crate) mod choice;
 #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
 pub(crate) mod conformance;
+#[cfg(all(feature = "tokio", not(loom)))]
+pub(crate) mod connection_memory;
 #[cfg(all(feature = "blocking", not(loom)))]
 mod context;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod controller;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-mod deadline;
+pub(crate) mod deadline;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-mod engine;
+pub(crate) mod engine;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) mod events;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -127,6 +131,8 @@ pub(crate) mod setup;
 pub(crate) mod setup_read;
 #[cfg(all(test, shuttle, feature = "blocking", not(loom)))]
 mod shuttle;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) mod snapshot;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod splice;
 #[cfg(all(feature = "tokio", not(loom)))]
@@ -391,18 +397,18 @@ pub(crate) fn is_empty_message(e: &std::io::Error) -> bool {
 }
 
 /// The marker of a message too large for the read (see [`message_too_large`]).
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[derive(Debug)]
 struct MessageTooLarge;
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl fmt::Display for MessageTooLarge {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str("a message larger than the read buffer")
     }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl std::error::Error for MessageTooLarge {}
 
 /// For message-framed carriers ([`PipeIo::records`](crate::PipeIo::records)):
@@ -411,14 +417,14 @@ impl std::error::Error for MessageTooLarge {}
 /// splits a message: it returns this error instead, so that an admission
 /// tells an over-long first message from a failed carrier and a stall goes
 /// on discarding.
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[must_use]
 pub fn message_too_large() -> std::io::Error {
     std::io::Error::new(std::io::ErrorKind::InvalidData, MessageTooLarge)
 }
 
 /// Whether a read error is [`message_too_large`].
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[allow(
     clippy::redundant_closure_for_method_calls,
     reason = "the path form is `<dyn Error + Send + Sync>::is`, harder to read"

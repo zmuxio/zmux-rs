@@ -35,6 +35,13 @@ impl TokenBucket {
         }
     }
 
+    /// Takes `bytes` sent, also those that the rate did not admit. The debt
+    /// is at most one burst.
+    pub(super) fn take(&mut self, bytes: u64) {
+        let bytes = i64::try_from(bytes).unwrap_or(i64::MAX);
+        self.tokens = self.tokens.saturating_sub(bytes).max(-self.burst);
+    }
+
     #[allow(
         clippy::cast_possible_wrap,
         reason = "rate x 1000 / 10^6 is below 2^54, MIN_MAX_LEN a small constant"

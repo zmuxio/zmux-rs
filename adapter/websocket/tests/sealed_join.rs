@@ -141,7 +141,7 @@ async fn a_joined_pipe_takes_over_after_the_first_is_aborted() {
             echo(&client, &server, &vec![5; 128 << 10]).await;
             assert_eq!(listener.stats().joins, 1, "{mode:?}");
             assert_eq!(listener.stats().rejected, 0, "{mode:?}");
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         })
         .await
         .unwrap_or_else(|_| panic!("{mode:?} within the limit"));
@@ -203,7 +203,7 @@ async fn a_large_first_message_is_read_whole() {
         assert_eq!(r.read_to_end(1 << 20).await.unwrap().len(), 24 << 10);
         s.finish().unwrap();
         assert_eq!(b.read_to_end(16).await.unwrap(), Vec::<u8>::new());
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("within the limit");

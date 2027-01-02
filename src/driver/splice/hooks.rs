@@ -155,6 +155,13 @@ pub(super) struct ResolvedLimits {
     pub(super) wait_cap: Option<Duration>,
 }
 
+impl ResolvedLimits {
+    /// When a unit admitted at `at` has waited long enough.
+    pub(super) fn wait_deadline(&self, at: Instant) -> Option<Instant> {
+        at.checked_add(self.wait_cap?)
+    }
+}
+
 impl SpliceLimits {
     pub(super) fn resolve(self, unit: usize) -> Option<ResolvedLimits> {
         let group_bytes = resolve_bytes(self.group_bytes, 256 * 1024, unit)?;

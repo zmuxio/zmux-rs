@@ -193,7 +193,8 @@ fn every_blocking_hook_may_close_the_listener() {
                 channel.0.send(()).unwrap();
                 let _: Result<(), _> = channel.1.recv();
             });
-            let listener = b::Listener::new(config, limits, None).unwrap();
+            let listener =
+                b::Listener::new(config, limits, zmux::blocking::ListenerHooks::default()).unwrap();
             assert!(slot.set(listener.clone()).is_ok());
             let (near, far) = tcp();
             let (done, result) = mpsc::channel();
@@ -422,7 +423,12 @@ fn a_queued_blocking_session_is_abandoned_with_its_listener() {
     limits.on_abandon = Some(AbandonFn::new(move |_, why| {
         tell.send(why.clone()).unwrap();
     }));
-    let listener = b::Listener::new(Config::default(), limits, None).unwrap();
+    let listener = b::Listener::new(
+        Config::default(),
+        limits,
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let (near, far) = tcp();
     let client = std::thread::spawn(move || {
         b::Session::start(
@@ -530,7 +536,12 @@ fn the_writes_of_a_blocking_close_and_its_linger_are_bounded_apart() {
     };
     let mut config = Config::default();
     config.runtime.clock_domain = domain.clone();
-    let listener = b::Listener::new(config, ListenerConfig::default(), None).unwrap();
+    let listener = b::Listener::new(
+        config,
+        ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let (mut near, far) = tcp();
     near.set_read_timeout(Some(LIMIT)).unwrap();
     let open = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
@@ -600,7 +611,12 @@ impl std::io::Write for Stuck {
 #[test]
 fn a_close_during_the_session_handshake_is_a_refusal() {
     let (limits, abandoned) = recording();
-    let listener = b::Listener::new(Config::default(), limits, None).unwrap();
+    let listener = b::Listener::new(
+        Config::default(),
+        limits,
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let (near, far) = tcp();
     let client = std::thread::spawn(move || {
         let _ = b::Session::start(

@@ -437,6 +437,7 @@ pub struct TestHooks {
     pub lane_key: Option<Hex>,
     pub epoch_locator_prefix: Option<Hex>,
     pub unconfirmed_cap: Option<u64>,
+    pub pending_cap: Option<usize>,
     pub datagram: Option<DatagramHooks>,
 }
 
@@ -681,6 +682,7 @@ pub enum Op {
         confirm: Option<bool>,
         group: Option<u64>,
         key_share: Option<String>,
+        replaces: Option<u64>,
         #[serde(default)]
         phase: u8,
     },

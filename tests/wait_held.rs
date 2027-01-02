@@ -56,7 +56,7 @@ async fn wait_held_ends_when_the_hold_settled_or_was_released() {
     assert_eq!(pipe.options(), before);
     // No hold, nothing to wait for.
     assert!(matches!(pipe.wait_held().await, Err(PipeError::NotHeld)));
-    assert!(!pipe.stats().unwrap().hold_settled);
+    assert!(!pipe.diagnostics().hold_settled);
 
     pipe.update(&zmux::PipeUpdate {
         hold: zmux::Change::Set(true),
@@ -64,7 +64,7 @@ async fn wait_held_ends_when_the_hold_settled_or_was_released() {
     })
     .unwrap();
     within(pipe.wait_held()).await.unwrap().unwrap();
-    assert!(pipe.stats().unwrap().hold_settled);
+    assert!(pipe.diagnostics().hold_settled);
     // Settled stays settled for a later wait.
     within(pipe.wait_held()).await.unwrap().unwrap();
 
@@ -74,7 +74,7 @@ async fn wait_held_ends_when_the_hold_settled_or_was_released() {
     })
     .unwrap();
     assert!(matches!(pipe.wait_held().await, Err(PipeError::NotHeld)));
-    assert!(!pipe.stats().unwrap().hold_settled);
+    assert!(!pipe.diagnostics().hold_settled);
 
     // A new hold settles again.
     pipe.update(&zmux::PipeUpdate {

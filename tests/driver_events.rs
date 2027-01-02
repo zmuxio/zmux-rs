@@ -43,6 +43,21 @@ fn carrier(listener: &Listener) -> PipeIo {
     PipeIo::new(a)
 }
 
+/// Keeps `from` busy sending to `to`, which measures what the pipe takes.
+fn bulk(from: &Session, to: &Session) -> tokio::task::JoinHandle<()> {
+    let (from, to) = (from.clone(), to.clone());
+    tokio::spawn(async move {
+        let mut send = from.open_uni(None).await.unwrap();
+        let data = vec![7; 1 << 20];
+        send.write_all(&data).await.unwrap();
+        let mut recv = to.accept_uni().await.unwrap();
+        let mut buf = vec![0; 1 << 16];
+        let write = async { while send.write_all(&data).await.is_ok() {} };
+        let read = async { while let Ok(Some(_)) = recv.read(&mut buf).await {} };
+        tokio::join!(write, read);
+    })
+}
+
 async fn until(what: &str, mut f: impl FnMut() -> bool) {
     let start = Instant::now();
     while !f() {
@@ -122,7 +137,7 @@ async fn join_and_drop_churn_keeps_the_queue_bounded() {
     assert_eq!(recv.read_to_end(16).await.unwrap(), b"");
 
     // Every pipe is accounted for: reported live, or counted as retired.
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let mut retired = 0;
     let mut seen = std::collections::HashSet::new();
     while let Some(e) = server.next_event().await {
@@ -154,24 +169,24 @@ async fn quality_events_reach_the_application() {
     let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
-    let _server = listener.accept().await.unwrap();
+    let server = listener.accept().await.unwrap();
     let pipe = client
         .test_begin_join(carrier(&listener), &PipeOptions::default())
         .unwrap();
     pipe.update(&zmux::PipeUpdate {
-        quality_band: zmux::Change::Set(Some(QualityBand::new(
+        quality_band: zmux::Change::Set(QualityBand::new(
             Some(Duration::from_millis(5)),
             Some(1.5),
-        ))),
+        )),
         ..Default::default()
     })
     .unwrap();
     client.observation().set_quality_band(None).unwrap();
     // A rate ratio other than finite and at least 1 is rejected, 0 included.
     for bad in [0.0, f64::NAN, -1.0, 0.5, f64::INFINITY] {
-        let band = Some(QualityBand::new(Some(Duration::from_millis(5)), Some(bad)));
+        let band = QualityBand::new(Some(Duration::from_millis(5)), Some(bad));
         assert!(matches!(
-            client.observation().set_quality_band(band),
+            client.observation().set_quality_band(Some(band)),
             Err(PipeError::InvalidOptions(_))
         ));
         assert!(matches!(
@@ -206,6 +221,7 @@ async fn quality_events_reach_the_application() {
         .observation()
         .set_capacity_floor(Some(CapacityFloor::new(u64::MAX)))
         .unwrap();
+    let bulk = bulk(&client, &server);
     let event = tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             match client.next_event().await {
@@ -222,6 +238,7 @@ async fn quality_events_reach_the_application() {
         "{event:?}"
     );
     client.observation().set_capacity_floor(None).unwrap();
+    bulk.abort();
 }
 
 /// A local join is reported by the six pipe state events: `PipeAdded`, then `PipeJoined`, then its terminal event, which
@@ -262,7 +279,8 @@ async fn a_join_reports_added_joined_and_closed() {
                     ..
                 }
             );
-            if e.pipe() != Some(id) || inbound {
+            let quality = matches!(e, SessionEvent::PipeQualityChanged { .. });
+            if e.pipe() != Some(id) || inbound || quality {
                 continue;
             }
             if matches!(e, SessionEvent::PipeJoined { .. }) {
@@ -344,7 +362,7 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
     let client = Session::start(carrier(&listener), zmux::Role::Client, config())
         .await
         .unwrap();
-    let _server = listener.accept().await.unwrap();
+    let server = listener.accept().await.unwrap();
     // The bootstrap pipe and this one fill the acceptor's cap.
     client
         .add_pipe(carrier(&listener), PipeOptions::default())
@@ -370,7 +388,7 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
         refused.wait_joined().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
-    assert!(refused.stats().is_none(), "retired at once");
+    assert!(refused.stats().ended_at.is_some(), "retired at once");
     assert!(matches!(
         other.wait_joined().await,
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
@@ -380,8 +398,8 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
         Err(PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
     let retry = client
-        .membership()
-        .capacity()
+        .snapshot()
+        .capacity
         .peer_retry_at
         .expect("refusal backoff");
     let error = client
@@ -399,6 +417,26 @@ async fn a_refused_join_reports_the_refusal_after_its_retirement() {
         ),
         "{error:?}"
     );
+    // The end of the wait is a change of the capacity, which the acceptor's
+    // raised limit does not bring forward.
+    let mut policy = server.membership().session_policy();
+    policy.revision += 1;
+    policy.limits.steady_attachments = 3;
+    server.membership().set_session_policy(policy).unwrap();
+    let mut capacity = client.snapshot().capacity;
+    let retry = capacity.peer_retry_at.expect("a second wait");
+    while capacity.peer_retry_at.is_some() {
+        let changed = client.membership().changed();
+        capacity = client.snapshot().capacity;
+        if capacity.peer_retry_at.is_some() {
+            changed.await;
+        }
+    }
+    assert!(tokio::time::Instant::now().into_std() >= retry);
+    client
+        .add_pipe(carrier(&listener), PipeOptions::default())
+        .await
+        .unwrap();
 }
 
 /// A carrier pair in memory whose two ends export `ends.0` and `ends.1`;
@@ -447,7 +485,9 @@ async fn failed_joins_never_displace_other_events() {
         .observation()
         .set_capacity_floor(Some(CapacityFloor::new(u64::MAX)))
         .unwrap();
+    let bulk = bulk(&server, &client);
     until("the capacity event", || server.event_backlog() > 0).await;
+    bulk.abort();
     let before = server.event_backlog();
     let hostile = 40;
     let mut most = 0;
@@ -466,13 +506,14 @@ async fn failed_joins_never_displace_other_events() {
     }
     // One slot for the failures, whatever their number.
     assert_eq!(most, before + 1, "after {hostile} failures");
-    assert_eq!(server.stats().join_auth_failures, hostile);
+    assert_eq!(server.diagnostics().joins.not_authentic, hostile);
     // What was queued before is read first, and the failures follow as one
     // count.
     let mut events = Vec::new();
     while server.event_backlog() > 0 {
         events.push(server.next_event().await.expect("an event"));
     }
+    events.retain(|e| !matches!(e, SessionEvent::PipeQualityChanged { .. }));
     assert!(
         matches!(
             events[..],
@@ -636,7 +677,7 @@ async fn a_blocked_tracer_is_told_what_it_lost_in_place() {
         .sum();
     assert!(missed >= MARKER - FIRST_PRIORITY - retained, "{missed}");
 
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     // Once the session and its hook context are gone (the tracer's last
     // reference with them), nothing can be told any more.
     drop(pipe);
@@ -789,11 +830,11 @@ async fn a_full_log_queue_counts_the_lines_it_drops() {
         .unwrap();
     }
     until("256 lines queued and the rest dropped", || {
-        client.stats().log_lines_dropped > 0
+        client.diagnostics().log_lines_dropped > 0
     })
     .await;
     let id = client.id();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     // The tracer runs apart from the close: once it has had the last
     // record no panic adds a line while the queue is read (a read frees a
     // place in the backlog).

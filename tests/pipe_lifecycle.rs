@@ -142,8 +142,8 @@ impl Net {
             .copied()
             .filter(|&id| {
                 self.ends[A]
-                    .pipe_info(PipeId::new(id))
-                    .is_some_and(|p| p.outbound.is_some())
+                    .pipe_stats(PipeId::new(id))
+                    .is_some_and(|p| p.send.as_ref().map(|s| s.state).is_some())
             })
             .collect();
         let pick = |rng: &mut Rng, v: &[u64]| v[rng.below(v.len() as u64) as usize];
@@ -265,13 +265,20 @@ impl Net {
         for side in [A, B] {
             for p in self.ends[side].pipes() {
                 assert!(
-                    !p.outbound.is_some_and(OutboundState::is_terminal)
-                        && !p.inbound.is_some_and(InboundState::is_terminal),
+                    !p.send
+                        .as_ref()
+                        .map(|s| s.state)
+                        .is_some_and(OutboundState::is_terminal)
+                        && !p
+                            .receive
+                            .as_ref()
+                            .map(|r| r.state)
+                            .is_some_and(InboundState::is_terminal),
                     "seed {seed}: {} keeps pipe {} ({:?} / {:?}) after the churn",
                     ["A", "B"][side],
                     p.pipe.get(),
-                    p.outbound,
-                    p.inbound,
+                    p.send.as_ref().map(|s| s.state),
+                    p.receive.as_ref().map(|r| r.state),
                 );
             }
         }

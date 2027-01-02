@@ -6,8 +6,8 @@ use std::collections::BTreeMap;
 use std::num::NonZeroU64;
 use std::time::Instant;
 
-use super::{ControllerError, QualityReference};
-use crate::{CandidateId, Directions, PipeHalf};
+use super::{ControllerError, StaleReference};
+use crate::{CandidateId, Directions, PipeHalf, QualityReference};
 
 /// A host's assessment of one candidate in one local direction.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,8 +36,8 @@ pub struct CandidateQualification {
     pub direction: Directions,
     /// The assessment.
     pub state: CandidateEligibility,
-    /// Current evidence from an attachment of `candidate`
-    /// ([`super::ControllerSnapshot::quality_reference`]); required unless
+    /// A measurement of a pipe of `candidate` in `direction`
+    /// ([`Reading::reference`](crate::Reading::reference)); required unless
     /// `state` is [`CandidateEligibility::Unknown`].
     pub reference: Option<QualityReference>,
 }
@@ -134,7 +134,7 @@ impl Eligibility {
             BTreeMap::new()
         };
         let mut seen = std::collections::BTreeSet::new();
-        for q in update.qualifications {
+        for (i, q) in update.qualifications.into_iter().enumerate() {
             let send = side(q.direction)
                 .filter(|_| registered(&q.candidate).is_some_and(|d| d.contains(q.direction)))
                 .ok_or(ControllerError::Invalid("eligibility candidate direction"))?;
@@ -142,20 +142,24 @@ impl Eligibility {
             if !seen.insert(key.clone()) {
                 return Err(ControllerError::Invalid("duplicate eligibility entry"));
             }
-            if let Some(reference) = &q.reference {
-                let half = if send {
-                    PipeHalf::Outbound
-                } else {
-                    PipeHalf::Inbound
-                };
-                if reference.direction() != half
-                    || reference.valid_until().is_none()
-                    || !(evidence.current)(&key.0, reference)
-                {
-                    return Err(ControllerError::StaleDecision);
-                }
-            } else if q.state != CandidateEligibility::Unknown {
-                return Err(ControllerError::StaleDecision);
+            let half = if send {
+                PipeHalf::Outbound
+            } else {
+                PipeHalf::Inbound
+            };
+            let stands = q.reference.as_ref().map_or(
+                q.state == CandidateEligibility::Unknown,
+                |reference| {
+                    reference.binding().direction == half && (evidence.current)(&key.0, reference)
+                },
+            );
+            if !stands {
+                return Err(ControllerError::StaleReference(Box::new(
+                    StaleReference::new(
+                        q.reference.as_ref(),
+                        format!("qualifications[{i}].reference"),
+                    ),
+                )));
             }
             match q.state {
                 CandidateEligibility::Unknown => {}
@@ -202,7 +206,7 @@ impl Eligibility {
                 .reference
                 .as_ref()
                 .filter(|reference| (evidence.current)(&key.0, reference))
-                .and_then(QualityReference::valid_until)
+                .map(QualityReference::valid_until)
                 .filter(|&at| evidence.now < at);
             if let Some(end) = until.max(evidenced) {
                 self.active.insert(key.clone(), end);
@@ -324,7 +328,8 @@ mod tests {
         degraded.qualifications[0].state = CandidateEligibility::Degraded { until: None };
         assert!(matches!(
             apply(&mut e, degraded),
-            Err(ControllerError::StaleDecision)
+            Err(ControllerError::StaleReference(stale))
+                if stale.reference.is_none() && stale.field == "qualifications[0].reference"
         ));
         assert!(apply(&mut e, update(1, 3, &[("a", Directions::SEND)])).is_ok());
         assert!(apply(&mut e, update(2, 1, &[])).is_ok());

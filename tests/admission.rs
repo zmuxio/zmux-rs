@@ -207,11 +207,10 @@ async fn every_outcome_is_counted_once() {
                 a.accepted,
                 a.fallback,
                 a.stalled,
-                a.stall_overflow,
                 a.peek_timed_out,
                 a.handshake_failed
             ),
-            (0, 0, 0, 0, 0, 0)
+            (0, 0, 0, 0, 0)
         );
         listener.close();
     }
@@ -364,48 +363,33 @@ async fn closing_the_listener_cancels_a_decision() {
 }
 
 #[tokio::test]
-async fn the_source_slot_is_taken_before_any_handshake() {
+async fn the_slot_is_taken_before_any_handshake() {
     let mut limits = limits(
         Admission::with_decider(0, Slow(Duration::from_secs(3600), AdmissionVerdict::Close))
             .with_peek_timeout(Duration::from_secs(3600)),
         None,
     );
-    limits.limits.max_pending_per_source = 2;
+    limits.limits.max_pending = Some(2);
     let (listener, addr) = serve_with(limits).await;
     let peer = "127.0.0.1:1".parse().unwrap();
-    // One slot of the source held by the host.
+    // One slot held by the host.
     let held = listener.adapter().enter(peer, None).unwrap();
     // One by a carrier under decision.
     let mut first = TcpStream::connect(&addr).await.unwrap();
     eventually(|| listener.adapter().enter(peer, None).is_none()).await;
-    // Beyond the share: closed at once, refused, never decided.
+    // Beyond the source's slots: closed at once, refused, never decided.
     let mut second = TcpStream::connect(&addr).await.unwrap();
     assert_eq!(ended(&mut second).await, b"");
     eventually(|| listener.stats().refused >= 2).await;
-    // Another source has its own share.
-    assert!(
-        listener
-            .adapter()
-            .enter("192.0.2.1:1".parse().unwrap(), None)
-            .is_some()
-    );
-    // An IPv6 source counts by its /64.
-    let v6 = listener
+    // Another source takes the place of the newest carrier of the source that
+    // holds both, which ends while it is decided.
+    let other = listener
         .adapter()
-        .enter("[2001:db8::1]:1".parse().unwrap(), None);
-    let v6b = listener
-        .adapter()
-        .enter("[2001:db8::2]:1".parse().unwrap(), None);
-    assert!(v6.is_some() && v6b.is_some());
-    assert!(
-        listener
-            .adapter()
-            .enter("[2001:db8::3]:1".parse().unwrap(), None)
-            .is_none()
-    );
+        .enter("192.0.2.1:1".parse().unwrap(), None);
+    assert!(other.is_some());
+    assert_eq!(ended(&mut first).await, b"");
     drop(held);
     listener.close();
-    assert_eq!(ended(&mut first).await, b"");
 }
 
 #[tokio::test(start_paused = true)]
@@ -431,11 +415,11 @@ async fn stall_duration_is_a_function_of_the_source() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_source_stalls_at_most_its_share_less_one() {
+async fn every_slot_may_stall() {
     let admission = Admission::new(0, |_, _| AdmissionVerdict::Stall.labelled("wait"))
         .with_stall_interval(Duration::from_secs(1), Duration::from_secs(1));
     let mut config = limits(admission, None);
-    config.limits.max_pending_per_source = 3;
+    config.limits.max_pending = Some(4);
     let listener = Listener::new(Config::default(), config).expect("valid listener configuration");
     let none = || None::<&mut tokio::io::Empty>;
     let enter = |s: &str| listener.adapter().enter(s.parse().unwrap(), None).unwrap();
@@ -443,43 +427,32 @@ async fn a_source_stalls_at_most_its_share_less_one() {
         e.decide_request(CarrierInfo::new(), None::<&mut tokio::io::Empty>)
             .await
     }
-    let counts = || {
-        let a = listener.stats().admission;
-        (a.stalled, a.stall_overflow)
-    };
-    // One /64: two stall, the third is closed at once.
+    let stalled = || listener.stats().admission.stalled;
     let mut a = enter("[2001:db8::1]:1");
     let mut b = enter("[2001:db8::ffff:2]:2");
     assert!(matches!(admit(&mut a).await, Admit::Stall));
     assert!(matches!(admit(&mut b).await, Admit::Stall));
-    let mut c = enter("[2001:db8::3]:3");
-    assert!(matches!(admit(&mut c).await, Admit::Close));
-    assert_eq!(counts(), (2, 1));
-    assert_eq!(listener.variant_stats().variants["wait"].stalled, 3);
-    // A stall after a fallback without target returns at once too.
-    let start = tokio::time::Instant::now();
-    c.stall(none()).await;
-    assert_eq!(start.elapsed(), Duration::ZERO);
-    drop(c);
-    // Another source is not affected.
-    let mut other = enter("[2001:db8:0:1::1]:1");
-    assert!(matches!(admit(&mut other).await, Admit::Stall));
-    assert_eq!(counts(), (3, 1));
-    // The end of a stall gives its place back.
-    a.stall(none()).await;
+    let mut c = enter("[2001:db8:0:1::3]:3");
+    assert!(matches!(admit(&mut c).await, Admit::Stall));
     let mut d = enter("[2001:db8::4]:4");
     assert!(matches!(admit(&mut d).await, Admit::Stall));
-    assert_eq!(counts(), (4, 1));
-    drop((a, b, d, other));
+    assert_eq!(stalled(), 4);
+    assert_eq!(listener.variant_stats().variants["wait"].stalled, 4);
+    // A carrier that gave way stalls no longer.
+    let e = enter("[2001:db8::5]:5");
+    let start = tokio::time::Instant::now();
+    a.stall(none()).await;
+    assert_eq!(start.elapsed(), Duration::ZERO);
+    drop((a, b, c, d, e));
     listener.close();
 }
 
 /// With `source_prefix_v4` 24 and `source_prefix_v6` 56, two sources of one
-/// /24 or one /56 share the per-source bound, the stalled-carrier count and
-/// the stall duration, while sources of different prefixes do not; 33 and
-/// 129 are the configuration error.
+/// /24 or one /56 count as one source for the slots and have one stall
+/// duration, while sources of different prefixes do not; 33 and 129 are the
+/// configuration error.
 #[tokio::test(start_paused = true)]
-async fn source_prefixes_aggregate_every_per_source_limit() {
+async fn source_prefixes_aggregate_sources() {
     for (v4, v6) in [(Some(33), None), (None, Some(129))] {
         let mut c = ListenerConfig::default();
         c.limits.source_prefix_v4 = v4;
@@ -492,15 +465,11 @@ async fn source_prefixes_aggregate_every_per_source_limit() {
     let (min, max) = (Duration::from_secs(1), Duration::from_secs(1000));
     let admission = Admission::new(0, |_, _| AdmissionVerdict::Stall).with_stall_interval(min, max);
     let mut config = limits(admission, None);
-    config.limits.max_pending_per_source = 3;
+    config.limits.max_pending = Some(2);
     config.limits.source_prefix_v4 = Some(24);
     config.limits.source_prefix_v6 = Some(56);
     let listener = Listener::new(Config::default(), config).expect("valid listener configuration");
     let enter = |s: &str| listener.adapter().enter(s.parse().unwrap(), None);
-    async fn admit(e: &mut zmux::adapter::Entry) -> Admit {
-        e.decide_request(CarrierInfo::new(), None::<&mut tokio::io::Empty>)
-            .await
-    }
     let d = async |s: &str| {
         let mut e = listener.adapter().enter(s.parse().unwrap(), None).unwrap();
         let start = tokio::time::Instant::now();
@@ -524,73 +493,37 @@ async fn source_prefixes_aggregate_every_per_source_limit() {
         // One stall duration per prefix.
         assert_eq!(d(a).await, d(b).await);
         assert_eq!(d(a).await, d(c).await);
-        // The stalled-carrier count: two of the prefix stall, the third is
-        // closed at once.
-        let overflow = || listener.stats().admission.stall_overflow;
-        let before = overflow();
-        let mut ea = enter(a).unwrap();
-        let mut eb = enter(b).unwrap();
-        assert!(matches!(admit(&mut ea).await, Admit::Stall));
-        assert!(matches!(admit(&mut eb).await, Admit::Stall));
-        let mut ec = enter(c).unwrap();
-        assert!(matches!(admit(&mut ec).await, Admit::Close));
-        assert_eq!(overflow(), before + 1);
-        // The bound: the prefix's three slots are taken.
-        assert!(enter(a).is_none() && enter(c).is_none());
-        // Another prefix has its own share, stalls and duration.
-        let mut eo = enter(other).unwrap();
-        assert!(matches!(admit(&mut eo).await, Admit::Stall));
-        drop((ea, eb, ec, eo));
+        // The prefix holds both slots: it gets no third, and another
+        // prefix takes one of them.
+        let (ea, eb) = (enter(a).unwrap(), enter(b).unwrap());
+        assert!(enter(c).is_none());
+        let eo = enter(other).unwrap();
+        drop((ea, eb, eo));
     }
-    // The defaults, /32 and /64, tell these apart.
-    let listener = Listener::new(Config::default(), ListenerConfig::default())
-        .expect("valid listener configuration");
-    let mut held = Vec::new();
-    for s in ["192.0.2.1:1", "[2001:db8:0:a1::1]:1"] {
-        for _ in 0..8 {
-            held.push(listener.adapter().enter(s.parse().unwrap(), None).unwrap());
-        }
+    listener.close();
+    // The defaults, /32 and /64, tell these apart: none holds two slots, so a third gets one.
+    let mut config = ListenerConfig::default();
+    config.limits.max_pending = Some(2);
+    let listener = Listener::new(Config::default(), config).expect("valid listener configuration");
+    let enter = |s: &str| listener.adapter().enter(s.parse().unwrap(), None);
+    for (a, b, c) in [
+        ("192.0.2.1:1", "192.0.2.2:1", "192.0.2.3:1"),
+        (
+            "[2001:db8:0:a1::1]:1",
+            "[2001:db8:0:a2::1]:1",
+            "[2001:db8:0:a3::1]:1",
+        ),
+    ] {
+        let _held = (enter(a).unwrap(), enter(b).unwrap());
+        assert!(enter(c).is_some());
     }
-    assert!(
-        listener
-            .adapter()
-            .enter("192.0.2.2:1".parse().unwrap(), None)
-            .is_some()
-    );
-    assert!(
-        listener
-            .adapter()
-            .enter("[2001:db8:0:a2::1]:1".parse().unwrap(), None)
-            .is_some()
-    );
-    assert!(
-        listener
-            .adapter()
-            .enter("192.0.2.1:2".parse().unwrap(), None)
-            .is_none()
-    );
-    drop(held);
     listener.close();
 }
 
-/// A share of one per source is a configuration error: a split bootstrap
-/// holds two slots.
-#[test]
-fn a_share_below_two_is_invalid() {
-    for share in [0, 1] {
-        let mut config = ListenerConfig::default();
-        config.limits.max_pending_per_source = share;
-        assert!(Listener::new(Config::default(), config).is_err(), "{share}");
-    }
-    let mut config = ListenerConfig::default();
-    config.limits.max_pending_per_source = 2;
-    assert!(Listener::new(Config::default(), config).is_ok());
-}
-
-/// The listener's bound holds every carrier from its entry: stalls take at most half of
-/// it (beyond, `stall_overflow`); with every slot taken a new carrier evicts the stall
-/// that began first and proceeds, or is refused, counted as refused, when none is
-/// stalled. A released entry gives its slots back without counting anything.
+/// The listener's bound holds every carrier from its entry: with every slot taken a new
+/// carrier evicts the stall that began first and proceeds, or is refused, counted as
+/// refused, when none is stalled and its source has its share. A released entry gives
+/// its slots back without counting anything.
 #[tokio::test(start_paused = true)]
 async fn the_global_bound_evicts_the_oldest_stall() {
     let admission = Admission::new(0, |_, _| AdmissionVerdict::Stall)
@@ -613,9 +546,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     let mut b = enter(2).unwrap();
     assert!(matches!(admit(&mut a).await, Admit::Stall));
     assert!(matches!(admit(&mut b).await, Admit::Stall));
-    let mut c = enter(3).unwrap();
-    assert!(matches!(admit(&mut c).await, Admit::Close));
-    assert_eq!(listener.stats().admission.stall_overflow, 1);
+    let c = enter(3).unwrap();
     // `a` stalls first, then `b`; `c` and `d` hold the other slots.
     let sa = tokio::spawn(async move { a.stall(none()).await });
     tokio::task::yield_now().await;
@@ -630,7 +561,7 @@ async fn the_global_bound_evicts_the_oldest_stall() {
     let f = enter(6).unwrap();
     tokio::time::timeout(LIMIT, sb).await.unwrap().unwrap();
     let before = listener.stats();
-    assert!(enter(7).is_none());
+    assert!(enter(6).is_none());
     assert_eq!(listener.stats().refused, before.refused + 1);
     assert_eq!(listener.stats().peak_pending, 4);
     // Released, a slot is free again, and nothing is counted.
@@ -921,8 +852,7 @@ async fn handle_pipe_returns_when_admission_owns_the_stall() {
         let duration = Duration::from_secs(30);
         let admission = Admission::new(0, move |_, _| verdict.clone().labelled("wait"))
             .with_stall_interval(duration, duration);
-        let mut config = limits(admission, None);
-        config.limits.max_pending_per_source = 2;
+        let config = limits(admission, None);
         let listener = Listener::new(Config::default(), config).unwrap();
         let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
         let (io, mut far) = tokio::io::duplex(64);
@@ -938,11 +868,10 @@ async fn handle_pipe_returns_when_admission_owns_the_stall() {
         let variant = listener.variant_stats().variants["wait"];
         assert_eq!((totals.stalled, totals.takeover), (1, 0));
         assert_eq!((variant.stalled, variant.takeover), (1, 0));
-        let _other = listener.adapter().enter(peer, None).unwrap();
-        assert!(listener.adapter().enter(peer, None).is_none());
+        assert_eq!(zmux::__private::test_hooks::listener_slots(&listener), 1);
         assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
         assert_eq!(before.elapsed(), duration);
-        assert!(listener.adapter().enter(peer, None).is_some());
+        assert_eq!(zmux::__private::test_hooks::listener_slots(&listener), 0);
     }
 }
 
@@ -967,8 +896,7 @@ async fn dropping_a_stall_observer_keeps_the_slot_until_request_cleanup() {
     let duration = Duration::from_secs(60);
     let admission =
         Admission::new(0, |_, _| AdmissionVerdict::Stall).with_stall_interval(duration, duration);
-    let mut config = limits(admission, None);
-    config.limits.max_pending_per_source = 2;
+    let config = limits(admission, None);
     let listener = Listener::new(Config::default(), config).unwrap();
     let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
     let enter = || listener.adapter().enter(peer, None);
@@ -989,11 +917,10 @@ async fn dropping_a_stall_observer_keeps_the_slot_until_request_cleanup() {
     drop((entry, observer));
     closing.await.unwrap();
     assert_eq!(before.elapsed(), Duration::ZERO);
-    let _other = enter().unwrap();
-    assert!(enter().is_none());
+    assert_eq!(zmux::__private::test_hooks::listener_slots(&listener), 1);
     release.send(()).unwrap();
     assert_eq!(far.read(&mut [0]).await.unwrap(), 0);
-    assert!(enter().is_some());
+    assert_eq!(zmux::__private::test_hooks::listener_slots(&listener), 0);
     assert_eq!(before.elapsed(), Duration::ZERO);
 }
 
@@ -1161,7 +1088,7 @@ async fn timed_out_decision_keeps_capacity_until_its_worker_exits() {
         Admission::with_decider(0, External(started)).with_peek_timeout(peek),
         None,
     );
-    cfg.limits.max_pending_per_source = 2;
+    cfg.limits.max_pending = Some(2);
     let listener = Listener::new(Config::default(), cfg).unwrap();
     let source = SocketAddr::from((std::net::Ipv4Addr::LOCALHOST, 0));
     let _other = listener.adapter().enter(source, None).unwrap();

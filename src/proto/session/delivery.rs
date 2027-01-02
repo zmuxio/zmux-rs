@@ -18,8 +18,9 @@
 use std::time::{Duration, Instant};
 
 use super::estimator::AckSample;
+use super::rate::per_second;
 use super::{AckDelivery, DeliveryLoad, SessionCore};
-use crate::util::{f64_of, u64_sat};
+use crate::util::{f64_of, saturating_deadline, u64_sat};
 
 /// When a window closes without waiting for a whole round trip, and the
 /// longest span a report merges from several windows. It bounds no window:
@@ -37,6 +38,13 @@ impl Limits {
     pub(crate) const BUBBLE: Self = Self(1);
     pub(crate) const RESTRICTED: Self = Self(2);
     pub(crate) const CREDIT: Self = Self(4);
+    /// This endpoint's limiter or shaper held the pipe back while data waited.
+    pub(crate) const LOCAL: Self = Self(8);
+
+    /// The application or the peer's credit limited what was sent.
+    pub(crate) const fn by_application(self) -> bool {
+        self.has(Self(Self::BUBBLE.0 | Self::CREDIT.0))
+    }
 
     pub(crate) const fn has(self, other: Self) -> bool {
         self.0 & other.0 != 0
@@ -102,6 +110,8 @@ pub(crate) struct Advance {
     pub(crate) round: u64,
     /// The advance ended a round trip of the rate estimator.
     pub(crate) round_end: bool,
+    /// Bytes sent before or while this endpoint held data back follow.
+    pub(crate) held: bool,
     /// `F`.
     pub(crate) floor: Duration,
     /// The session's topology and the pipe's send direction generation.
@@ -167,6 +177,11 @@ impl Window {
     #[cfg(test)]
     pub(crate) fn limits(&self) -> Limits {
         self.limits
+    }
+
+    /// This endpoint holds the pipe back while data waits.
+    pub(crate) fn hold(&mut self) {
+        self.limits |= Limits::LOCAL;
     }
 
     /// Takes what an advance reached into the window; a coarse record
@@ -242,7 +257,7 @@ impl Window {
                 generation: a.generation,
                 chained,
             }),
-            limits: Limits::NONE,
+            limits: if a.held { Limits::LOCAL } else { Limits::NONE },
             carried: false,
         };
     }
@@ -257,18 +272,27 @@ pub(crate) struct Latest {
     interval: Duration,
     delivered: u64,
     load: DeliveryLoad,
+    until: Instant,
 }
 
 impl Latest {
-    /// The sample of a closed window.
-    pub(crate) fn new(closed: &Closed, load: DeliveryLoad) -> Self {
+    /// The sample of a closed window, current until `until`.
+    pub(crate) fn new(closed: &Closed, load: DeliveryLoad, until: Instant) -> Self {
         Self {
             start: closed.start,
             end: closed.end,
             interval: closed.interval,
             delivered: closed.bytes,
             load,
+            until,
         }
+    }
+
+    /// Keeps it current until `until` if that is later.
+    pub(crate) fn prolong(&mut self, until: Instant) -> bool {
+        let longer = until > self.until;
+        self.until = self.until.max(until);
+        longer
     }
 
     pub(crate) fn sample(self) -> AckDelivery {
@@ -279,47 +303,32 @@ impl Latest {
             delivered: self.delivered,
             bytes_per_second: u64_sat(f64_of(self.delivered) / self.interval.as_secs_f64()),
             load: self.load,
-            valid_for: super::estimator::RATE_WINDOW,
+            valid_for: self.until.saturating_duration_since(self.end),
         }
     }
 }
 
 /// The positions of a pipe's last write opportunity the application ended
-/// and of the last that peer credit ended, each until the acknowledged
-/// position passes it. The later of the two is the pipe's last
+/// and of the last that peer credit ended. Each limits what is sent until the
+/// acknowledged position reaches it. The later of the two is the pipe's last
 /// application-limited moment.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct Bubbles {
     latest: u64,
     /// Of the other kind than the latest.
     earlier: u64,
-    /// The latest is in flight, and whether credit ended it.
-    credit: Option<bool>,
-    /// The earlier one is in flight too.
-    both: bool,
+    /// Credit ended the latest.
+    credit: bool,
 }
 
 impl Bubbles {
     /// A write opportunity ended at `sent`.
     pub(crate) fn end(&mut self, sent: u64, credit: bool) {
-        if self.credit == Some(!credit) {
+        if self.credit != credit {
             self.earlier = self.latest;
-            self.both = true;
         }
         self.latest = sent;
-        self.credit = Some(credit);
-    }
-
-    /// The acknowledged position reached `pos`.
-    pub(crate) fn acked(&mut self, pos: u64) {
-        if pos >= self.latest {
-            *self = Self {
-                latest: self.latest,
-                ..Self::default()
-            };
-        } else if pos >= self.earlier {
-            self.both = false;
-        }
+        self.credit = credit;
     }
 
     /// Whether what is sent while `acked` is acknowledged is application
@@ -330,14 +339,22 @@ impl Bubbles {
         acked <= self.latest
     }
 
-    /// The limits of a batch sent now.
-    pub(crate) fn limits(&self) -> Limits {
-        match self.credit {
-            None => Limits::NONE,
-            Some(_) if self.both => Limits::BUBBLE | Limits::CREDIT,
-            Some(true) => Limits::CREDIT,
-            Some(false) => Limits::BUBBLE,
+    /// The limits of a batch sent while `acked` is acknowledged. A moment with
+    /// nothing in flight behind it limits no later batch.
+    pub(crate) fn limits(&self, acked: u64) -> Limits {
+        let (latest, earlier) = if self.credit {
+            (Limits::CREDIT, Limits::BUBBLE)
+        } else {
+            (Limits::BUBBLE, Limits::CREDIT)
+        };
+        let mut limits = Limits::NONE;
+        if acked < self.latest {
+            limits |= latest;
         }
+        if acked < self.earlier {
+            limits |= earlier;
+        }
+        limits
     }
 }
 
@@ -355,14 +372,14 @@ impl SessionCore {
     /// already moved the position the window reads.
     pub(super) fn delivery_advance(&mut self, id: u64, sample: &AckSample, now: Instant) {
         let multipath = self.mp.is_some();
-        if !multipath && !self.features.peer_quality {
+        if !multipath && !self.features.peer_quality && self.capacity_floor().is_none() {
             return;
         }
         let Some(out) = self.out_ref(id) else { return };
         if !(sample.round_end || out.est().window_due(now)) {
             return;
         }
-        if multipath && out.public_state() != crate::OutboundState::Active {
+        if !out.on_path() || multipath && out.public_state() != crate::OutboundState::Active {
             // One open when the pipe turned suspect spans the stall, and the
             // advance that recovers the pipe is examined before the recovery.
             self.out_mut(id).expect("present").discard_window();
@@ -377,6 +394,7 @@ impl SessionCore {
             cum: out.acked(),
             round: out.est().round,
             round_end: sample.round_end,
+            held: out.est().held_at(out.acked()),
             floor: sample.peer_mad,
             topology,
             generation,
@@ -389,14 +407,45 @@ impl SessionCore {
     /// Publishes a closed window: the pipe's latest delivery, the peer
     /// report and the capacity observer.
     pub(super) fn publish_delivery(&mut self, id: u64, closed: Closed, now: Instant) {
-        let load = self.delivery_load(id, closed.limits, closed.carried);
-        let latest = Latest::new(&closed, load);
+        let load = self.delivery_load(closed.limits, closed.carried);
+        let chunk = self.config.scheduling.spread_chunk as u64;
+        let out = self.out_mut(id).expect("present");
+        let rate = per_second(closed.bytes, closed.interval);
+        // A handoff from now on closes the next window, behind what is in
+        // flight.
+        let next = closed.bytes.max(out.in_flight() + chunk);
+        let term = out.est().term(next, rate, now);
+        let latest = Latest::new(&closed, load, saturating_deadline(now, term));
         let sample = latest.sample();
-        self.out_mut(id).expect("present").delivered(latest);
+        out.delivered(latest);
         if self.features.peer_quality {
             self.observe_delivery(id, sample, closed.chained);
         }
+        self.quality_measured(id, now);
         if self.mp.is_some() {
+            self.publish_capacity(id, now);
+        }
+    }
+
+    /// Whether this endpoint's limiter or shaper holds pipe `id` back. A full
+    /// carrier is the path's limit.
+    pub(super) fn held_locally(&self, id: u64, now: Instant) -> bool {
+        self.out_ref(id)
+            .is_some_and(super::pipes::OutPipe::held_by_limiter)
+            || self.shape_holds(id, now)
+    }
+
+    /// Data for pipe `id` waits for this endpoint's limiter or shaper.
+    pub(super) fn held_with_data(&mut self, id: u64, now: Instant) {
+        let params = self.pacing_params();
+        let fills = |out: &super::pipes::OutPipe| {
+            out.limiter()
+                .is_some_and(|limiter| limiter.fills(now, out.est(), &params))
+        };
+        if !self.shape_holds(id, now) && self.out_ref(id).is_some_and(fills) {
+            return;
+        }
+        if self.out_mut(id).is_some_and(|out| out.held_with_data(now)) && self.mp.is_some() {
             self.publish_capacity(id, now);
         }
     }
@@ -431,26 +480,26 @@ impl SessionCore {
         self.views_changed();
     }
 
-    /// The load of a closing window: peer credit and local limits blocking
-    /// at its end, else Backlogged when it acknowledges stream data and no
-    /// batch it acknowledges was limited, `CreditLimited` when one was sent
-    /// behind a credit block, and `ApplicationLimited` when one was sent in a
-    /// bubble and nothing waits now.
-    fn delivery_load(&self, id: u64, limits: Limits, carried: bool) -> DeliveryLoad {
-        let local = self.shape_instance(id).is_some()
-            || self
-                .out_ref(id)
-                .is_some_and(|out| out.est().rate_lo().is_some() || self.paced(out));
-        if self.conn_credit_holds() {
+    /// The load of a closing window: `CreditLimited` when peer credit blocks at
+    /// its end or one of its batches was sent behind such a block,
+    /// `ApplicationLimited` when one was sent in a bubble and nothing waits
+    /// now, `LocallyLimited` when this endpoint held the pipe back while data
+    /// waited, and Backlogged when it acknowledges stream data without any
+    /// limit.
+    fn delivery_load(&self, limits: Limits, carried: bool) -> DeliveryLoad {
+        if self.conn_credit_holds() || limits.has(Limits::CREDIT) {
             DeliveryLoad::CreditLimited
-        } else if local {
+        } else if limits.has(Limits::BUBBLE) {
+            if self.streams.send_flow().buffered == 0 {
+                DeliveryLoad::ApplicationLimited
+            } else {
+                // Data waited for a part of the window.
+                DeliveryLoad::Unknown
+            }
+        } else if limits.has(Limits::LOCAL) {
             DeliveryLoad::LocallyLimited
         } else if limits.is_none() && carried {
             DeliveryLoad::Backlogged
-        } else if limits.has(Limits::CREDIT) {
-            DeliveryLoad::CreditLimited
-        } else if limits.has(Limits::BUBBLE) && self.streams.send_flow().buffered == 0 {
-            DeliveryLoad::ApplicationLimited
         } else {
             DeliveryLoad::Unknown
         }

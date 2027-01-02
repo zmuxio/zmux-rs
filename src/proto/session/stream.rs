@@ -13,7 +13,7 @@ use bytes::{Buf, Bytes, BytesMut};
 use super::ranges::RangeSet;
 use super::reasm::Arrived;
 use super::recv_store::{ReceiveQueue, ReceiveStore, Source};
-use super::tuner::LazyTuner;
+use super::tuner::WindowUse;
 use super::{Backing, Chunk};
 use crate::proto::frame::{Dir, Priority};
 use crate::proto::memory::{Funds, Ledger, Reservation, Storage, WritePlan, WriteRoot};
@@ -1285,6 +1285,16 @@ pub(crate) enum SendOutcome {
     Stopped(u64),
 }
 
+/// What of a sending part waits for the peer.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Blocked {
+    /// The bytes its stream window does not take, or all of a stream that is
+    /// not open yet.
+    pub(crate) bytes: u64,
+    /// They wait for the stream to open.
+    pub(crate) unopened: bool,
+}
+
 /// The waiting state of a sending part's writer: the fair share, and in a
 /// multipath session the age test (boxed, so that single-pipe streams do
 /// not carry it).
@@ -1300,6 +1310,8 @@ pub(crate) struct Waits {
     /// Bytes counted in the session's `small_held` (a direction within its
     /// floor).
     pub(crate) small: u64,
+    /// Bytes counted in the session's `waiting`.
+    pub(crate) blocked: Blocked,
     /// Multipath: how long data waits.
     pub(crate) age: Option<Box<Age>>,
     /// Where the direction is counted while stream credit holds its data
@@ -1502,6 +1514,8 @@ pub(crate) struct SendMp {
     pub(crate) reset_lost: bool,
     /// The smallest Reliable Size sent in a `RESET_STREAM_AT` (multipath).
     pub(crate) reliable_sent: Option<u64>,
+    /// When the acknowledged prefix grew last.
+    pub(crate) advanced: Option<Instant>,
     /// The bytes sent a second time, for whatever reason, above the bytes
     /// released: a slow pipe is no reason to send one again.
     pub(crate) repeated: RangeSet,
@@ -1525,6 +1539,8 @@ pub(crate) struct SendMp {
     /// The bytes of `copied` not in `acked`, kept as both change: the copy
     /// bound reads it at every ledger sync.
     copies_unacked: u64,
+    pub(crate) copy_fin: Option<u64>,
+    pub(in crate::proto::session) queued_copies: super::redundancy::CopyQueue,
     /// The custom policy's answer for the next chunk.
     pub(crate) picked: Option<super::policy::Picked>,
     /// The pipe that carried the stream's opening frame (multipath): its
@@ -1680,6 +1696,7 @@ impl SendMp {
         self.repeated.clear();
         self.repeated.trim_spare();
         self.copies_unacked = 0;
+        self.copy_fin = None;
     }
 
     /// Forgets the frames below `floor` (released bytes are never copied).
@@ -1711,6 +1728,7 @@ impl SendMp {
         reset_acked: false,
         reset_lost: false,
         reliable_sent: None,
+        advanced: None,
         repeated: RangeSet::new(),
         bound: None,
         leaving: None,
@@ -1721,6 +1739,8 @@ impl SendMp {
         redundant: None,
         copied: RangeSet::new(),
         copies_unacked: 0,
+        copy_fin: None,
+        queued_copies: super::redundancy::CopyQueue::EMPTY,
         picked: None,
         open_pipe: None,
         open_acked: false,
@@ -1913,6 +1933,22 @@ impl SendPart {
             || self.has_lost()
     }
 
+    /// Application bytes written and owed that wait to be sent, for the first
+    /// time or again.
+    pub(crate) fn owed_payload(&self) -> u64 {
+        let end = match self.cold().reset {
+            Some(_) => self.reset_reliable().unwrap_or(0),
+            None => self.base + self.written,
+        };
+        let again: u64 = self.mp.as_deref().map_or(0, |m| {
+            m.lost
+                .within(self.base, end.max(self.base))
+                .map(|(from, to)| to - from)
+                .sum()
+        });
+        end.saturating_sub(self.offset.max(self.base)) + again
+    }
+
     /// Whether reinjected data or a FIN waits to be sent again.
     pub(crate) fn has_lost(&self) -> bool {
         self.mp
@@ -1992,7 +2028,7 @@ impl SendPart {
         let Some(m) = self.mp.as_deref() else {
             return 0;
         };
-        if m.copied.is_empty() || self.state.is_terminal() {
+        if self.state.is_terminal() {
             return 0;
         }
         // Bytes below the ones held are acknowledged: only a reset's
@@ -2003,7 +2039,10 @@ impl SendPart {
             .within(owed, u64::MAX)
             .map(|(a, b)| (b - a) - m.acked.covered(a, b))
             .sum();
-        m.copies_unacked - beyond
+        let fin = m.copy_fin.is_some_and(|off| {
+            !m.fin_acked && self.cold().reset.is_none() && self.first_unacked(off) >= self.offset
+        });
+        m.copies_unacked - beyond + u64::from(fin)
     }
 
     /// The end of the stream bytes still owed: all of them, or after a
@@ -2011,9 +2050,8 @@ impl SendPart {
     /// (multipath).
     pub(crate) fn owed_end(&self) -> u64 {
         match self.cold().reset {
-            Some(_) => self
-                .reset_reliable()
-                .map_or(0, |r| r.min(self.mp().reliable_sent.unwrap_or(r))),
+            Some(reset) if reset.written => self.mp().reliable_sent.unwrap_or(0),
+            Some(_) => self.reset_reliable().unwrap_or(0),
             None => u64::MAX,
         }
     }
@@ -2079,8 +2117,8 @@ pub(crate) struct RecvPart {
     /// `set_receive_window`), or no limit under an automatic cap, which the
     /// session's memory allowance bounds instead.
     pub(crate) max_window: u64,
-    /// Receive-window auto-tuning.
-    pub(crate) tuner: LazyTuner,
+    /// What the application takes out of the window.
+    pub(crate) usage: WindowUse,
     /// A `MAX_STREAM_DATA` update is owed.
     pub(crate) update_pending: bool,
     /// Preamble size; application data starts here.
@@ -2167,7 +2205,7 @@ impl RecvPart {
             limit: window,
             window,
             initial_window: window,
-            tuner: LazyTuner::default(),
+            usage: WindowUse::default(),
             update_pending: false,
             cold: None,
             preamble_size: None,
@@ -2310,10 +2348,9 @@ impl RecvPart {
         trimmed
     }
 
-    /// Heap bytes of the per-stream arrival bookkeeping and tuner.
+    /// Heap bytes of the per-stream arrival bookkeeping.
     pub(super) fn memory(&self) -> usize {
-        self.tuner.memory()
-            + self.buf.heap_bytes()
+        self.buf.heap_bytes()
             + self
                 .gaps
                 .as_deref()
@@ -2678,7 +2715,6 @@ impl Slab {
     pub(super) const MULTIPATH: usize = size_of::<SendMp>() + size_of::<Age>() + super::ledger::Ledger::SLOT
         // ACK, loss, copies and repeats can outlive the source log pages.
         + 4 * RangeSet::WARM_BYTES;
-    pub(super) const SLOT: usize = Self::SEND + size_of::<super::tuner::Tuner>();
     pub(super) const FIRST_PAGE: usize = PAGE
         * (size_of::<Entry>() + size_of::<u32>() + size_of::<StreamKey>())
         + 4 * size_of::<Box<[Entry]>>();
@@ -2869,14 +2905,6 @@ impl Slab {
         }
         touched.reclaim();
         touched.clear();
-    }
-
-    pub(super) fn discard_growth_samples(&mut self) {
-        for entry in self.pages.iter_mut().flatten() {
-            if let Some(recv) = entry.stream.as_mut().and_then(|s| s.recv.as_mut()) {
-                recv.tuner.pressure();
-            }
-        }
     }
 
     pub(crate) fn release_idle_sends(&mut self) {

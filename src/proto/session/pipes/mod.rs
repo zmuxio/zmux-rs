@@ -18,17 +18,18 @@ mod probation;
 mod rate;
 mod tier_state;
 
-pub(crate) use super::estimator::{AckSample, Batch, Estimator, INITIAL_RTT, RttSample};
+pub(crate) use super::estimator::{AckSample, Batch, INITIAL_RTT, RttSample};
 use super::stream::StreamKey;
+use std::fmt;
 
 pub(crate) use att::Attachment;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use att::CarrierCounters;
 pub(crate) use inp::{Classified, InPipe, LaneEnd};
 pub(crate) use lanes::{LaneState, OutLane, OutLanes};
-pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, QueuedCopy, WriteStall, splitmix};
+pub(crate) use out::{BatchStart, Channel, Detection, OutPipe, WriteStall, splitmix};
 pub(crate) use probation::History;
-pub(crate) use rate::{RateLimiter, TokenBucket};
+pub(crate) use rate::{Probe, ProbeLimit, TokenBucket};
 pub(crate) use tier_state::{RequestStatus, TierSettings, TierState};
 
 /// One direction of an attachment, seen from the local endpoint.
@@ -67,6 +68,19 @@ impl OutboundState {
     }
 }
 
+impl fmt::Display for OutboundState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Joining => "joining",
+            Self::Active => "active",
+            Self::Suspect => "suspect",
+            Self::Draining => "draining",
+            Self::Failed => "failed",
+            Self::Closed => "closed",
+        })
+    }
+}
+
 /// The state of an inbound pipe direction (a retired attachment has no
 /// state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -84,6 +98,16 @@ impl InboundState {
     #[must_use]
     pub const fn is_terminal(self) -> bool {
         matches!(self, Self::Ended)
+    }
+}
+
+impl fmt::Display for InboundState {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.pad(match self {
+            Self::Joining => "joining",
+            Self::Open => "open",
+            Self::Ended => "ended",
+        })
     }
 }
 
@@ -184,6 +208,9 @@ pub(crate) enum SentFrame {
         /// A redundant copy: it neither proves nor disproves a backlog of
         /// the pipe.
         copy: bool,
+        /// A copy that only measures the pipe: another one answers for its
+        /// data. It is a `copy` too.
+        trial: bool,
     },
     Reset {
         key: StreamKey,
@@ -240,18 +267,6 @@ pub(crate) enum Revalidation {
     /// Its `PIPE_PING` was sent: it ends when the acknowledged position
     /// reaches this.
     Until(u64),
-}
-
-/// Where an effective setting comes from.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-#[non_exhaustive]
-pub enum PrioritySource {
-    /// Set locally.
-    Local,
-    /// The peer's `PIPE_STATUS` request.
-    Peer,
-    /// Neither: the default (priority 0, available).
-    Default,
 }
 
 /// The attachments of a session in identifier order: outside multipath
@@ -335,7 +350,7 @@ impl Attachments {
 
     /// Inserts `att` in identifier order; returns its position. The list
     /// grows by one: attachments come rarely and are bounded by
-    /// the attachment envelope, and a quiet session holds no room for more.
+    /// the attachment limit, and a quiet session holds no room for more.
     pub(crate) fn insert(&mut self, att: Attachment) -> usize {
         let pos = self.list.partition_point(|a| a.id() < att.id());
         self.list.reserve_exact(1);

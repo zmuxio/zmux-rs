@@ -167,6 +167,11 @@ pub(crate) fn random_fraction() -> f64 {
     }
     #[cfg(test)]
     DRAWS.set(DRAWS.get() + 1);
+    uniform()
+}
+
+/// As [`random_fraction`], without the substitute of a test.
+pub(crate) fn uniform() -> f64 {
     let r = crate::util::random_u64() >> 11;
     crate::util::f64_of(r) / crate::util::f64_of((1u64 << 53) - 1)
 }

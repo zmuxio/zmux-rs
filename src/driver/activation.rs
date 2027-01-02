@@ -251,10 +251,13 @@ pub(crate) fn activate<D: Driver>(
         cancel: ActiveCancel(signal),
     };
     let deadline: Option<Instant> = timeout.and_then(|t| clock.now().checked_add(t));
-    let call = move || activate(point);
+    // Boxed apart from the block that awaits it: the oldest supported compiler
+    // does not prove a block `Send` that has the callback's type in it.
+    let decided: std::pin::Pin<Box<dyn Future<Output = _> + Send>> =
+        Box::pin(D::join_callback(move || activate(point)));
     let work: std::pin::Pin<Box<dyn Future<Output = Result<(), ActivationError>> + Send>> =
         Box::pin(async move {
-            match D::join_callback::<Result<(), ActivationError>>(call).await {
+            match decided.await {
                 Some(decision) => decision.settle().await.unwrap_or_else(|| Err(panicked())),
                 None => Err(panicked()),
             }

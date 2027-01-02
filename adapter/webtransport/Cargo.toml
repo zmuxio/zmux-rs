@@ -1,8 +1,8 @@
 [package]
 name = "zmux-webtransport"
-version = "1.4.15"
+version = "1.5.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "WebTransport sessions as zmux carriers: pipes on bidirectional streams, lanes on unidirectional ones"
 repository = "https://github.com/zmuxio/zmux-rs"
@@ -24,8 +24,8 @@ qpack = { version = "0.1", default-features = false }
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 url = "2.5.9"
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "net", "rt", "sync", "time"] }
-zmux = { version = "1.4.15", path = "../.." }
-zmux-quinn = { version = "1.4.15", path = "../quinn", default-features = false }
+zmux = { version = "1.5.0", path = "../.." }
+zmux-quinn = { version = "1.5.0", path = "../quinn", default-features = false }
 
 [dev-dependencies]
 # Loopback fixtures inspect rustls handshake metadata even with no default provider.

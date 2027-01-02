@@ -431,7 +431,9 @@ async fn run(case: &fixture::Case) -> fixture::Result {
                 )?;
             }
             "expect" if step.target() == "s" => {
-                step.expect(&json!({"bytes_written":send.handle().stats().bytes_written}))?;
+                step.expect(
+                    &json!({"bytes_written":send.handle().stats().send.unwrap().bytes_written}),
+                )?;
             }
             "expect" => step.expect(&writer.results[step.target()])?,
             _ => return Err(step.unsupported()),
@@ -498,7 +500,7 @@ async fn admission_writer_turn_survives_reverse_poll_and_cancellation() {
         Poll::Ready(Ok(1..))
     ));
     assert_eq!(budget.snapshot().offered_bytes, 0);
-    assert_eq!(send.handle().stats().bytes_written, 2);
+    assert_eq!(send.handle().stats().send.unwrap().bytes_written, 2);
 }
 
 #[test]

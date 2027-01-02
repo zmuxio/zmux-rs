@@ -1,8 +1,8 @@
 [package]
 name = "zmux-quinn"
-version = "1.4.15"
+version = "1.5.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "QUIC connections as zmux carriers: pipes on streams, lanes on further streams, over quinn"
 repository = "https://github.com/zmuxio/zmux-rs"
@@ -23,7 +23,7 @@ bytes = "1.12.2"
 quinn = { version = "0.11.12", default-features = false, features = ["runtime-tokio"] }
 quinn-proto = { version = "0.11.19", default-features = false }
 tokio = { version = "1.54.2", default-features = false, features = ["io-util", "macros", "rt", "sync", "time"] }
-zmux = { version = "1.4.15", path = "../.." }
+zmux = { version = "1.5.0", path = "../.." }
 
 [dev-dependencies]
 zmux = { path = "../..", features = ["test-hooks"] }

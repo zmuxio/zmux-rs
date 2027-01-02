@@ -75,7 +75,7 @@ async fn run(downlink_first: bool) {
     ss.write_all(&got).await.unwrap();
     ss.finish().unwrap();
     assert_eq!(r.read_to_end(1 << 10).await.unwrap(), b"over two carriers");
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
     server.closing().await;
     // The two halves are one pipe input.
     let st = listener.stats();
@@ -145,7 +145,7 @@ async fn split_drain_owns_token_until_cleanup() {
             .unwrap();
         second.await.unwrap();
         let server = l.accept().await.unwrap();
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         server.closed().await;
         started.await.unwrap();
         assert_eq!(
@@ -325,9 +325,7 @@ async fn split_bootstrap_resolves_both_exporters_before_classification() {
         ..Default::default()
     });
     let mut limits = ListenerConfig::default();
-    limits.limits.max_pending_per_source = 1;
-    assert!(Listener::new(config.clone(), limits.clone()).is_err());
-    limits.limits.max_pending_per_source = 2;
+    limits.limits.max_pending = Some(2);
     let listener = Listener::new(config.clone(), limits).unwrap();
     let (cu, su) = duplex(1 << 16);
     let (sd, cd) = duplex(1 << 16);

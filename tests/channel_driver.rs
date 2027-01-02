@@ -31,8 +31,8 @@ impl DatagramChannel for Fake {
         DatagramChannelPrefix::Pipe(self.id)
     }
 
-    fn datagram_capacity(&self) -> (usize, usize) {
-        (1200, 1200)
+    fn datagram_capacity(&self) -> (Option<usize>, usize) {
+        (Some(1200), 1200)
     }
 
     fn send(&self, d: Bytes) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
@@ -126,8 +126,8 @@ async fn datagrams_go_on_the_channel_both_ways() {
         for _ in 0..10 {
             results.recv().await.expect("native completion");
         }
-        assert_eq!(a.stats().datagrams_sent_channel, 10);
-        assert_eq!(b.stats().datagrams_received_channel, 10);
+        assert_eq!(a.diagnostics().datagrams.sent_natively, 10);
+        assert_eq!(b.diagnostics().datagrams.received_natively, 10);
     })
     .await
     .unwrap();
@@ -156,8 +156,8 @@ async fn a_burst_beyond_the_pipe_queue_is_dropped_and_counted() {
         }
         let _ = b.receive_datagram().await.unwrap();
         let stats = b.stats();
-        assert_eq!(stats.datagrams_received_channel, 256);
-        assert_eq!(stats.datagrams_dropped_recv, 1000 - 128);
+        assert_eq!(b.diagnostics().datagrams.received_natively, 256);
+        assert_eq!(stats.datagrams.dropped_receiving, 1000 - 256);
     })
     .await
     .unwrap();
@@ -166,7 +166,7 @@ async fn a_burst_beyond_the_pipe_queue_is_dropped_and_counted() {
 type ScriptedSend = Pin<Box<dyn Future<Output = io::Result<()>> + Send>>;
 
 struct ScriptedChannel {
-    capacity: Box<dyn Fn() + Send + Sync>,
+    capacity: Box<dyn Fn() -> (Option<usize>, usize) + Send + Sync>,
     send: Box<dyn Fn(Bytes) -> ScriptedSend + Send + Sync>,
     stopped: Mutex<Option<tokio::sync::oneshot::Sender<()>>>,
 }
@@ -176,9 +176,8 @@ impl DatagramChannel for ScriptedChannel {
         DatagramChannelPrefix::None
     }
 
-    fn datagram_capacity(&self) -> (usize, usize) {
-        (self.capacity)();
-        (1200, 1200)
+    fn datagram_capacity(&self) -> (Option<usize>, usize) {
+        (self.capacity)()
     }
 
     fn send(&self, data: Bytes) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
@@ -198,7 +197,7 @@ impl DatagramChannel for ScriptedChannel {
 async fn scripted_pair(channel: ScriptedChannel) -> (Session, Session) {
     let (a, b) = tokio::io::duplex(1 << 20);
     let peer = ScriptedChannel {
-        capacity: Box::new(|| {}),
+        capacity: Box::new(|| (Some(1200), 1200)),
         send: Box::new(|_| Box::pin(async { Ok(()) })),
         stopped: Mutex::new(None),
     };
@@ -219,6 +218,42 @@ async fn scripted_pair(channel: ScriptedChannel) -> (Session, Session) {
     (a.unwrap(), b.unwrap())
 }
 
+#[tokio::test(start_paused = true)]
+async fn queued_datagram_rechecks_room_without_a_notification() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    for hard in [None, Some(1400)] {
+        let queued = Arc::new(AtomicBool::new(false));
+        let probe = queued.clone();
+        let observed = AtomicBool::new(false);
+        let (sent, mut received) = tokio::sync::mpsc::unbounded_channel();
+        let (client, _peer) = scripted_pair(ScriptedChannel {
+            capacity: Box::new(move || {
+                // The first probe after admission still sees zero room.
+                let ready = probe.load(Ordering::Relaxed) && observed.swap(true, Ordering::Relaxed);
+                (hard, if ready { 1350 } else { 0 })
+            }),
+            send: Box::new(move |data| {
+                sent.send(data).unwrap();
+                Box::pin(async { Ok(()) })
+            }),
+            stopped: Mutex::new(None),
+        })
+        .await;
+        client
+            .try_send_datagram(
+                Bytes::from_static(b"waiting"),
+                zmux::DatagramSendOptions::default(),
+            )
+            .unwrap();
+        queued.store(true, Ordering::Relaxed);
+        let packet = tokio::time::timeout(Duration::from_secs(2), received.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(packet.ends_with(b"waiting"));
+    }
+}
+
 #[tokio::test]
 async fn g4_a_pending_native_receipt_does_not_hold_the_next_send() {
     tokio::time::timeout(Duration::from_secs(5), async {
@@ -228,7 +263,7 @@ async fn g4_a_pending_native_receipt_does_not_hold_the_next_send() {
         let held = Mutex::new(Some(held));
         let (completed, mut results) = tokio::sync::mpsc::unbounded_channel();
         let (client, _peer) = scripted_pair(ScriptedChannel {
-            capacity: Box::new(|| {}),
+            capacity: Box::new(|| (Some(1200), 1200)),
             send: Box::new(move |data| {
                 if data.ends_with(b"first") {
                     let first = first.lock().unwrap().take().unwrap();
@@ -269,24 +304,10 @@ async fn g4_a_pending_native_receipt_does_not_hold_the_next_send() {
             )
             .unwrap();
         results.recv().await.unwrap();
-        assert_eq!(
-            client
-                .observation()
-                .datagram_stats()
-                .native
-                .originals_accepted,
-            1
-        );
+        assert_eq!(client.diagnostics().datagrams.native.originals_accepted, 1);
         release.send(()).unwrap();
         results.recv().await.unwrap();
-        assert_eq!(
-            client
-                .observation()
-                .datagram_stats()
-                .native
-                .originals_accepted,
-            2
-        );
+        assert_eq!(client.diagnostics().datagrams.native.originals_accepted, 2);
     })
     .await
     .unwrap();
@@ -329,6 +350,7 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
             let (client, _peer) = scripted_pair(ScriptedChannel {
                 capacity: Box::new(move || {
                     assert!(!fault.load(Ordering::Relaxed), "capacity query failed");
+                    (Some(1200), 1200)
                 }),
                 send: Box::new(move |_| {
                     let started = started.lock().unwrap().take().unwrap();
@@ -377,7 +399,7 @@ async fn g4_native_receipts_are_settled_on_adapter_failure_and_shutdown() {
                 client.abort(zmux::VarInt::ZERO, b"");
             }
             unregistered.await.unwrap();
-            let stats = client.observation().datagram_stats().native;
+            let stats = client.diagnostics().datagrams.native;
             let ledger = ongoing(&client);
             assert_eq!(stats.originals, 1);
             match end {

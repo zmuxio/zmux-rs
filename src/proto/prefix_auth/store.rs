@@ -194,7 +194,7 @@ pub struct PrefixDeadline {
 }
 
 impl PrefixDeadline {
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn new(clock: ClockDomain, at: Option<Instant>) -> Self {
         Self {
             clock,
@@ -215,7 +215,7 @@ impl PrefixDeadline {
         self.cancelled.load(Ordering::Acquire) || self.at.is_some_and(|at| self.clock.now() >= at)
     }
 
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(super) fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
     }

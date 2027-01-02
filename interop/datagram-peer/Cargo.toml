@@ -2,7 +2,7 @@
 name = "zmux-datagram-peer"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 description = "A zmux peer echoing datagrams and streams over QUIC, for cross-implementation interoperability tests of the datagram channel"
 

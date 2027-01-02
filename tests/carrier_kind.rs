@@ -151,7 +151,7 @@ async fn kinds_reach_the_factories_of_both_ends() {
     let zero = PipeId::new(0);
     // Every record the server sent on pipe 0 was planned by its shaper:
     // installed before the first one.
-    let sent = server.pipe(zero).unwrap().stats().unwrap().records_sent;
+    let sent = server.pipe(zero).unwrap().diagnostics().records_sent;
     assert!(sent > 0);
     assert_eq!(server_shaper.planned(zero), sent);
     assert_eq!(
@@ -175,12 +175,12 @@ async fn kinds_reach_the_factories_of_both_ends() {
         .expect("joined in time")
         .unwrap();
     let id = joined.id();
-    assert_eq!(joined.stats().unwrap().carrier, Some(CarrierKind::Quic));
+    assert_eq!(joined.stats().carrier, Some(CarrierKind::Quic));
     common::eventually(10, "server sees the join", || server.pipe(id).is_some()).await;
     let theirs = server.pipe(id).unwrap();
-    assert_eq!(theirs.stats().unwrap().carrier, Some(CarrierKind::Quic));
+    assert_eq!(theirs.stats().carrier, Some(CarrierKind::Quic));
     assert_eq!(
-        server.pipe(zero).unwrap().stats().unwrap().carrier,
+        server.pipe(zero).unwrap().stats().carrier,
         Some(CarrierKind::WebSocket)
     );
     // Records go both ways on the joined pipe until both shapers saw it.
@@ -211,7 +211,7 @@ async fn kinds_reach_the_factories_of_both_ends() {
     .await
     .expect("an event in time");
     assert_eq!(kind, Some(CarrierKind::Quic));
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -237,13 +237,19 @@ async fn raw_tcp_is_of_kind_raw() {
     echo(server.clone());
     exchange(&client).await;
     let zero = PipeId::new(0);
-    assert_eq!(server_shaper.kind_of(zero), Some(Some(CarrierKind::Raw)));
-    assert_eq!(client_shaper.kind_of(zero), Some(Some(CarrierKind::Raw)));
     assert_eq!(
-        server.pipe(zero).unwrap().stats().unwrap().carrier,
-        Some(CarrierKind::Raw)
+        server_shaper.kind_of(zero),
+        Some(Some(CarrierKind::ByteStream))
     );
-    client.close(zmux::VarInt::ZERO, b"").await;
+    assert_eq!(
+        client_shaper.kind_of(zero),
+        Some(Some(CarrierKind::ByteStream))
+    );
+    assert_eq!(
+        server.pipe(zero).unwrap().stats().carrier,
+        Some(CarrierKind::ByteStream)
+    );
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }
 

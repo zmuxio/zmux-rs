@@ -57,7 +57,7 @@ impl Opening {
             (&ledger, offer),
             tp.initial_max_data.unwrap_or(0),
             carrier_memory,
-            memory::send_price(config),
+            memory::send_price(config.offers_multipath()),
             // Replayed parameters are fixed: fund the slots they name, while
             // a normal configuration uses its initial batches.
             if config.replay_parameters().is_some() {

@@ -102,7 +102,7 @@ async fn drained(e1: &End, e2: &End, kept_1s: bool) {
         );
     }
     for s in keep {
-        s.close(VarInt::ZERO, b"").await;
+        let _ = s.close(VarInt::ZERO, b"").await;
     }
 }
 
@@ -321,7 +321,7 @@ fn the_rule_does_not_apply_without_a_race_or_a_deciding_value() {
             assert!(s.open_bi(None).await.is_ok());
         }
         for s in all {
-            s.close(VarInt::ZERO, b"").await;
+            let _ = s.close(VarInt::ZERO, b"").await;
         }
     });
 }

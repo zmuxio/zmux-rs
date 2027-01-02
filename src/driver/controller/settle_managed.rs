@@ -181,8 +181,7 @@ impl Env {
     }
 
     fn pings(&self, pipe: PipeId) -> u64 {
-        let stats = self.session.observation().pipe_stats();
-        stats.iter().find(|p| p.pipe == pipe).unwrap().pings_sent
+        self.session.pipe(pipe).unwrap().diagnostics().pings_sent
     }
 }
 
@@ -312,6 +311,26 @@ async fn a_mixed_member_replacement_asks_for_the_evidence_of_the_anchor() {
     assert_eq!(env.opens(), 1);
     assert_eq!(env.serving("y").len(), 2, "{:?}", env.members());
     assert!(env.serving("x").is_empty(), "{:?}", env.members());
+}
+
+/// The candidate of a member was registered differently when the member got it.
+#[tokio::test(start_paused = true)]
+async fn a_claim_of_another_registration_is_a_stale_decision() {
+    let env = Env::new().await;
+    let claim = MemberClaim::new("x", [PipeId(0)]);
+    let claims = std::slice::from_ref(&claim);
+    let managed = env.manage(&["x"], target(1, 1, &["x"]), claims);
+    managed.control.claim(&claim).unwrap();
+    env.session.command(|state| {
+        let origins = &mut state.control.as_mut().unwrap().origins;
+        for origin in origins.values_mut() {
+            origin.target = Some("elsewhere".into());
+        }
+    });
+    assert!(matches!(
+        managed.control.claim(&claim),
+        Err(crate::control::ControllerError::StaleDecision)
+    ));
 }
 
 /// A due return goes before a mixed member, which then moves only once.
@@ -460,4 +479,30 @@ async fn repeated_planning_keeps_one_request() {
     assert!(passes() > planned + 100);
     assert_eq!(env.pings(first), before + 1);
     assert_eq!(env.opens(), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn surplus_frees_the_slot_for_an_overdue_rotation() {
+    let env = Env::new().await;
+    let extra = env.add().await;
+    let mut policy = env.session.membership().session_policy();
+    policy.revision += 1;
+    policy.limits.steady_attachments = 2;
+    policy.limits.join_headroom = 0;
+    env.session.membership().set_session_policy(policy).unwrap();
+    tokio::time::sleep(SETTLED).await;
+    let mut desired = target(1, 1, &["x"]);
+    desired.groups[0].rotation.max_age = Some(SETTLED);
+    let _managed = env.manage(
+        &["x", "extra"],
+        desired,
+        &[
+            MemberClaim::new("x", [PipeId(0)]),
+            MemberClaim::new("extra", [extra]),
+        ],
+    );
+    tokio::time::sleep(SETTLED / 2).await;
+    assert!(env.serving("extra").is_empty(), "{:?}", env.members());
+    assert_eq!(env.opens(), 1);
+    assert_ne!(env.serving("x"), [PipeId(0)]);
 }

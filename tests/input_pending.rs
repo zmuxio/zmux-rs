@@ -143,7 +143,7 @@ async fn bounded_share(pipes: usize, tcp: bool) -> f64 {
     let (all, bounded) = take_write_call_bytes();
     assert_eq!(got, total);
     drop(writer.await.unwrap());
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     bounded as f64 / all as f64
 }
 

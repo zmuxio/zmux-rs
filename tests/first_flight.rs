@@ -32,7 +32,7 @@ fn release_sends_parameters_then_application_waits_for_the_peer() {
     let mut buf = [0; 7];
     assert_eq!(pair.b.read(stream, &mut buf).unwrap(), Some((7, false)));
     assert_eq!(&buf, b"request");
-    assert_eq!(pair.a.stats().first_flight_timeouts, 0);
+    assert_eq!(pair.a.diagnostics().first_flight_timeouts, 0);
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn the_handshake_timeout_releases_the_first_flight() {
     pair.a.handle_timeout(pair.now);
     pair.pump();
     assert!(pair.a.is_established());
-    assert_eq!(pair.a.stats().first_flight_timeouts, 1);
+    assert_eq!(pair.a.diagnostics().first_flight_timeouts, 1);
 }
 
 #[test]

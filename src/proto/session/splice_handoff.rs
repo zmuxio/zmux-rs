@@ -214,16 +214,18 @@ impl Drop for View {
             return;
         }
         let mut unsent = 0;
-        for _ in state.ranges.extract_if(self.range.clone(), |&start, part| {
+        let Range { mut start, end } = self.range;
+        while let Some((&at, part)) = state.ranges.range_mut(start..end).next() {
+            start = at + 1;
             part.views -= 1;
             if part.views != 0 {
-                return false;
+                continue;
             }
             if part.pending {
-                unsent += part.end - start;
+                unsent += part.end - at;
             }
-            true
-        }) {}
+            state.ranges.remove(&at);
+        }
         let unsent = unsent.min(self.delivery.bytes) as u64;
         if unsent == 0 {
             return;

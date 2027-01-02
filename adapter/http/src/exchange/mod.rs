@@ -68,25 +68,37 @@ const MIN_PIECE_LIMIT: usize = 1 << 20;
 
 /// The exchange carrier's options (both ends; each uses its own). The two
 /// ends must agree on [`psk`](Self::psk) and [`encoding`](Self::encoding);
-/// everything else is local. A carrier is always authenticated: without a
-/// PSK, [`dial_exchange`](dial_exchange) and the other dials, and
-/// [`ExchangeServer::new`](ExchangeServer::new), fail.
+/// everything else is local. Without a PSK, [`dial_exchange`](dial_exchange)
+/// and the other dials, and [`ExchangeServer::new`](ExchangeServer::new),
+/// fail unless [`allow_insecure`](Self::allow_insecure) is set.
 #[derive(Clone)]
 #[non_exhaustive]
 pub struct ExchangeOptions {
+    /// Runs before each built-in TCP connection attempt.
+    pub socket_setup: Option<zmux::TcpSetup>,
     /// The pre-shared key that authenticates requests and responses (none
     /// by default; it must be set).
     pub psk: Vec<u8>,
+    /// Runs the carrier without a PSK, for tests and protected networks
+    /// (default `false`). The MACs then only bind responses to requests:
+    /// anyone who reaches the server can open a carrier, and anyone who
+    /// reads a request can take its carrier over. Both ends must set it,
+    /// and neither a PSK.
+    pub allow_insecure: bool,
     /// Client: the credential whose header ([`zmux::CarrierCredential::header`])
     /// accompanies the request that creates the exchange, for server admission
     /// ([`zmux::ListenerConfig::admission`]; none by default).
     /// Exchange uses its own request envelope and rejects `zmux::PrefixAuth`.
     pub credential: Option<std::sync::Arc<dyn zmux::CarrierCredential>>,
+    /// Client: further fields of each request's head (none by default), such
+    /// as those a gateway on the path asks for. One the carrier sets itself
+    /// and those that frame the message or belong to the connection fail
+    /// the carrier with `InvalidInput`.
+    pub headers: http::HeaderMap,
     /// The body encoding (default binary).
     pub encoding: BodyEncoding,
-    /// Client: the request path. `{instance}` is replaced by a random
-    /// token of the carrier (the same in all its requests, for example for
-    /// routing) and `{nonce}` by a fresh random value in every request, so
+    /// Client: the request path. `{instance}` is replaced by
+    /// [`instance`](Self::instance) and `{nonce}` by a fresh random value in every request, so
     /// that no cache keyed on the target ever matches; a path without
     /// `{nonce}` gets it in the query parameter [`query`](Self::query)
     /// (default `/zmux/exchange`). Server: requests to a path that starts with its
@@ -98,6 +110,16 @@ pub struct ExchangeOptions {
     /// Client: the query parameter that carries the fresh value when the
     /// path has no `{nonce}` (default `n`).
     pub query: String,
+    /// Client: whether a path without `{nonce}` gets the fresh value in
+    /// [`query`](Self::query) (default `true`). Without it the path goes out
+    /// as it is, for a server or intermediary that refuses or meters unknown
+    /// parameters: a cached response then fails its MAC and the request is
+    /// repeated, but gets through only once the cache no longer answers.
+    pub cache_bust: bool,
+    /// Client: what `{instance}` in a path is replaced by: the same in all
+    /// requests of a carrier, for example for routing (`None`, the default: a
+    /// random token per carrier).
+    pub instance: Option<String>,
 
     /// Client: DOWN requests kept outstanding (default 2, at least 1).
     pub down_requests: usize,
@@ -129,13 +151,13 @@ pub struct ExchangeOptions {
     /// checked against.
     pub https: bool,
     /// Client: the redirects one request follows (default
-    /// [`zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS`]; 0 follows none), each
-    /// only within the origin of its endpoint, since the connections are
-    /// the caller's: another path or query of the same scheme, host and
-    /// port, as [`zmux::adapter::redirect::check`] allows (a `POST`, so 307 and 308
-    /// only). The request is repeated with its body unchanged, on a
-    /// connection of the endpoint; the next request starts at its
-    /// configured path again. A refused redirect fails the carrier.
+    /// [`zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS`]; 0 follows none), as
+    /// [`zmux::adapter::redirect::check`] allows: another path or query of
+    /// its endpoint's origin (a `POST`, so 307 and 308 only), or from `http`
+    /// to `https` on the same host. The request is repeated with its body
+    /// unchanged. The next request starts at its configured path again, at
+    /// the `https` origin once a request was answered there. A refused
+    /// redirect fails the carrier.
     pub max_redirects: usize,
 
     /// Server: a held DOWN request is answered within this (default 20 s);
@@ -191,6 +213,7 @@ impl std::fmt::Debug for ExchangeOptions {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("ExchangeOptions")
             .field("psk", &if self.psk.is_empty() { "none" } else { "set" })
+            .field("allow_insecure", &self.allow_insecure)
             .field("credential", &self.credential.is_some())
             .field("encoding", &self.encoding)
             .field("path", &self.path)
@@ -205,11 +228,16 @@ impl Default for ExchangeOptions {
     fn default() -> Self {
         Self {
             psk: Vec::new(),
+            allow_insecure: false,
+            socket_setup: None,
             credential: None,
+            headers: http::HeaderMap::new(),
             encoding: BodyEncoding::Binary,
             path: "/zmux/exchange".into(),
             down_path: Cap::Auto,
             query: "n".into(),
+            cache_bust: true,
+            instance: None,
             down_requests: 2,
             up_requests: 2,
             up_piece: Cap::Auto,
@@ -302,15 +330,44 @@ impl ExchangeOptions {
     }
 
     /// The PSK the MACs are keyed with, or an error
-    /// ([`io::ErrorKind::InvalidInput`]) when the options set none.
+    /// ([`io::ErrorKind::InvalidInput`]) when the options set none and do
+    /// not allow that, or set one and do.
     pub(crate) fn mac_psk(&self) -> io::Result<&[u8]> {
-        if self.psk.is_empty() {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidInput,
-                "exchange carrier without a PSK",
-            ));
-        }
-        Ok(&self.psk)
+        let why = match (self.psk.is_empty(), self.allow_insecure) {
+            (true, false) => "exchange carrier without a PSK or allow_insecure",
+            (false, true) => "exchange carrier with both a PSK and allow_insecure",
+            _ => return Ok(&self.psk),
+        };
+        Err(io::Error::new(io::ErrorKind::InvalidInput, why))
+    }
+
+    /// Without a PSK ([`allow_insecure`](Self::allow_insecure)).
+    #[must_use]
+    pub fn with_allow_insecure(mut self, on: bool) -> Self {
+        self.allow_insecure = on;
+        self
+    }
+
+    /// With these further request fields ([`headers`](Self::headers)).
+    #[must_use]
+    pub fn with_headers(mut self, headers: http::HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
+    /// With this value of `{instance}` ([`instance`](Self::instance)).
+    #[must_use]
+    pub fn with_instance(mut self, instance: impl Into<String>) -> Self {
+        self.instance = Some(instance.into());
+        self
+    }
+
+    /// With the fresh query parameter on or off
+    /// ([`cache_bust`](Self::cache_bust)).
+    #[must_use]
+    pub fn with_cache_bust(mut self, on: bool) -> Self {
+        self.cache_bust = on;
+        self
     }
 
     /// With this time window ([`time_window`](Self::time_window)).
@@ -393,7 +450,7 @@ impl ExchangeOptions {
         let mut t = path.replace("{instance}", instance);
         if t.contains("{nonce}") {
             t = t.replace("{nonce}", nonce);
-        } else {
+        } else if self.cache_bust {
             t.push(if t.contains('?') { '&' } else { '?' });
             t.push_str(&self.query);
             t.push('=');
@@ -424,6 +481,19 @@ mod tests {
         assert_eq!(o.target(true, "i", "ab"), "/d/ab");
         assert_eq!(o.target(false, "i", "ab"), "/x?a=1&r=ab");
         assert_eq!(o.path_prefixes(), ["/x", "/d/"]);
+        let o = o.with_cache_bust(false);
+        assert_eq!(o.target(false, "i", "ab"), "/x?a=1");
+        assert_eq!(o.target(true, "i", "ab"), "/d/ab");
+    }
+
+    #[test]
+    fn a_carrier_without_a_psk_is_asked_for_explicitly() {
+        let o = ExchangeOptions::default();
+        assert!(o.mac_psk().is_err());
+        assert_eq!(o.clone().with_allow_insecure(true).mac_psk().unwrap(), b"");
+        let o = o.with_psk(*b"key");
+        assert_eq!(o.mac_psk().unwrap(), b"key");
+        assert!(o.with_allow_insecure(true).mac_psk().is_err());
     }
 
     #[test]

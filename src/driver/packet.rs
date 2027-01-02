@@ -366,18 +366,7 @@ impl PacketSender {
     ) -> Result<Sent, PacketError> {
         self.validate(context, payload.len())?;
         self.send
-            .send_packet(
-                context,
-                payload,
-                options,
-                self.policy,
-                (
-                    self.max,
-                    false,
-                    &mut crate::proto::memory::WritePlan::default(),
-                ),
-                None,
-            )
+            .try_send_packet(context, payload, options, self.policy, self.max)
             .map(form)
             .map_err(Into::into)
     }

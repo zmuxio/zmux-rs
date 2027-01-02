@@ -52,7 +52,7 @@ async fn handle_setters_work_while_a_write_is_in_flight() {
         // In flight: the credit used and the buffer full, so the write
         // waits for room that nothing but a larger bound makes.
         while {
-            let stats = handle.stats();
+            let stats = handle.stats().send.unwrap();
             stats.bytes_sent < window || stats.bytes_written < window + bound
         } {
             tokio::task::yield_now().await;

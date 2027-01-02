@@ -2,7 +2,7 @@
 
 use std::io;
 use std::net::SocketAddr;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use zmux::__private::CarrierSetup;
 use zmux::__private::listener::RejectError;
@@ -11,6 +11,7 @@ use zmux::shaping::{Budget, HandshakeShaper, Limits, message_len};
 use zmux::{Decision, InboundTransform, RefusalError, SecureLayer};
 use zmux_seal_proto::{Error, Hello, Profile, Responder, ResponderKeys};
 
+use crate::HandshakeLimits;
 use crate::carrier::Carrier;
 use crate::establish::{Peer, StaticKey, binding_of, plan_of, read_frame, shaped_payload};
 use crate::profiles::{SERVER_DEFAULT, has_psk};
@@ -64,69 +65,6 @@ impl std::fmt::Debug for ModeCheck {
     }
 }
 
-/// Concurrent message 2 construction limits and counters.
-/// Clone the same object into each configuration that shares a budget.
-#[derive(Debug, Clone)]
-pub struct HandshakeLimits {
-    total: usize,
-    anonymous: usize,
-    active: Arc<Mutex<ActiveReplies>>,
-}
-
-impl HandshakeLimits {
-    /// Sets the total and anonymous limits. A zero anonymous limit disables
-    /// anonymous replies. At least one permit is reserved for PSK handshakes.
-    ///
-    /// # Errors
-    ///
-    /// The anonymous limit must be below the total limit.
-    pub fn new(total: usize, anonymous: usize) -> Result<Self, ConfigError> {
-        if anonymous >= total {
-            return Err(ConfigError(
-                "anonymous handshake limit must be below the total",
-            ));
-        }
-        Ok(Self {
-            total,
-            anonymous,
-            active: Arc::default(),
-        })
-    }
-}
-
-impl Default for HandshakeLimits {
-    fn default() -> Self {
-        let total = std::thread::available_parallelism().map_or(2, |n| n.get().max(2));
-        Self {
-            total,
-            anonymous: total.div_ceil(2),
-            active: Arc::default(),
-        }
-    }
-}
-
-#[derive(Debug, Default)]
-struct ActiveReplies {
-    total: usize,
-    anonymous: usize,
-}
-
-struct ReplyPermit {
-    active: Arc<Mutex<ActiveReplies>>,
-    anonymous: bool,
-}
-
-impl Drop for ReplyPermit {
-    fn drop(&mut self) {
-        let mut active = self
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        active.total -= 1;
-        active.anonymous -= usize::from(self.anonymous);
-    }
-}
-
 /// The options of a [`ServerConfig`]; the default accepts Profiles 1 and 3.
 #[derive(Clone)]
 pub struct ServerOptions {
@@ -135,9 +73,10 @@ pub struct ServerOptions {
     /// only way to accept a Profile without one, which sends the node's credentials to
     /// anonymous clients.
     pub accepted_profiles: Vec<u64>,
-    /// Concurrent reply construction. Defaults to available parallelism
-    /// (at least two), with half rounded up available to anonymous clients.
-    /// Use clones of one limit object to share permits across configurations.
+    /// How many replies compute at once; the others wait for their turn.
+    /// Defaults to available parallelism (at least two), with half rounded up
+    /// available to anonymous clients. Use clones of one limit object to share
+    /// permits across configurations.
     pub handshake_limits: HandshakeLimits,
     /// The check of a Hello's mode; unset passes only Sealed. Joins have their own,
     /// `SecurityConfig::allow_record_mode`.
@@ -362,23 +301,6 @@ impl ServerConfig {
         })
     }
 
-    fn try_reply(&self, anonymous: bool) -> Option<ReplyPermit> {
-        let limits = &self.options.handshake_limits;
-        let mut active = limits
-            .active
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if active.total >= limits.total || (anonymous && active.anonymous >= limits.anonymous) {
-            return None;
-        }
-        active.total += 1;
-        active.anonymous += usize::from(anonymous);
-        Some(ReplyPermit {
-            active: limits.active.clone(),
-            anonymous,
-        })
-    }
-
     /// Establish on `p`: a refusal hands the carrier back with its [`RejectError`], so
     /// that the listener can stall it.
     #[cfg(any(feature = "blocking", test))]
@@ -482,7 +404,8 @@ impl ServerConfig {
             )
         };
         let with_psk = has_psk(profile);
-        if !self.accepted.contains(&profile.value()) {
+        let limits = &self.options.handshake_limits;
+        if !self.accepted.contains(&profile.value()) || !with_psk && !limits.takes_anonymous() {
             return Err(refuse("profile_disabled"));
         }
         if mode != RecordMode::Sealed && self.options.allow_record_mode.is_none() {
@@ -529,10 +452,6 @@ impl ServerConfig {
         drop(psk);
         drop(binding);
         reply.check_reply_key().map_err(|e| refuse(e.class()))?;
-        let permit = self
-            .try_reply(!with_psk)
-            .ok_or_else(|| refuse("handshake_capacity"))?;
-        let permit = Arc::new(permit);
         let app_data: Vec<AppData> = AppData::of(1, first.app_data()).into_iter().collect();
         let known = VerifyInput {
             role: zmux::Role::Client,
@@ -588,13 +507,18 @@ impl ServerConfig {
                 &mut payer,
             )
             .await?;
+        let mut permit = Some(limits.acquire(!with_psk).await);
         let (msg, wait) = match &self.options.signer {
             None => reply.write_reply(&payload).map_err(|e| refuse(e.class()))?,
             Some(signer) => {
                 let pending = reply
                     .write_reply_signed(&payload)
                     .map_err(|e| refuse(e.class()))?;
-                let sig = sign_reply(signer, pending.message(), permit.clone())
+                let computes = signer.computes();
+                if !computes {
+                    drop(permit.take());
+                }
+                let sig = guarded(|| signer.sign(pending.message()), signer_panicked)
                     .await
                     .map_err(|e| {
                         io::Error::other(
@@ -606,6 +530,9 @@ impl ServerConfig {
                             .with_source(e),
                         )
                     })?;
+                if !computes {
+                    permit = Some(limits.acquire(!with_psk).await);
+                }
                 pending.finish(&sig).map_err(|e| refuse(e.class()))?
             }
         };
@@ -718,7 +645,7 @@ impl ServerConfig {
         let shaping = self.options.shaping();
         let plan = plan_of::<C>(
             &p.wait(clock),
-            p.kind(),
+            (p.kind(), p.variant()),
             (self.options.shaper.as_ref(), profile),
             shaping,
             "reply",
@@ -829,28 +756,6 @@ impl ServerConfig {
     }
 }
 
-async fn sign_reply(
-    signer: &Arc<dyn Signer>,
-    message: &[u8],
-    permit: Arc<ReplyPermit>,
-) -> io::Result<Vec<u8>> {
-    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
-        return guarded(|| signer.sign_with_worker(message, permit), signer_panicked).await;
-    };
-    let signer = signer.clone();
-    let message = message.to_vec();
-    runtime
-        .spawn(async move {
-            guarded(
-                || signer.sign_with_worker(&message, permit),
-                signer_panicked,
-            )
-            .await
-        })
-        .await
-        .map_err(io::Error::other)?
-}
-
 /// The class of a unit that does not frame (`Ok`), or the carrier's own error (`Err`).
 fn framing_refusal(e: io::Error) -> Result<&'static str, io::Error> {
     if e.kind() != io::ErrorKind::InvalidData {
@@ -937,6 +842,9 @@ mod tests {
             self.framing
         }
         fn kind(&self) -> Option<CarrierKind> {
+            None
+        }
+        fn variant(&self) -> Option<Arc<str>> {
             None
         }
         fn overhead(&self) -> u16 {
@@ -1186,70 +1094,6 @@ mod tests {
                 );
             }
         }
-    }
-
-    #[tokio::test]
-    async fn first_message_reply_permit_survives_cancelling_a_signer_wait() {
-        use tokio::sync::oneshot;
-
-        struct Sign {
-            started: UnboundedSender<oneshot::Sender<()>>,
-        }
-
-        impl Signer for Sign {
-            fn proof_key(&self) -> (u64, &[u8]) {
-                (0, &[])
-            }
-
-            fn sign(&self, _: &[u8]) -> BoxFuture<'_, io::Result<Vec<u8>>> {
-                let (finished, waiting) = oneshot::channel();
-                self.started.send(finished).unwrap();
-                Box::pin(async {
-                    waiting.await.unwrap();
-                    Ok(Vec::new())
-                })
-            }
-        }
-
-        let limits = HandshakeLimits::default();
-        assert!(limits.total >= 2);
-        assert_eq!(limits.anonymous, limits.total.div_ceil(2));
-        assert!(HandshakeLimits::new(2, 2).is_err());
-        let limits = HandshakeLimits::new(2, 1).unwrap();
-        let make_config = || {
-            ServerConfig::new(
-                Arc::new(OneKey(Vec::new())),
-                StaticKey::from_scalar([7; 32]),
-                ServerOptions {
-                    handshake_limits: limits.clone(),
-                    ..ServerOptions::default()
-                },
-            )
-            .unwrap()
-        };
-        let config = make_config();
-        let another = make_config();
-        let permit = Arc::new(config.try_reply(true).unwrap());
-        let weak = Arc::downgrade(&permit);
-        let (started, mut signers) = unbounded_channel();
-        let signer: Arc<dyn Signer> = Arc::new(Sign { started });
-        let wait = tokio::spawn(async move { sign_reply(&signer, b"transcript", permit).await });
-        let finished = signers.recv().await.unwrap();
-        assert!(another.try_reply(true).is_none());
-        let psk = another.try_reply(false).unwrap();
-        assert!(config.try_reply(true).is_none());
-        assert!(another.try_reply(false).is_none());
-        wait.abort();
-        assert!(wait.await.unwrap_err().is_cancelled());
-        assert!(weak.upgrade().is_some());
-        assert!(config.try_reply(true).is_none());
-        drop(psk);
-        assert!(config.try_reply(false).is_some());
-        finished.send(()).unwrap();
-        while weak.upgrade().is_some() {
-            tokio::task::yield_now().await;
-        }
-        assert!(config.try_reply(true).is_some());
     }
 
     /// A Finish that does not frame is the client's protocol error: refused, so that the

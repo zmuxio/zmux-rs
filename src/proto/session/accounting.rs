@@ -52,6 +52,17 @@ pub struct CarrierHalfSources {
 
 impl CarrierHalfSources {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn verified_connection(&self) -> Option<&CarrierConnId> {
+        [
+            self.send.connection.as_ref(),
+            self.receive.connection.as_ref(),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|connection| connection.is_verified())
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn check(
         &self,
         send: bool,
@@ -243,6 +254,7 @@ impl HalfAccounting {
         self.active = Some(index);
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     fn snapshot(&self) -> Vec<HalfTotals> {
         let mut totals = self.totals.clone();
         if let Some(active) = self.active {
@@ -256,6 +268,10 @@ impl HalfAccounting {
 
 #[derive(Debug)]
 struct Counters {
+    #[cfg_attr(
+        not(all(any(feature = "tokio", feature = "blocking"), not(loom))),
+        allow(dead_code)
+    )]
     pipe: PipeId,
     send: HalfAccounting,
     receive: HalfAccounting,
@@ -370,6 +386,7 @@ impl Ledger {
         self.lock().receive.close_lane(lane);
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn snapshot(&self) -> PipeAccounting {
         let c = self.lock();
         Self::totals(&c)
@@ -383,6 +400,7 @@ impl Ledger {
         Self::totals(&c)
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     fn totals(c: &Counters) -> PipeAccounting {
         PipeAccounting {
             pipe: c.pipe,

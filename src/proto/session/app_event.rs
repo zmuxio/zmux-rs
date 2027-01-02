@@ -4,7 +4,7 @@
 
 use std::fmt;
 
-use super::{PipeFailure, PipeHalf, PipeId, PrioritySource, SessionError};
+use super::{PipeFailure, PipeHalf, PipeId, SessionError, SettingSource};
 
 /// The GOAWAY watermarks the peer sent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,7 +49,7 @@ pub enum CarrierKind {
     WebTransport,
     /// A reliable ordered byte connection that carries the records with no framing of its own: TCP,
     /// TLS, a Unix socket, a stream of another session.
-    Raw,
+    ByteStream,
 }
 
 impl CarrierKind {
@@ -62,11 +62,11 @@ impl CarrierKind {
         Self::Quic,
         Self::Http3,
         Self::WebTransport,
-        Self::Raw,
+        Self::ByteStream,
     ];
 
     /// The kind's name: `websocket`, `streaming`, `split`, `exchange`,
-    /// `quic`, `http3`, `webtransport`, `raw`.
+    /// `quic`, `http3`, `webtransport`, `bytestream`.
     #[must_use]
     pub const fn name(self) -> &'static str {
         match self {
@@ -77,7 +77,7 @@ impl CarrierKind {
             Self::Quic => "quic",
             Self::Http3 => "http3",
             Self::WebTransport => "webtransport",
-            Self::Raw => "raw",
+            Self::ByteStream => "bytestream",
         }
     }
 
@@ -325,7 +325,7 @@ pub enum SessionEvent {
         /// The weight.
         weight: u64,
         /// Where the priority comes from.
-        source: PrioritySource,
+        source: SettingSource,
     },
     /// An attachment became held or was released, or who holds it
     /// changed.
@@ -346,17 +346,14 @@ pub enum SessionEvent {
         /// Who holds it.
         held_by: crate::HoldSource,
     },
-    /// An outbound pipe's estimates left its quality band
-    /// ([`crate::QualityBand`]): the band now centres
-    /// on these values. At most one per pipe per `min_interval`.
+    /// A pipe has new measurements: read its statistics again. The first
+    /// measurement is reported too, and whoever starts to read events is told
+    /// once about every pipe that already has some. Unread events merge into
+    /// one per pipe. There is at most one per pipe and second, unless its
+    /// quality band ([`crate::QualityBand`]) says otherwise.
     PipeQualityChanged {
         /// The pipe.
         pipe: PipeId,
-        /// The smoothed RTT; `None` before the first sample.
-        smoothed_rtt: Option<std::time::Duration>,
-        /// The delivery rate `R_p` in bytes per second; `None` before it was
-        /// measured, or without pipe acknowledgement.
-        delivery_rate: Option<u64>,
     },
     /// A tier of the local outbound direction entered or left saturation; at
     /// most one event per tier per second.

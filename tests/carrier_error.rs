@@ -336,6 +336,45 @@ async fn multipath() -> (Listener, Session, Events, Session) {
     (listener, client, traced, server)
 }
 
+#[tokio::test(start_paused = true)]
+async fn idle_sessions_receive_the_same_control_failure() {
+    let id = zmux::CarrierConnId::multiplexed();
+    let mut sessions = Vec::new();
+    for _ in 0..2 {
+        let (listener, client, events, server) = multipath().await;
+        let (io, _, far) = failing();
+        serve(&listener, far);
+        let pipe = client
+            .add_pipe(io.with_carrier_conn(id.clone()), PipeOptions::new())
+            .await
+            .unwrap();
+        sessions.push((listener, client, events, server, pipe));
+    }
+    let delay = Duration::from_secs(9);
+    id.connection_failed(io::Error::from(zmux::control::CarrierRetryAfter::new(
+        delay,
+    )));
+    id.connection_failed(io::ErrorKind::BrokenPipe);
+    for (_, client, events, _, pipe) in &mut sessions {
+        let change = within("control failure", async {
+            loop {
+                if let SessionEvent::PipeHealthChanged(change) = events.recv().await.unwrap()
+                    && change.pipe == pipe.id()
+                    && change.failure.is_some()
+                {
+                    break change;
+                }
+            }
+        })
+        .await;
+        let fault = change.physical_failure.unwrap();
+        assert_eq!(fault.report.connection, id);
+        assert_eq!(fault.report.round.get(), 1);
+        assert_eq!(fault.retry_at, Some(fault.at + delay));
+        assert!(client.close_reason().is_none());
+    }
+}
+
 #[tokio::test]
 async fn a_failed_join_keeps_the_cause() {
     let (_listener, client, mut events, _server) = multipath().await;
@@ -363,6 +402,48 @@ async fn the_loss_of_one_of_two_pipes_is_reported_with_the_cause() {
     switch.fail();
     keeps(&traced_failure(&mut events).await);
     assert!(client.close_reason().is_none());
+}
+
+/// Lets the carrier fail without waking its session: the peer's notice of
+/// the pipe's end comes first.
+fn fail_unseen(switch: &Switch) {
+    let mut s = switch.0.lock().unwrap();
+    s.0 = Some(redirect());
+    s.1 = None;
+}
+
+/// A pipe whose carrier failed reports that error also when the peer's notice
+/// of the end is handled first, and one that only closed after the notice
+/// reports the notice.
+#[tokio::test(start_paused = true)]
+async fn a_carrier_error_behind_the_notice_of_the_peer_is_the_cause() {
+    for failed in [true, false] {
+        let (listener, client, _events, server) = multipath().await;
+        let (io, switch, far) = failing();
+        serve(&listener, far);
+        let pipe = within("join", client.add_pipe(io, PipeOptions::new()))
+            .await
+            .unwrap();
+        let far = server.pipe(pipe.id()).unwrap();
+        within("attached", far.wait_attached()).await.unwrap();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        if failed {
+            fail_unseen(&switch);
+        }
+        far.abort().unwrap();
+        for _ in 0..2 {
+            let end = within("end", pipe.closed()).await.unwrap_err();
+            if failed {
+                keeps(&end);
+            } else {
+                assert!(
+                    matches!(end, PipeError::Failed(PipeFailure::Abandoned(_))),
+                    "{end:?}"
+                );
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+    }
 }
 
 // ---- blocking --------------------------------------------------------------------------
@@ -473,7 +554,12 @@ mod blocking {
     #[test]
     fn a_failed_join_keeps_the_cause() {
         within(|| {
-            let listener = Listener::new(config(), ListenerConfig::default(), None).unwrap();
+            let listener = Listener::new(
+                config(),
+                ListenerConfig::default(),
+                zmux::blocking::ListenerHooks::default(),
+            )
+            .unwrap();
             let (io, _way, far) = failing();
             let l = listener.clone();
             std::thread::spawn(move || l.handle_pipe(far, PipeHint::default()));

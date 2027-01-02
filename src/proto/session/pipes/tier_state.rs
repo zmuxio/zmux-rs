@@ -5,7 +5,7 @@
 use std::collections::VecDeque;
 use std::time::Duration;
 
-use super::PrioritySource;
+use crate::proto::session::SettingSource;
 
 /// The Status of a request for the peer's outbound direction: the values of
 /// `PIPE_STATUS` and of the join pipe item, held included.
@@ -107,22 +107,22 @@ impl TierState {
 
     /// The effective priority of the outbound direction and its source.
     #[inline]
-    pub(crate) fn send_priority(&self) -> (u64, PrioritySource) {
+    pub(crate) fn send_priority(&self) -> (u64, SettingSource) {
         match (self.send_priority, self.peer) {
-            (Some(p), _) => (p, PrioritySource::Local),
-            (None, Some((_, p))) => (p, PrioritySource::Peer),
-            (None, None) => (0, PrioritySource::Default),
+            (Some(p), _) => (p, SettingSource::Local),
+            (None, Some((_, p))) => (p, SettingSource::Peer),
+            (None, None) => (0, SettingSource::Default),
         }
     }
 
     /// The effective standby flag of the outbound direction and its
     /// source.
     #[inline]
-    pub(crate) fn standby(&self) -> (bool, PrioritySource) {
+    pub(crate) fn standby(&self) -> (bool, SettingSource) {
         match (self.send_standby, self.peer) {
-            (Some(s), _) => (s, PrioritySource::Local),
-            (None, Some((s, _))) => (s, PrioritySource::Peer),
-            (None, None) => (false, PrioritySource::Default),
+            (Some(s), _) => (s, SettingSource::Local),
+            (None, Some((s, _))) => (s, SettingSource::Peer),
+            (None, None) => (false, SettingSource::Default),
         }
     }
 

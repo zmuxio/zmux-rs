@@ -406,8 +406,8 @@ async fn stream_population<const N: usize>() -> i64 {
     }
     tokio::join!(client.wait_quiescent(), server.wait_quiescent());
     let bytes = settled(idle).await - before;
-    assert_eq!(client.stats().streams_active, N as u64);
-    assert_eq!(server.stats().streams_active, N as u64);
+    assert_eq!(client.stats().streams.active, N as u64);
+    assert_eq!(server.stats().streams.active, N as u64);
     drop(handles);
     bytes
 }
@@ -650,14 +650,14 @@ async fn mp_pairs(
         let pipe = client.add_pipe(c, opts).await.unwrap();
         assert!(
             client
-                .membership()
-                .capacity()
+                .snapshot()
+                .capacity
                 .members
                 .iter()
                 .any(|m| m.complete && m.pipes.contains(&pipe.id()))
         );
         assert_eq!(
-            pipe.stats().and_then(|stats| stats.outbound),
+            pipe.stats().send.map(|send| send.state),
             Some(OutboundState::Active)
         );
         v.push((client, server));
@@ -710,11 +710,17 @@ async fn active_mp(tcp: bool) -> i64 {
     let mut workspace = 0;
     for (a, b) in &v {
         for (i, s) in [a, b].into_iter().enumerate() {
-            let stats = s.observation().pipe_stats();
+            let stats = s.snapshot().pipes;
             assert_eq!(stats.len(), 2);
             for p in stats {
-                assert_eq!(p.outbound, Some(OutboundState::Active));
-                assert_eq!(p.inbound, Some(zmux::InboundState::Open));
+                assert_eq!(
+                    p.send.as_ref().map(|s| s.state),
+                    Some(OutboundState::Active)
+                );
+                assert_eq!(
+                    p.receive.as_ref().map(|r| r.state),
+                    Some(zmux::InboundState::Open)
+                );
                 active += 1;
             }
             let sizes = zmux::__private::test_hooks::idle_layout(s);
@@ -727,7 +733,7 @@ async fn active_mp(tcp: bool) -> i64 {
                 *sum += bytes;
             }
             core[i] += s.debug_tables().memory_usage;
-            workspace += s.stats().memory.workspace_in_use;
+            workspace += s.diagnostics().memory.workspace_in_use;
         }
     }
     assert_eq!(active, 4 * N);

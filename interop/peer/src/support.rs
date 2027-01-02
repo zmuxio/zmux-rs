@@ -129,7 +129,7 @@ pub(crate) async fn join_carrier(
         AttachmentSpec, AttemptReason, CarrierOpener, ChangeRequest, Directions, MemberSpec,
         PipeOptions,
     };
-    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.snapshot().capacity, Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: vec![AttachmentSpec::new(

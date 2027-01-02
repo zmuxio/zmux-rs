@@ -2291,10 +2291,10 @@ fn head_pads(head: bool) -> Arc<dyn Factory> {
 
 /// The readings of the pipe's `head` and the pipe's clipped bytes.
 fn head_of(p: &Pair) -> (zmux::shaping::AccountStats, u64) {
-    let pipe = p.a.pipe_info(P0).unwrap();
+    let pipe = p.a.pipe_shaping_stats(P0).unwrap();
     (
         budgets::reading_of(&pipe.accounts, "head"),
-        pipe.clipped_bytes,
+        pipe.bytes_clipped,
     )
 }
 

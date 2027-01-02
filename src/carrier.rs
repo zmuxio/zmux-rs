@@ -622,5 +622,5 @@ mod pool;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use pool::{
     CarrierLease, CarrierPool, ConnectionDecision, ConnectionMember, ConnectionView,
-    DecisionRejected, PoolLimits,
+    DecisionRejected, PoolConnection, PoolLimits,
 };

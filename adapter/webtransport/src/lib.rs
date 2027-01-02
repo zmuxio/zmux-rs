@@ -112,7 +112,9 @@ use zmux::adapter::{ChannelDemux, MemoryCharge};
 use zmux::{CarrierCredential, CarrierInfo, Listener, PipeHint, PipeIo, Takeover};
 use zmux_quinn::Handshake;
 pub use zmux_quinn::LaneWindows;
-use zmux_quinn::parts::{self, AcceptQueue, DatagramConn, Datagrams, RecvPart, SendPart};
+use zmux_quinn::parts::{
+    self, AcceptQueue, DatagramConn, Datagrams, ReceiveWindow, RecvPart, SendPart, WindowCharge,
+};
 
 /// The unidirectional streams an HTTP/3 endpoint keeps open on its own
 /// (control, QPACK encoder and decoder).
@@ -226,15 +228,10 @@ async fn dial_request(
     )?;
     zmux::adapter::within(options.timeout, async {
         let session = client.connect(request).await?;
-        Carrier::start(
-            session,
-            None,
-            options,
-            None,
-            options.windows.receive_window(),
-        )
-        .open_pipe(&zmux::DialRequest::bidi())
-        .await
+        let window = options.windows.receive_window();
+        Carrier::start(session, None, options, window, WindowCharge::Sessions)
+            .open_pipe(&zmux::DialRequest::bidi())
+            .await
     })
     .await
 }
@@ -263,7 +260,7 @@ pub async fn dial_over(
     )?;
     zmux::adapter::within(options.timeout, async {
         let session = Session::connect(conn, request).await?;
-        Carrier::start(session, None, options, None, window)
+        Carrier::start(session, None, options, window, WindowCharge::Sessions)
             .open_pipe(&zmux::DialRequest::bidi())
             .await
     })
@@ -290,7 +287,7 @@ fn credential_header(
 
 /// Serves WebTransport on the QUIC connections accepted by `endpoint`
 /// with ALPN `h3`. It runs until the listener or endpoint closes. Each connection
-/// takes its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)) before its QUIC handshake,
+/// takes its slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)) before its QUIC handshake,
 /// and the handshake and the arrival of its session request run within
 /// the listener's limits ([`zmux::adapter::ListenerAdapter::serve_connections`]; one that fails
 /// or misses them counts as a failed handshake); the request is then
@@ -323,7 +320,14 @@ pub async fn serve(listener: Listener, endpoint: quinn::Endpoint, options: Optio
             move |listener, (request, entry, charge): (Request, Entry, _)| {
                 let options = options.clone();
                 async move {
-                    let _ = admit_reserved(request, entry, &listener, &options, charge).await;
+                    let _ = Box::pin(admit_reserved(
+                        request,
+                        entry,
+                        &listener,
+                        &options,
+                        (window, charge),
+                    ))
+                    .await;
                 }
             },
         )
@@ -397,7 +401,14 @@ pub async fn admit(
         ))
         .await;
     };
-    admit_reserved(request, entry, listener, options, charge).await
+    Box::pin(admit_reserved(
+        request,
+        entry,
+        listener,
+        options,
+        (window, charge),
+    ))
+    .await
 }
 
 async fn admit_reserved(
@@ -405,7 +416,7 @@ async fn admit_reserved(
     mut entry: Entry,
     listener: &Listener,
     options: &Options,
-    charge: MemoryCharge,
+    (window, charge): (u64, MemoryCharge),
 ) -> io::Result<()> {
     let connect: &ConnectRequest = &request;
     let handshake = Handshake::of(request.conn());
@@ -441,7 +452,7 @@ async fn admit_reserved(
             };
             let session = result?;
             if !matches!(decided, Admit::Accept(_)) {
-                admit_first_stream(session, entry, listener, options, charge).await;
+                admit_first_stream(session, entry, listener, options, (window, charge)).await;
                 return Ok(());
             }
             let admitted = listener.adapter().admission().and(entry.admitted());
@@ -449,7 +460,12 @@ async fn admit_reserved(
                 return Ok(());
             }
             let listener = listener.clone();
-            let carrier = Carrier::make(session.clone(), Some(charge), options, 0);
+            let carrier = Carrier::make(
+                session.clone(),
+                options,
+                window,
+                WindowCharge::Listener(charge),
+            );
             let service = parts::ConnectionService::start(|delivery| {
                 delivery.serve(WtStreams(session), carrier.inner, listener, admitted, None)
             });
@@ -477,7 +493,7 @@ async fn admit_first_stream(
     entry: Entry,
     listener: &Listener,
     options: &Options,
-    charge: MemoryCharge,
+    (window, charge): (u64, MemoryCharge),
 ) {
     let ended = session.ended();
     let closing = session.clone();
@@ -494,8 +510,12 @@ async fn admit_first_stream(
                 let stalled = session.clone();
                 let io = first
                     .prepare(WtSend(send), WtRecv(recv), move || {
-                        let carrier =
-                            Carrier::make(carrier_session.clone(), Some(charge), &options, 0);
+                        let carrier = Carrier::make(
+                            carrier_session.clone(),
+                            &options,
+                            window,
+                            WindowCharge::Listener(charge),
+                        );
                         (WtStreams(carrier_session), carrier.inner)
                     })
                     .with_connection(Arc::new(session))
@@ -605,15 +625,15 @@ struct Inner {
     tls: zmux::TlsState,
     /// The session's identity for zmux: this state's allocation.
     id: OnceLock<CarrierConnId>,
-    /// The receive window charged to the sessions its pipes carry, without
-    /// a listener (0 with one, which is charged instead).
-    own_charge: u64,
+    /// The connection's receive window, charged to its listener or to the
+    /// zmux sessions its pipes carry.
+    window: Arc<ReceiveWindow>,
     /// Streams of pipes the peer opened, without a listener (made pipes
     /// when taken, so that the queue holds no reference to this state).
     accepted: AcceptQueue<(Send, Recv)>,
-    _charge: Option<MemoryCharge>,
     /// The session's datagrams, the channels of its pipes.
     datagrams: Arc<Datagrams<WtDatagrams>>,
+    first: parts::FirstPrefix,
     close: parts::ConnectionClose,
 }
 
@@ -625,6 +645,19 @@ impl Drop for Inner {
             // The peer already received zmux's full CONNECTION_CLOSE.
             self.conn.close(u32::try_from(code).unwrap_or(0), b"");
         });
+    }
+}
+
+impl zmux::carrier::PoolConnection for Carrier {
+    fn is_closed(&self) -> bool {
+        self.inner.conn.is_ended()
+    }
+
+    async fn unavailable(&self) {
+        tokio::select! {
+            () = self.inner.conn.ended() => {}
+            () = self.inner.first.failed() => {}
+        }
     }
 }
 
@@ -641,7 +674,7 @@ impl Carrier {
     /// Returns `InvalidInput` if the actual receive window is missing or invalid.
     pub fn new(session: Session, options: &Options) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
-        let mut carrier = Self::start(session, None, options, None, window);
+        let mut carrier = Self::start(session, None, options, window, WindowCharge::Sessions);
         carrier.credential.clone_from(&options.credential);
         Ok(carrier)
     }
@@ -662,7 +695,13 @@ impl Carrier {
     ) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
         let charge = listener.adapter().reserve_memory(window)?;
-        let mut carrier = Self::start(session, Some(listener.clone()), options, Some(charge), 0);
+        let mut carrier = Self::start(
+            session,
+            Some(listener.clone()),
+            options,
+            window,
+            WindowCharge::Listener(charge),
+        );
         carrier.credential.clone_from(&options.credential);
         Ok(carrier)
     }
@@ -671,21 +710,22 @@ impl Carrier {
         conn: Session,
         listener: Option<Listener>,
         options: &Options,
-        charge: Option<MemoryCharge>,
-        own_charge: u64,
+        window: u64,
+        charge: WindowCharge,
     ) -> Self {
-        let carrier = Self::make(conn.clone(), charge, options, own_charge);
+        let carrier = Self::make(conn.clone(), options, window, charge);
         parts::start_receivers(WtStreams(conn), &carrier.inner, listener);
         carrier
     }
 
     /// The carrier with close responsibility and receivers still unassigned.
-    fn make(
-        conn: Session,
-        charge: Option<MemoryCharge>,
-        options: &Options,
-        own_charge: u64,
-    ) -> Self {
+    fn make(conn: Session, options: &Options, window: u64, charge: WindowCharge) -> Self {
+        // Other sessions may share a connection that is not this one's alone.
+        let window = if conn.is_dedicated() {
+            ReceiveWindow::new(&conn, &options.windows, window, charge)
+        } else {
+            ReceiveWindow::fixed(&conn, window, charge)
+        };
         // The HTTP/3 control and QPACK streams stay open beside the lanes.
         if conn.is_dedicated() {
             conn.set_max_concurrent_uni_streams(VarInt::from_u32(
@@ -696,10 +736,13 @@ impl Carrier {
             tls: Handshake::of(&conn).tls_state(b"h3"),
             conn: conn.clone(),
             id: OnceLock::new(),
-            own_charge,
+            window,
             accepted: AcceptQueue::default(),
-            _charge: charge,
-            datagrams: Datagrams::with(WtDatagrams(conn)),
+            datagrams: Datagrams::with(WtDatagrams {
+                session: conn,
+                max_udp_payload: options.windows.max_udp_payload,
+            }),
+            first: parts::FirstPrefix::default(),
             close: parts::ConnectionClose::default(),
         });
         let _ = inner.id.set(CarrierConnId::new(&inner));
@@ -744,10 +787,10 @@ impl Carrier {
             .resolve_credential(self.credential.as_ref())
             .map(|credential| credential.prefix(&Handshake::of(conn).carrier_info(conn)))
             .transpose()?;
+        let prefix = prefix.as_deref().unwrap_or_default();
+        let first = self.inner.first.begin().await?;
         let (mut send, recv) = conn.open_bi().await?;
-        if let Some(prefix) = prefix {
-            tokio::io::AsyncWriteExt::write_all(&mut send, &prefix).await?;
-        }
+        first.finish(tokio::io::AsyncWriteExt::write_all(&mut send, prefix).await)?;
         Ok(self
             .inner
             .pipe(Send::new(WtSend(send)), Recv::new(WtRecv(recv))))
@@ -791,16 +834,15 @@ impl Inner {
         let exporter = Arc::downgrade(self);
         let channel = self.datagrams.channel(recv.get_ref().0.id().into());
         let io = zmux_quinn::with_packet_counters(
-            parts::pipe(send, recv, self.clone()),
+            parts::pipe(send, recv, &self.window, self.clone()),
             self,
             |inner| &inner.conn,
         )
-        .with_carrier_transport(zmux::CarrierKind::WebTransport, self.id())
-        .with_connection_memory(self.own_charge)
         .with_datagram_channel(channel)
         .with_close_code(move |code| {
             closer.close.set_code(code.into_inner());
         });
+        let io = transport(io, self.id(), self.conn.physical());
         let tls = self.tls.clone();
         self.with_lanes(io)
             .with_terminated_tls(move || Some(tls.clone()))
@@ -817,17 +859,35 @@ impl Inner {
     }
 }
 
+// Lane admission belongs to this CONNECT session. Physical failures and
+// counters span every session on the same QUIC connection.
+fn transport(io: PipeIo, session: CarrierConnId, physical: CarrierConnId) -> PipeIo {
+    let io = io.with_carrier_transport(zmux::CarrierKind::WebTransport, session);
+    let mut sources = io.record_sources();
+    sources.send.connection = Some(physical.clone());
+    sources.receive.connection = Some(physical);
+    io.with_accounting_sources(sources)
+}
+
 /// A WebTransport session's datagrams, which start with the pipe's QUIC
 /// stream ID ([`Datagrams`]).
-struct WtDatagrams(Session);
+struct WtDatagrams {
+    session: Session,
+    max_udp_payload: u16,
+}
 
 impl DatagramConn for WtDatagrams {
-    fn max_datagram_size(&self) -> usize {
-        self.0.max_datagram_size()
+    fn datagram_limit(&self) -> Option<usize> {
+        let prefix = zmux::__private::varint::len(self.session.id() / 4);
+        Some(parts::quic_datagram_limit(&self.session, self.max_udp_payload).saturating_sub(prefix))
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
+        Some(self.session.max_datagram_size())
     }
 
     async fn send_datagram(&self, datagram: Bytes) -> io::Result<()> {
-        self.0
+        self.session
             .send_datagram_wait(datagram)
             .await
             .map_err(io::Error::other)
@@ -837,7 +897,7 @@ impl DatagramConn for WtDatagrams {
         &self,
         demux: ChannelDemux,
     ) -> impl Future<Output = ()> + std::marker::Send + 'static {
-        let session = self.0.clone();
+        let session = self.session.clone();
         async move {
             while let Ok(b) = session.read_datagram().await {
                 demux.deliver(b);
@@ -873,6 +933,10 @@ impl parts::StreamConn for WtStreams {
 impl parts::CarrierState<WtSend, WtRecv> for Inner {
     fn pipe(self: &Arc<Self>, send: Send, recv: Recv) -> PipeIo {
         Inner::pipe(self, send, recv)
+    }
+
+    fn window(&self) -> &Arc<ReceiveWindow> {
+        &self.window
     }
 
     fn conn_id(&self) -> CarrierConnId {

@@ -79,6 +79,16 @@ impl ClockDomain {
         })
     }
 
+    /// Non-owning identity for per-domain observation timestamps.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn identity(&self) -> Option<std::sync::Weak<dyn Send + Sync>> {
+        self.0
+            .as_ref()
+            .map(|domain| -> std::sync::Weak<dyn Send + Sync> {
+                Arc::downgrade(domain) as std::sync::Weak<dyn Send + Sync>
+            })
+    }
+
     fn source(&self) -> Option<&dyn MonotonicClock> {
         self.0.as_ref()?.source.as_deref()
     }

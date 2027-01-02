@@ -2,10 +2,11 @@ use crate::atomic::AtomicU64;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+use std::time::Instant;
 
 use tokio::sync::watch;
 
-use crate::driver::cache::Key;
+use crate::driver::cache::{AttemptStart, Key};
 
 use super::{ControllerBlock, ControllerError, ControllerLimits, lock};
 
@@ -20,9 +21,51 @@ struct State {
     openers: usize,
     cleanup: usize,
     closed: bool,
+    /// Overdue attempts that had half of their time, the longest first.
+    silent: Vec<Silent>,
+    /// The last one stopped for its permits.
+    yielding: Option<(Weak<()>, Instant)>,
     /// A fixture holds every grant (feature `test-hooks`).
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
     grants_held: bool,
+}
+
+/// An overdue attempt whose permits others may have.
+struct Silent {
+    attempt: AttemptStart,
+    permits: Weak<()>,
+    deadline: Instant,
+}
+
+/// The permits that an attempt takes of its domain.
+#[derive(Clone)]
+pub(in crate::driver) struct Work {
+    domain: Arc<Domain>,
+    /// Alive while the domain has not got all of them back.
+    permits: Weak<()>,
+}
+
+impl Work {
+    /// Offers the permits of `attempt`, which ends at `deadline`, to a
+    /// recovery or an open that lacks them.
+    pub(in crate::driver) fn offer(&self, attempt: AttemptStart, deadline: Instant) {
+        let mut state = lock(&self.domain.state);
+        if !attempt.in_progress() {
+            return;
+        }
+        state.silent.push(Silent {
+            attempt,
+            permits: self.permits.clone(),
+            deadline,
+        });
+        self.domain.changed.send_replace(());
+    }
+
+    /// The attempt ended.
+    pub(in crate::driver) fn withdraw(&self, attempt: &AttemptStart) {
+        let mut state = lock(&self.domain.state);
+        state.silent.retain(|silent| !silent.attempt.same(attempt));
+    }
 }
 
 pub(in crate::driver) struct Domain {
@@ -42,6 +85,8 @@ impl Domain {
                 openers: 0,
                 cleanup: 0,
                 closed: false,
+                silent: Vec::new(),
+                yielding: None,
                 #[cfg(all(feature = "test-hooks", feature = "tokio"))]
                 grants_held: false,
             }),
@@ -81,6 +126,7 @@ impl Domain {
         let mut state = lock(&self.state);
         state.closed = true;
         state.pending.clear();
+        state.silent.clear();
         self.changed.send_replace(());
     }
 
@@ -100,6 +146,26 @@ impl Domain {
             pending_owners: state.pending.len(),
             openers: state.openers,
             cleanup: state.cleanup,
+        }
+    }
+
+    /// Stops the overdue attempt that has waited the longest, so that its
+    /// permits go to a recovery or an open that lacks them. Each has had half
+    /// of its time: dials that only became slower than usual still succeed.
+    /// One is stopped at a time: the next only once the permits of the one
+    /// before are back, or its deadline has passed without.
+    pub(in crate::driver) fn stop_silent(&self, now: Instant) {
+        let mut state = lock(&self.state);
+        let yielding = state.yielding.as_ref();
+        if yielding.is_some_and(|(permits, end)| permits.strong_count() != 0 && now < *end) {
+            return;
+        }
+        while !state.silent.is_empty() {
+            let silent = state.silent.remove(0);
+            if silent.attempt.stop() {
+                state.yielding = Some((silent.permits, silent.deadline));
+                return;
+            }
         }
     }
 
@@ -236,6 +302,11 @@ impl Owner {
         self.domain.subscribe()
     }
 
+    /// See [`Domain::stop_silent`].
+    pub(in crate::driver) fn stop_silent(&self, now: Instant) {
+        self.domain.stop_silent(now);
+    }
+
     pub(in crate::driver) fn enqueue(&self) -> Result<(), ControllerError> {
         self.ensure_pending(&mut lock(&self.domain.state))
             .map(|_| ())
@@ -348,12 +419,13 @@ impl Owner {
             .cleanup
             .fetch_add(demand.cleanup, Ordering::Relaxed);
         self.domain.changed.send_replace(());
+        let all = Arc::new(());
+        let permit =
+            |opener, cleanup| Permit::new(&self.domain, &self.usage, Some(&all), opener, cleanup);
         Ok((
             Grant {
-                opener: demand
-                    .opener
-                    .then(|| Permit::new(&self.domain, &self.usage, true, 0)),
-                cleanup: Permit::new(&self.domain, &self.usage, false, demand.cleanup),
+                opener: demand.opener.then(|| permit(true, 0)),
+                cleanup: permit(false, demand.cleanup),
             },
             admitted,
         ))
@@ -442,6 +514,18 @@ pub(in crate::driver) struct Grant {
 }
 
 impl Grant {
+    pub(in crate::driver) fn work(&self) -> Work {
+        Work {
+            domain: self.cleanup.domain.clone(),
+            permits: self
+                .cleanup
+                .all
+                .as_ref()
+                .map(Arc::downgrade)
+                .unwrap_or_default(),
+        }
+    }
+
     pub(in crate::driver) fn reserve_opener<D: crate::driver::handle::Driver>(
         self,
         opener: crate::driver::capacity_change::CarrierOpenerFor<D::Carrier>,
@@ -458,6 +542,7 @@ impl Grant {
             .collect();
         let observed = slots.iter().map(Arc::downgrade).collect();
         let reserved = Mutex::new(Some((execution, slots)));
+        let until_return = opener.runs_until_return();
         let wrapped = crate::driver::capacity_change::CarrierOpenerFor::new(move |request| {
             let reserved = lock(&reserved).take().expect("one controller attempt");
             let opener = opener.clone();
@@ -471,20 +556,29 @@ impl Grant {
                 result
             }
         });
-        (wrapped, observed)
+        (wrapped.wrapping(until_return), observed)
     }
 }
 
 pub(in crate::driver) struct Permit {
     domain: Arc<Domain>,
     bill: Arc<Usage>,
+    /// Shared by the permits of one grant; gone before they are back.
+    all: Option<Arc<()>>,
     opener: bool,
     cleanup: usize,
 }
 
 impl Permit {
-    fn new(domain: &Arc<Domain>, bill: &Arc<Usage>, opener: bool, cleanup: usize) -> Self {
+    fn new(
+        domain: &Arc<Domain>,
+        bill: &Arc<Usage>,
+        all: Option<&Arc<()>>,
+        opener: bool,
+        cleanup: usize,
+    ) -> Self {
         Self {
+            all: all.cloned(),
             domain: domain.clone(),
             bill: bill.clone(),
             opener,
@@ -497,12 +591,19 @@ impl Permit {
             return None;
         }
         self.cleanup -= 1;
-        Some(Self::new(&self.domain, &self.bill, false, 1))
+        Some(Self::new(
+            &self.domain,
+            &self.bill,
+            self.all.as_ref(),
+            false,
+            1,
+        ))
     }
 }
 
 impl Drop for Permit {
     fn drop(&mut self) {
+        self.all = None;
         if self.opener || self.cleanup != 0 {
             self.domain.release(&self.bill, self.opener, self.cleanup);
         }

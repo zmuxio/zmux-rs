@@ -17,8 +17,9 @@ use crate::proto::record::{Framing, RecordReader};
 )]
 pub(crate) struct RecvLane {
     reader: Option<RecordReader>,
-    /// The driver holds bytes of an incomplete record (in-place receiving).
-    partial: bool,
+    /// The bytes of an incomplete record that the driver holds (in-place
+    /// receiving).
+    partial: u32,
     frames_in: u64,
     /// The record being received: ack-eliciting, carries an activity
     /// frame, carries `PIPE_PING`, carries an ack-eliciting frame other than
@@ -40,7 +41,7 @@ impl RecvLane {
     fn new(framing: Framing, max_record: u64, now: Instant) -> Self {
         Self {
             reader: Some(RecordReader::with_framing(max_record, framing)),
-            partial: false,
+            partial: 0,
             frames_in: 0,
             rec_eliciting: false,
             rec_activity: false,
@@ -61,7 +62,7 @@ impl RecvLane {
     /// The carrier ended at a record boundary, with no incomplete record
     /// held by the driver.
     fn at_clean_end(&self) -> bool {
-        !self.partial
+        self.partial == 0
             && self
                 .reader
                 .as_ref()
@@ -168,8 +169,12 @@ pub(crate) struct InPipe {
     acked_ms: u32,
     prompt: bool,
     last_record: Instant,
-    /// `G_p`: the longest interval between two complete records.
+    /// When the last bytes or carrier datagram arrived.
+    input_at: Instant,
+    /// `G_p`: the recent gap between complete records.
     gap: Duration,
+    gap_since: Instant,
+    gap_max: Duration,
     records: u64,
     opened_at: Instant,
     /// Duplicate stream bytes received on the pipe.
@@ -206,6 +211,7 @@ struct InLanes {
     /// When the last complete snapshot listed them, outside multipath (a
     /// multipath session keeps one time for every pipe).
     complete_at: Option<Instant>,
+    snapshot: super::super::ack::Snapshot,
 }
 
 impl std::ops::Deref for InLanes {
@@ -248,6 +254,8 @@ pub(crate) struct RecordEnd {
     pub(crate) immediate: bool,
     /// The pipe's first record carried a `PIPE_PING`.
     pub(crate) first_ping: bool,
+    /// The lane of an ack-eliciting record and the position after it.
+    pub(crate) eliciting: Option<(u64, u64)>,
 }
 
 impl InPipe {
@@ -265,7 +273,10 @@ impl InPipe {
             acked_ms: u32::MAX,
             prompt: false,
             last_record: now,
+            input_at: now,
             gap: Duration::ZERO,
+            gap_since: now,
+            gap_max: Duration::ZERO,
             records: 0,
             opened_at: now,
             dup_bytes: 0,
@@ -294,6 +305,7 @@ impl InPipe {
         self.zero.heap_bytes()
             + self.lanes.as_deref().map_or(0, |l| {
                 size_of::<InLanes>()
+                    + l.snapshot.heap_bytes()
                     + l.capacity() * size_of::<InLane>()
                     + l.iter().map(|x| x.recv.heap_bytes()).sum::<usize>()
             })
@@ -318,6 +330,7 @@ impl InPipe {
     pub(crate) fn restart(&mut self, now: Instant) {
         self.opened_at = now;
         self.last_record = now;
+        self.input_at = now;
         // Relative to the old time base: no acknowledgement yet on the new.
         self.acked_ms = u32::MAX;
     }
@@ -356,7 +369,7 @@ impl InPipe {
         self.last_record.max(self.opened_at)
     }
 
-    /// `G_p`: the longest interval between two complete records.
+    /// `G_p`: the recent gap between complete records.
     #[inline]
     pub(crate) fn gap(&self) -> Duration {
         self.gap
@@ -381,6 +394,11 @@ impl InPipe {
     #[inline]
     pub(crate) fn dup_bytes(&self) -> u64 {
         self.dup_bytes
+    }
+
+    /// Lane 0 ended, and the pipe waits for others.
+    pub(crate) fn zero_ended(&self) -> bool {
+        self.zero_ended
     }
 
     /// Duplicate stream bytes arrived on the pipe.
@@ -427,12 +445,15 @@ impl InPipe {
         1 + self.lanes.as_deref().map_or(0, |l| l.len() as u64)
     }
 
-    /// The positions of the lanes: number and position, lane 0 first.
-    pub(crate) fn lane_positions(&self) -> impl Iterator<Item = (u64, u64)> + '_ {
-        std::iter::once((0, self.zero.position)).chain(
+    /// The lanes still read, in order: number, whether its first record is
+    /// awaited, and position.
+    pub(crate) fn open_lanes(&self) -> impl Iterator<Item = (u64, bool, u64)> + '_ {
+        std::iter::once((0, self.zero.position == 0, self.zero.position)).chain(
             self.lanes
                 .iter()
-                .flat_map(|l| l.iter().map(|x| (x.number, x.recv.position))),
+                .flat_map(|l| l.iter())
+                .filter(|l| !matches!(l.state, LaneIn::Ended { .. }))
+                .map(|l| (l.number, l.state == LaneIn::First, l.recv.position)),
         )
     }
 
@@ -548,10 +569,27 @@ impl InPipe {
         false
     }
 
-    /// The driver holds bytes of an incomplete record of lane `li`
+    /// The driver holds `bytes` of an incomplete record of lane `li`
     /// (in-place receiving).
-    pub(crate) fn set_partial(&mut self, li: usize, partial: bool) {
-        self.recv_mut(li).partial = partial;
+    pub(crate) fn set_partial(&mut self, li: usize, bytes: usize) {
+        self.recv_mut(li).partial = u32::try_from(bytes).unwrap_or(u32::MAX);
+    }
+
+    /// Whether `len` bytes offered on lane `li` are more than the driver
+    /// held of it before.
+    pub(crate) fn brings_bytes(&mut self, li: usize, len: usize) -> bool {
+        u32::try_from(len).unwrap_or(u32::MAX) > self.recv_mut(li).partial
+    }
+
+    /// When the last bytes or carrier datagram arrived, or the pipe opened.
+    #[inline]
+    pub(crate) fn input_at(&self) -> Instant {
+        self.input_at
+    }
+
+    /// Bytes or a carrier datagram arrived.
+    pub(crate) fn input_arrived(&mut self, now: Instant) {
+        self.input_at = now;
     }
 
     /// Lane 0's carrier ended at a record boundary, after the first-record
@@ -585,8 +623,10 @@ impl InPipe {
     /// A record of `len` bytes ended on lane `li` of a pipe outside
     /// multipath: the position counts it; returns whether it was
     /// ack-eliciting and whether it carried an activity frame.
-    pub(crate) fn single_record(&mut self, li: usize, len: u64) -> (bool, bool) {
+    pub(crate) fn single_record(&mut self, li: usize, len: u64, now: Instant) -> (bool, bool) {
         self.lane_record(li);
+        self.records += 1;
+        self.last_record = now;
         let r = self.recv_mut(li);
         r.position += len;
         let (eliciting, activity, ..) = r.take_marks();
@@ -648,11 +688,16 @@ impl InPipe {
         self.records += 1;
         if self.records > 1 {
             let gap = now.saturating_duration_since(self.last_record);
-            self.gap = self.gap.max(gap);
+            self.gap_max = self.gap_max.max(gap);
+            if gap >= self.gap || now.saturating_duration_since(self.gap_since) >= self.gap {
+                self.gap = std::mem::take(&mut self.gap_max);
+                self.gap_since = now;
+            }
         }
         self.last_record = now;
         let r = self.recv_mut(li);
         r.position += len;
+        let position = r.position;
         let (eliciting, activity, ping, other) = r.take_marks();
         self.elicit_other |= eliciting && other;
         let threshold_reached = self.await_ack(li, len, eliciting, threshold, delay, now);
@@ -661,6 +706,7 @@ impl InPipe {
             ping,
             immediate: ping || threshold_reached,
             first_ping: ping && self.records == 1,
+            eliciting: eliciting.then(|| (self.lane_number(li), position)),
         }
     }
 
@@ -762,21 +808,22 @@ impl InPipe {
         })
     }
 
-    /// A complete snapshot outside multipath went out now.
-    pub(crate) fn complete_sent_at(&mut self, now: Instant) {
-        self.complete_sent();
-        if let Some(l) = self.lanes.as_deref_mut() {
-            l.complete_at = Some(now);
-        }
+    /// The snapshot being written outside multipath.
+    pub(in crate::proto::session) fn snapshot(&mut self) -> &mut super::super::ack::Snapshot {
+        &mut self.lanes.as_deref_mut().expect("multiple lanes").snapshot
     }
 
-    /// A complete snapshot listing the positions went out.
-    pub(crate) fn complete_sent(&mut self) {
-        self.zero.complete_reported = self.zero.position;
+    pub(crate) fn snapshot_pending(&self) -> bool {
+        self.lanes.as_deref().is_some_and(|l| l.snapshot.pending())
+    }
+
+    pub(crate) fn complete_entry(&mut self, e: &PipeAckEntry, now: Instant) {
+        if let Some(i) = self.lane_index(e.lane) {
+            let r = self.recv_mut(i);
+            r.complete_reported = r.complete_reported.max(e.position);
+        }
         if let Some(l) = self.lanes.as_deref_mut() {
-            for x in l.iter_mut() {
-                x.recv.complete_reported = x.recv.position;
-            }
+            l.complete_at = Some(now);
         }
     }
 

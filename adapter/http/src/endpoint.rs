@@ -106,7 +106,7 @@ impl Endpoint {
             if class == Some(crate::RequestClass::WebSocket)
                 && req.uri().path() == self.options.path
             {
-                return self.websocket(ws, req, peer).await;
+                return self.websocket(ws, req, peer, conn).await;
             }
             return route_request(&self.listener, req, peer, Some(conn), &self.options).await;
         }
@@ -119,8 +119,10 @@ impl Endpoint {
         ws: &zmux_websocket::Options,
         req: Request<Incoming>,
         peer: Option<SocketAddr>,
+        conn: CarrierConnId,
     ) -> Result<Response<PipeBody>, Unhandled<Incoming>> {
         use zmux_websocket::RequestUpgrade;
+        let h2 = req.version() == http::Version::HTTP_2;
         let peer = peer.unwrap_or(SocketAddr::from(([0, 0, 0, 0], 0)));
         let info = remote_info(|i| i);
         match zmux_websocket::accept_request(req, peer, info, &self.listener, ws).await {
@@ -131,6 +133,7 @@ impl Endpoint {
                 let l = self.listener.clone();
                 tokio::spawn(async move {
                     if let Some((io, hint)) = carrier.await {
+                        let io = if h2 { io.with_carrier_conn(conn) } else { io };
                         let _ = l.handle_pipe(io, hint).await;
                     }
                 });

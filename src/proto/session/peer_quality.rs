@@ -13,120 +13,92 @@ use super::output::Records;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 use super::pipes::CarrierCounters;
 use super::pipes::{Attachment, Attachments};
+use super::reading::{EvidenceKind, Reading, after, flow_life};
+use super::snapshot::{PipeLinks, limit_reading};
 use super::{
-    AckDelivery, CarrierConnId, CarrierSample, DeliveryLoad, OutState, SessionCore, State,
+    AckDelivery, CarrierConnId, CounterSample, DeliveryLoad, Loss, OutState, SendLimit,
+    SessionCore, State,
 };
 
 const BATCH_GAP: Duration = Duration::from_secs(1);
 const DEFAULT_QUEUE_WINDOW: Duration = Duration::from_secs(30);
 const DEFAULT_REPORT_AGE: Duration = Duration::from_secs(60);
 
-/// The origin of a directional quality observation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum QualitySource {
-    /// Measured by the local protocol.
-    Local,
-    /// Reported by the peer.
-    Peer,
+/// What a report says of one interval, placed on the local clock.
+#[derive(Debug, Clone, Copy)]
+struct Reported<T> {
+    /// The interval as the peer gave it, and its end here.
+    interval: Duration,
+    at: Instant,
+    /// When the report arrived.
+    received_at: Instant,
+    value: T,
 }
 
-/// A quality observation and its original validity interval.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct QualityObservation<T> {
-    /// Origin of the value.
-    pub source: QualitySource,
-    /// Monotonic time of the observation (end of the interval, for delivery).
-    pub at: Instant,
-    /// Exclusive expiration of the sample, when representable by the clock.
-    pub valid_until: Option<Instant>,
-    /// The observed value.
-    pub value: T,
-}
-
-/// Delivery on the receive direction as reported by the peer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct PeerDelivery {
-    /// Start of the reconstructed interval on the local clock.
-    pub start: Instant,
-    /// The interval the peer reported: the delivery windows it merged since
-    /// its previous report.
-    pub interval: Duration,
-    /// Delivered zmux bytes.
-    pub bytes: u64,
-    /// Delivered bytes per second over the interval.
-    pub bytes_per_second: u64,
-}
-
-/// Physical loss as reported by the peer, scoped to a carrier and batch: what
-/// the peer's counters gained between two of its samples. Its interval and its
-/// validity are independent of any delivery observation.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct PeerPhysicalLoss {
-    /// The existing physical carrier binding. `None` when the carrier's
-    /// identity is unknown: the loss is then of the observed pipe alone.
-    pub connection: Option<CarrierConnId>,
-    /// The batch containing the observation (shared by attachments of that carrier).
-    pub batch_sequence: u64,
-    /// Start of the reconstructed interval on the local clock.
-    pub start: Instant,
-    /// The time between the two samples.
-    pub interval: Duration,
-    /// Physical units sent.
-    pub sent: u64,
-    /// Physical units lost.
-    pub lost: u64,
-}
-
-impl PeerPhysicalLoss {
-    /// Fraction lost, unavailable when the peer reported zero sent units.
-    #[must_use]
-    pub fn rate(&self) -> Option<f64> {
-        (self.sent != 0).then(|| crate::util::f64_of(self.lost) / crate::util::f64_of(self.sent))
+impl<T> Reported<T> {
+    /// Reports are at least `BATCH_GAP` apart: until the one that covers the
+    /// next interval can be here, this is the latest. It stays evidence for
+    /// `window` after its interval.
+    fn reading<U>(&self, value: U, window: Duration, now: Instant) -> Reading<U> {
+        let life = BATCH_GAP.saturating_add(flow_life(self.interval));
+        let until = after(self.received_at, life);
+        Reading::new(value, self.at, until, self.interval, now)
+            .proving_until(after(self.at, window))
     }
 }
 
-/// Relative delay on an ordered inbound lane and its estimated downlink.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ReceiveQueueDelay {
-    /// Receiving lane on the attachment.
-    pub lane: u64,
-    /// Increase in relative one-way delay above the current window minimum.
-    pub delay: Duration,
-    /// Absolute estimate when protocol SRTT was available at the window minimum.
-    pub downlink: Option<Duration>,
-    pub(crate) generation: u64,
+/// Delivery on the receive direction.
+#[derive(Debug, Clone, Copy)]
+struct Delivery {
+    /// Delivered zmux bytes.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the report's contract is tested on it")
+    )]
+    bytes: u64,
+    bytes_per_second: u64,
+    load: DeliveryLoad,
 }
 
-/// Quality projected for an attachment's receive direction.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ReceiveQuality {
-    /// Latest locally measured protocol SRTT of the path.
-    pub rtt: Option<QualityObservation<Duration>>,
-    /// Queue delay by inbound lane.
-    pub queue_delay: Vec<QualityObservation<ReceiveQueueDelay>>,
-    /// Latest timed delivery observation.
-    pub delivery: Option<QualityObservation<PeerDelivery>>,
-    /// Load for the same interval, as classified by the peer.
-    pub load: Option<QualityObservation<DeliveryLoad>>,
-    /// The peer's loss on the carrier binding, with an interval and a
-    /// validity of its own.
-    pub physical_loss: Option<QualityObservation<PeerPhysicalLoss>>,
-    /// Cumulative accepted delivered bytes, including untimed observations.
-    pub accepted_delivered: u128,
-    /// The sequence of the last accepted report for this attachment.
-    pub last_accepted_batch_sequence: u64,
-    pub(crate) timing_generations: Vec<(u64, u64)>,
-    pub(crate) connection: Option<CarrierConnId>,
+/// What a physical carrier's counters gained between two of the peer's samples.
+#[derive(Debug, Clone, Copy)]
+struct CarrierGain {
+    /// The pipe the report named it by.
+    pipe: u64,
+    sent: u64,
+    lost: u64,
+}
+
+/// Relative delay on an ordered inbound lane and its estimated downlink.
+#[derive(Debug, Clone, Copy)]
+struct QueueDelay {
+    at: Instant,
+    valid_until: Instant,
+    /// Increase in relative one-way delay above the current window minimum.
+    delay: Duration,
+    /// Absolute estimate when protocol SRTT was available at the window minimum.
+    downlink: Option<Duration>,
+    /// Delays of another one are not comparable.
+    generation: u64,
+}
+
+/// What only the peer, or only its clock, can tell of an inbound pipe.
+#[derive(Debug, Default)]
+pub(super) struct PeerReadings {
+    pub(super) extra_delay: Reading<Duration>,
+    pub(super) loss: Reading<Loss>,
+    pub(super) limit: Reading<SendLimit>,
+    pub(super) throughput: Reading<u64>,
 }
 
 /// Session receive-quality counters.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PeerQualityStats {
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct PeerQualityStats {
     /// Discarded without processing: entries whose cumulative delivered
     /// bytes exceeded the permitted bound, and reports the sender may not
     /// send where they arrived (a second one in a record, one in the first
     /// record of an attachment or lane, one in early data).
-    pub discards: u64,
+    pub(super) discards: u64,
 }
 
 /// The ACK Time and the report of one received record, applied once the
@@ -208,6 +180,11 @@ pub(super) struct PeerQuality {
 }
 
 impl PeerQuality {
+    /// Entries and reports discarded without processing.
+    pub(super) fn discards(&self) -> u64 {
+        self.stats.discards
+    }
+
     pub(super) fn heap_bytes(&self) -> usize {
         size_of::<Self>()
             + self.sent.len() * size_of::<(u64, Unreported)>()
@@ -367,7 +344,7 @@ impl AckDelivery {
 struct Received {
     accepted: u128,
     sequence: u64,
-    delivery: Option<(QualityObservation<PeerDelivery>, DeliveryLoad)>,
+    delivery: Option<Reported<Delivery>>,
     lanes: BTreeMap<u64, Timeline>,
 }
 
@@ -403,7 +380,7 @@ impl LossScope {
 struct ReceivedLoss {
     scope: LossScope,
     sequence: u64,
-    latest: Option<QualityObservation<PeerPhysicalLoss>>,
+    latest: Option<Reported<CarrierGain>>,
 }
 
 /// The loss of one physical carrier that no report carried yet.
@@ -411,14 +388,14 @@ struct ReceivedLoss {
 struct UnreportedLoss {
     /// The sample the last report ended at, or the first one since the
     /// carrier was attached.
-    from: Option<CarrierSample>,
+    from: Option<CounterSample>,
     /// What the counters gained from there to a later sample.
     due: Option<LossSpan>,
 }
 
 #[derive(Debug)]
 struct LossSpan {
-    to: CarrierSample,
+    to: CounterSample,
     /// Microseconds between the two samples.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     interval: u64,
@@ -432,24 +409,27 @@ impl UnreportedLoss {
     /// Counts up to `next`, the carrier's latest sample. Only a sample that
     /// does not compare with the start moves it.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    fn extend(&mut self, next: CarrierSample) {
+    fn extend(&mut self, next: CounterSample) {
         self.due = None;
         let Some(from) = &self.from else {
             self.from = Some(next);
             return;
         };
-        let interval = next.sampled_at.saturating_duration_since(from.sampled_at);
-        if interval.is_zero() {
+        // A QUIC loss retraction with no new sends preserves sampled_at.
+        // Compare counters even then, so it corrects the next baseline.
+        let Some(interval) = next.sampled_at.checked_duration_since(from.sampled_at) else {
             return;
-        }
+        };
         let same_counters = from.source == next.source && from.generation == next.generation;
         let gained = from
             .counts
             .zip(next.counts)
-            .map(|(from, to)| (from.pair(), to.pair()))
-            .filter(|((from, ..), (to, ..))| same_counters && from == to)
-            .and_then(|((_, from_sent, from_lost), (_, sent, lost))| {
-                Some((sent.checked_sub(from_sent)?, lost.checked_sub(from_lost)?))
+            .filter(|(from, to)| same_counters && from.unit == to.unit)
+            .and_then(|(from, to)| {
+                Some((
+                    to.sent.checked_sub(from.sent)?,
+                    to.lost.checked_sub(from.lost)?,
+                ))
             })
             .filter(|(sent, _)| *sent <= varint::MAX);
         let Some((sent, lost)) = gained else {
@@ -496,13 +476,30 @@ struct Timeline {
 struct Timing {
     at: Instant,
     peer_stamp: u64,
-    offset: i128,
     rtt: Option<Duration>,
+}
+
+impl Timing {
+    // Compare intervals on each clock, independent of either clock's origin.
+    fn delay_since(self, prior: Self) -> Duration {
+        self.at
+            .saturating_duration_since(prior.at)
+            .saturating_sub(Duration::from_micros(self.peer_stamp - prior.peer_stamp))
+    }
 }
 
 const TIMING_COST: usize = size_of::<(Timing, Option<Reservation>, [usize; 2])>();
 
 impl Timeline {
+    /// Delays from now on are not comparable with the former ones.
+    fn restart(&mut self) {
+        self.minima.clear();
+        self.omitted = None;
+        self.previous = None;
+        self.newest = None;
+        self.generation += 1;
+    }
+
     fn expire(&mut self, now: Instant, window: Duration) {
         while self
             .minima
@@ -513,10 +510,17 @@ impl Timeline {
         }
     }
 
-    fn push(&mut self, sample: Timing, window: Duration, ledger: Option<&std::sync::Arc<Ledger>>) {
+    /// Takes a timed acknowledgement. Whether it compares with the last one.
+    fn push(
+        &mut self,
+        sample: Timing,
+        window: Duration,
+        ledger: Option<&std::sync::Arc<Ledger>>,
+    ) -> bool {
+        let mut compares = false;
         if let Some(last) = self.newest {
             if sample.peer_stamp == last.peer_stamp {
-                return;
+                return false;
             }
             let gap = sample.at.saturating_duration_since(last.at);
             let base = BATCH_GAP.max(sample.rtt.unwrap_or_default().saturating_mul(4));
@@ -525,21 +529,19 @@ impl Timeline {
             if sample.peer_stamp < last.peer_stamp
                 || u128::from(sample.peer_stamp - last.peer_stamp) * 1000 > gap_ns + allowance
             {
-                self.minima.clear();
-                self.omitted = None;
-                self.previous = None;
-                self.generation += 1;
+                self.restart();
             } else {
+                compares = true;
                 self.previous = Some(last.at);
                 self.expire(sample.at, window);
                 while self
                     .minima
                     .back()
-                    .is_some_and(|(x, _)| x.offset >= sample.offset)
+                    .is_some_and(|(x, _)| sample.delay_since(*x).is_zero())
                 {
                     self.minima.pop_back();
                 }
-                if gap < window && last.offset < sample.offset {
+                if gap < window && !sample.delay_since(last).is_zero() {
                     let grant = ledger.and_then(|d| d.reserve_observation(TIMING_COST as u64));
                     if ledger.is_some() && grant.is_none() {
                         // ACK processing continues. A suffix cannot authorize
@@ -553,14 +555,10 @@ impl Timeline {
             }
         }
         self.newest = Some(sample);
+        compares
     }
 
-    fn projection(
-        &self,
-        lane: u64,
-        now: Instant,
-        window: Duration,
-    ) -> Option<QualityObservation<ReceiveQueueDelay>> {
+    fn projection(&self, now: Instant, window: Duration) -> Option<QueueDelay> {
         let newest = self.newest?;
         let previous = self
             .previous
@@ -576,21 +574,13 @@ impl Timeline {
             .iter()
             .find(|(x, _)| now.duration_since(x.at) < window)
             .map_or(newest, |(x, _)| *x);
-        let nanos = u128::try_from(newest.offset - minimum.offset).ok()?;
-        let delay = Duration::new(
-            u64::try_from(nanos / 1_000_000_000).ok()?,
-            u32::try_from(nanos % 1_000_000_000).expect("nanoseconds within one second"),
-        );
-        Some(QualityObservation {
-            source: QualitySource::Local,
+        let delay = newest.delay_since(minimum);
+        Some(QueueDelay {
             at: newest.at,
-            valid_until: previous.min(minimum.at).checked_add(window),
-            value: ReceiveQueueDelay {
-                lane,
-                delay,
-                downlink: minimum.rtt.map(|srtt| (srtt / 2).saturating_add(delay)),
-                generation: self.generation,
-            },
+            valid_until: after(previous.min(minimum.at), window),
+            delay,
+            downlink: minimum.rtt.map(|srtt| (srtt / 2).saturating_add(delay)),
+            generation: self.generation,
         })
     }
 }
@@ -629,7 +619,8 @@ impl SessionCore {
                 !attachment.held()
                     && attachment.out().is_some_and(|out| {
                         out.records() != 0
-                            && (out.state() == OutState::Active || self.is_control_pipe(pipe))
+                            && (out.state() == OutState::Active && !out.awaiting_proof()
+                                || self.is_control_pipe(pipe))
                     })
             })
     }
@@ -642,7 +633,7 @@ impl SessionCore {
         }
     }
 
-    fn measured_receive_rtt(&self, id: u64) -> Option<(Instant, Duration)> {
+    fn measured_receive_rtt(&self, id: u64) -> Option<Duration> {
         let attachment = self.att(id)?;
         let shared = attachment.physical_connection();
         let out = attachment
@@ -657,22 +648,7 @@ impl SessionCore {
                     .filter(|out| out.est().sampled)
                     .max_by_key(|out| out.est().last_sample)
             })?;
-        Some((out.est().last_sample?, out.est().srtt))
-    }
-
-    fn receive_protocol_rtt(&self, id: u64, now: Instant) -> Option<QualityObservation<Duration>> {
-        let (at, rtt) = self.measured_receive_rtt(id)?;
-        let age = self
-            .config
-            .scheduling
-            .rtt_evidence_validity
-            .unwrap_or(super::estimator::RTT_EVIDENCE_WINDOW);
-        (now.saturating_duration_since(at) < age).then(|| QualityObservation {
-            source: QualitySource::Local,
-            at,
-            valid_until: at.checked_add(age),
-            value: rtt,
-        })
+        Some(out.est().srtt)
     }
 
     pub(super) fn timing_deadline(&self) -> Option<Instant> {
@@ -713,16 +689,14 @@ impl SessionCore {
             return;
         };
         let lane = inp.lane_number(self.rx_lane);
-        let rtt = self.measured_receive_rtt(id).map(|(_, rtt)| rtt);
+        let rtt = self.measured_receive_rtt(id);
         let window = self.queue_delay_window();
         if let Some(peer_stamp) = record.ack_time
             && self.state < State::Closing
         {
             let ledger = self.write_domain().cloned();
-            let offset = i128::try_from(now.saturating_duration_since(self.clock_epoch).as_nanos())
-                .expect("Duration fits i128")
-                - i128::from(peer_stamp) * 1000;
-            self.peer_quality
+            let compares = self
+                .peer_quality
                 .get_or_insert_default()
                 .received
                 .entry(id)
@@ -734,12 +708,14 @@ impl SessionCore {
                     Timing {
                         at: now,
                         peer_stamp,
-                        offset,
                         rtt,
                     },
                     window,
                     ledger.as_ref(),
                 );
+            if compares {
+                self.quality_measured(id, now);
+            }
         }
         let Some(report) = record.report else {
             return;
@@ -750,7 +726,7 @@ impl SessionCore {
             .peer_quality
             .as_deref()
             .and_then(|state| state.received.get(&id)?.lanes.get(&lane))
-            .and_then(|timeline| timeline.projection(lane, now, window)?.value.downlink)
+            .and_then(|timeline| timeline.projection(now, window)?.downlink)
             .or(rtt.map(|rtt| rtt / 2));
         let max_age = self
             .config
@@ -782,24 +758,25 @@ impl SessionCore {
             }
             received.accepted = accepted;
             received.sequence = sequence;
-            received.delivery = placed(entry.report_delay, entry.interval).map(|(start, at)| {
+            received.delivery = placed(entry.report_delay, entry.interval).map(|at| {
                 let bytes_per_second = u64::try_from(
                     u128::from(entry.delivered) * 1_000_000 / u128::from(entry.interval),
                 )
                 .unwrap_or(u64::MAX);
-                let delivery = QualityObservation {
-                    source: QualitySource::Peer,
+                Reported {
+                    interval: Duration::from_micros(entry.interval),
                     at,
-                    valid_until: at.checked_add(max_age),
-                    value: PeerDelivery {
-                        start,
-                        interval: Duration::from_micros(entry.interval),
+                    received_at: now,
+                    value: Delivery {
                         bytes: entry.delivered,
                         bytes_per_second,
+                        load: DeliveryLoad::peer(entry.load),
                     },
-                };
-                (delivery, DeliveryLoad::peer(entry.load))
+                }
             });
+            if received.delivery.is_some() {
+                self.quality_measured(entry.pipe_id, now);
+            }
         }
         for loss in report.losses {
             let Some(attachment) = self.reported_attachment(loss.pipe_id) else {
@@ -809,7 +786,6 @@ impl SessionCore {
                 continue;
             }
             let scope = LossScope::of(attachment);
-            let connection = attachment.physical_connection().cloned();
             let received = self
                 .peer_quality
                 .get_or_insert_default()
@@ -818,20 +794,18 @@ impl SessionCore {
                 continue;
             }
             received.sequence = sequence;
-            if let Some((start, at)) = placed(loss.delay, loss.interval) {
-                received.latest = Some(QualityObservation {
-                    source: QualitySource::Peer,
+            if let Some(at) = placed(loss.delay, loss.interval) {
+                received.latest = Some(Reported {
+                    interval: Duration::from_micros(loss.interval),
                     at,
-                    valid_until: at.checked_add(max_age),
-                    value: PeerPhysicalLoss {
-                        connection,
-                        batch_sequence: sequence,
-                        start,
-                        interval: Duration::from_micros(loss.interval),
+                    received_at: now,
+                    value: CarrierGain {
+                        pipe: loss.pipe_id,
                         sent: loss.sent,
                         lost: loss.lost,
                     },
                 });
+                self.quality_measured(loss.pipe_id, now);
             }
         }
     }
@@ -843,47 +817,69 @@ impl SessionCore {
             .filter(|attachment| !attachment.unattached() && attachment.inp().is_some())
     }
 
-    pub(super) fn receive_quality(&self, attachment: &Attachment, now: Instant) -> ReceiveQuality {
-        let id = attachment.id();
-        let mut view = ReceiveQuality {
-            rtt: self.receive_protocol_rtt(id, now),
-            connection: attachment.physical_connection().cloned(),
-            ..Default::default()
-        };
+    pub(super) fn peer_readings(
+        &self,
+        attachment: &Attachment,
+        now: Instant,
+        links: &PipeLinks<'_>,
+    ) -> PeerReadings {
+        let mut view = PeerReadings::default();
         let Some(state) = self.peer_quality.as_deref() else {
             return view;
         };
-        if let Some(received) = state.received.get(&id) {
-            view.accepted_delivered = received.accepted;
-            view.last_accepted_batch_sequence = received.sequence;
-            for (&lane, timing) in &received.lanes {
-                view.timing_generations.push((lane, timing.generation));
-                if let Some(sample) = timing.projection(lane, now, self.queue_delay_window()) {
-                    view.queue_delay.push(sample);
-                }
+        if let Some(received) = state.received.get(&attachment.id()) {
+            let window = self.queue_delay_window();
+            let newest = received
+                .lanes
+                .iter()
+                .filter_map(|(&lane, timing)| Some((lane, timing.projection(now, window)?)))
+                .max_by_key(|(_, sample)| sample.at);
+            if let Some((lane, x)) = newest {
+                view.extra_delay = Reading::new(x.delay, x.at, x.valid_until, Duration::ZERO, now);
+                let kind = EvidenceKind::ExtraDelay;
+                view.extra_delay
+                    .bind(links.receive, kind, x.generation, lane);
             }
-            if let Some((delivery, load)) = received
-                .delivery
-                .as_ref()
-                .filter(|(delivery, _)| current(delivery, now))
-            {
-                view.delivery = Some(delivery.clone());
-                view.load = Some(QualityObservation {
-                    source: QualitySource::Peer,
-                    at: delivery.at,
-                    valid_until: delivery.valid_until,
-                    value: *load,
-                });
+            if let Some(d) = &received.delivery {
+                view.throughput = d
+                    .reading(d.value.bytes_per_second, links.window, now)
+                    .rate();
+                view.limit = limit_reading(&view.throughput, d.value.load);
+                let version = received.sequence;
+                view.throughput
+                    .bind(links.receive, EvidenceKind::PeerThroughput, version, 0);
+                view.limit
+                    .bind(links.receive, EvidenceKind::Limit, version, 0);
             }
         }
-        view.physical_loss = state
+        let loss = state
             .received_losses
             .iter()
             .find(|loss| loss.scope.covers(attachment))
             .and_then(|loss| loss.latest.as_ref())
-            .filter(|loss| current(loss, now))
-            .cloned();
+            .filter(|loss| loss.value.sent != 0);
+        if let Some(loss) = loss {
+            let CarrierGain { pipe, sent, lost } = loss.value;
+            let value = Loss {
+                sent,
+                lost,
+                unit: None,
+                carrier_id: attachment.carrier_id().cloned(),
+            };
+            view.loss = loss.reading(value, links.window, now);
+            view.loss.bind(links.receive, EvidenceKind::Loss, 0, pipe);
+        }
         view
+    }
+
+    /// Whether the delay of `lane` is still counted from where it was in
+    /// `generation`.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn lane_timing_stands(&self, pipe: u64, lane: u64, generation: u64) -> bool {
+        self.peer_quality
+            .as_deref()
+            .and_then(|state| state.received.get(&pipe)?.lanes.get(&lane))
+            .is_some_and(|timing| timing.generation == generation)
     }
 
     /// Pipe `id`, so far of an unknown carrier, turned out to be on
@@ -898,14 +894,38 @@ impl SessionCore {
         let Some(at) = state.received_losses.iter().position(|l| l.scope == own) else {
             return;
         };
-        let mut own = state.received_losses.swap_remove(at);
+        let own = state.received_losses.swap_remove(at);
         let carrier = state.received_loss(LossScope::Carrier(connection.clone()));
         if own.sequence > carrier.sequence {
             carrier.sequence = own.sequence;
-            if let Some(loss) = &mut own.latest {
-                loss.value.connection = Some(connection.clone());
+            if own.latest.is_some() {
                 carrier.latest = own.latest;
             }
+        }
+    }
+
+    /// Pipe `id` continues on another path.
+    pub(super) fn peer_quality_path_changed(&mut self, id: u64) {
+        let (Some(state), Some(attachment)) = (self.peer_quality.as_deref_mut(), self.atts.get(id))
+        else {
+            return;
+        };
+        if let Some(received) = state.received.get_mut(&id) {
+            received.delivery = None;
+            received.lanes.values_mut().for_each(Timeline::restart);
+        }
+        for loss in &mut state.received_losses {
+            if loss.scope.covers(attachment) {
+                loss.latest = None;
+            }
+        }
+        // The next report starts at the carrier's latest sample.
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(counters) = self.atts.get_mut(id).and_then(Attachment::counters_mut) {
+            if let Some(loss) = state.unreported_losses.get_mut(&counters.carrier) {
+                *loss = UnreportedLoss::default();
+            }
+            counters.examined = None;
         }
     }
 
@@ -942,30 +962,29 @@ impl SessionCore {
             .add(sample, chained);
     }
 
-    /// Gives pipe `id` the counter samples of the physical carrier it sends
-    /// on, for the loss in this session's reports. The loss counts from the
-    /// sample present now, else from the first one to complete.
+    /// Gives pipe `id` the counter samples of its physical carrier, for its
+    /// loss and, if the pipe sends, for the loss in this session's reports.
+    /// The loss counts from the sample present now, else from the first one to
+    /// complete.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn set_pipe_counters(
         &mut self,
         id: super::PipeId,
         cache: &std::sync::Arc<crate::driver::carrier_stats::Cache>,
     ) {
-        if !self.config.scheduling.peer_quality {
-            return;
-        }
         let now = self.now;
-        let (Some(attachment), Some(carrier)) = (
-            self.att_mut(id.0).filter(|a| a.out().is_some()),
-            cache.identity(),
-        ) else {
+        let (Some(attachment), Some(carrier)) = (self.att_mut(id.0), cache.identity()) else {
             return;
         };
         attachment.set_counters(CarrierCounters {
             cache: std::sync::Arc::downgrade(cache),
             carrier,
             examined: None,
+            noticed: 0,
             sample_due: now,
+            turn: None,
+            turned: None,
+            open: false,
         });
         self.request_sample(id.0, now);
     }
@@ -990,19 +1009,90 @@ impl SessionCore {
     #[expect(clippy::unused_self, reason = "only a driver has carriers to sample")]
     pub(super) const fn sample_carrier(&self, _id: u64, _now: Instant) {}
 
-    /// Counts the loss up to the latest sample and asks for a newer one. The
-    /// cache bounds how often it queries the carrier and does so in the
-    /// background, so the session does not wait.
+    /// Takes note of the latest sample and asks for a newer one. The cache
+    /// bounds how often it queries the carrier and does so in the background,
+    /// so the session does not wait.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     fn request_sample(&mut self, id: u64, now: Instant) {
-        let Some(counters) = self.atts.get_mut(id).and_then(Attachment::counters_mut) else {
+        let reports = self.config.scheduling.peer_quality;
+        let Some(attachment) = self.atts.get_mut(id) else {
             return;
         };
-        let state = self.peer_quality.get_or_insert_default();
-        counters.sample_due = now
-            + counters
-                .examine(&mut state.unreported_losses)
-                .map_or(BATCH_GAP, |cache| cache.refresh(now));
+        let sends = attachment.out().is_some();
+        let Some(counters) = attachment.counters_mut() else {
+            return;
+        };
+        let cache = if reports && sends {
+            let state = self.peer_quality.get_or_insert_default();
+            counters.examine(&mut state.unreported_losses)
+        } else {
+            counters.cache.upgrade()
+        };
+        let Some(cache) = cache else {
+            counters.sample_due = now + BATCH_GAP;
+            return;
+        };
+        let publications = cache.publications();
+        let news = std::mem::replace(&mut counters.noticed, publications) != publications;
+        counters.sample_due = now + cache.refresh();
+        if news && sends && cache.has_loss() {
+            self.loss_measured(super::PipeId(id), now);
+        }
+    }
+
+    /// A traffic frame passed on pipe `id`: its carrier is sampled while there
+    /// is traffic, and once more when it has stopped. Whoever reads statistics
+    /// starts nothing.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn sample_with_traffic(&mut self, id: u64, now: Instant) {
+        let due = match self.atts.get_mut(id).and_then(Attachment::counters_mut) {
+            Some(counters) if counters.turn.is_none() => counters.sample_due,
+            _ => return,
+        };
+        if now >= due {
+            self.request_sample(id, now);
+        }
+        if let Some(counters) = self.atts.get_mut(id).and_then(Attachment::counters_mut) {
+            let due = counters.sample_due;
+            counters.turn = Some(due);
+            self.sampling = Some(self.sampling.map_or(due, |at| at.min(due)));
+        }
+    }
+
+    /// When a pipe with traffic samples its carrier next.
+    pub(super) fn sampling_deadline(&self) -> Option<Instant> {
+        self.sampling.filter(|_| self.state < State::Closing)
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn sampling_timeout(&mut self, now: Instant) {
+        if self.sampling_deadline().is_none_or(|at| now < at) {
+            return;
+        }
+        let mut next = None::<Instant>;
+        for i in 0..self.atts.len() {
+            let a = self.atts.at(i);
+            let (id, traffic) = (a.id(), a.traffic_at());
+            let under_way = a.out().is_some_and(|o| o.in_flight() != 0);
+            let Some(turn) = a.counters().and_then(|counters| counters.turn) else {
+                continue;
+            };
+            if now >= turn {
+                self.request_sample(id, now);
+                let counters = self.atts.at_mut(i).counters_mut().expect("sampled");
+                let carried = traffic.is_some_and(|at| counters.turned.is_none_or(|was| at >= was));
+                let was_open = std::mem::replace(&mut counters.open, under_way);
+                counters.turned = Some(now);
+                counters.turn = (carried || under_way || was_open).then_some(counters.sample_due);
+            }
+            let turn = self
+                .atts
+                .at(i)
+                .counters()
+                .and_then(|counters| counters.turn);
+            next = next.into_iter().chain(turn).min();
+        }
+        self.sampling = next;
     }
 
     /// Offers the pending observations to the records of the batch, when
@@ -1037,12 +1127,7 @@ impl SessionCore {
             })
             .unwrap_or_default();
         state.due_deliveries(now, &mut entries);
-        due_losses(
-            &mut self.atts,
-            &mut state.unreported_losses,
-            now,
-            &mut losses,
-        );
+        due_losses(&mut self.atts, &mut state.unreported_losses, &mut losses);
         if entries.is_empty() && losses.is_empty() {
             return;
         }
@@ -1175,20 +1260,23 @@ impl CarrierCounters {
 fn due_losses(
     atts: &mut Attachments,
     unreported: &mut HashMap<CarrierConnId, UnreportedLoss>,
-    now: Instant,
     losses: &mut Vec<PipeQualityLoss>,
 ) {
-    for counters in atts.iter_mut().filter_map(Attachment::counters_mut) {
+    let sending = atts.iter_mut().filter(|a| a.out().is_some());
+    for counters in sending.filter_map(Attachment::counters_mut) {
         counters.examine(unreported);
     }
     losses.clear();
     losses.extend(unreported.iter().filter_map(|(carrier, loss)| {
         let span = loss.due.as_ref()?;
-        let pipe_id = atts
+        let pipe = atts
             .iter()
-            .find(|a| sampled_carrier(a) == Some(carrier) && a.reportable())?
-            .id();
-        let delay = micros(now.saturating_duration_since(span.to.sampled_at));
+            .find(|a| a.out().is_some() && sampled_carrier(a) == Some(carrier) && a.reportable())?;
+        let pipe_id = pipe.id();
+        // Counter timestamps belong to the sampler, even when a session
+        // using this connection runs on a different monotonic clock.
+        let cache = pipe.counters()?.cache.upgrade()?;
+        let delay = micros(cache.age(span.to.sampled_at));
         (delay <= varint::MAX).then_some(PipeQualityLoss {
             pipe_id,
             interval: span.interval,
@@ -1204,13 +1292,12 @@ fn due_losses(
 const fn due_losses(
     _: &mut Attachments,
     _: &mut HashMap<CarrierConnId, UnreportedLoss>,
-    _: Instant,
     _: &mut Vec<PipeQualityLoss>,
 ) {
 }
 
 /// Places an interval that ended `delay` before a record was sent on the local
-/// clock: its start and its end, unless it ended `max_age` ago or longer. Both
+/// clock: its end, unless it ended `max_age` ago or longer. Both
 /// lengths are in microseconds.
 fn place(
     now: Instant,
@@ -1218,17 +1305,14 @@ fn place(
     delay: u64,
     interval: u64,
     max_age: Duration,
-) -> Option<(Instant, Instant)> {
+) -> Option<Instant> {
     let age = Duration::from_micros(delay).saturating_add(downlink);
     if age >= max_age {
         return None;
     }
     let end = now.checked_sub(age)?;
-    Some((end.checked_sub(Duration::from_micros(interval))?, end))
-}
-
-fn current<T>(sample: &QualityObservation<T>, now: Instant) -> bool {
-    sample.valid_until.is_none_or(|until| now < until)
+    end.checked_sub(Duration::from_micros(interval))?;
+    Some(end)
 }
 
 fn micros(duration: Duration) -> u64 {

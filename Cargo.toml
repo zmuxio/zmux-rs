@@ -1,8 +1,8 @@
 [package]
 name = "zmux"
-version = "1.4.15"
+version = "1.5.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 license = "Apache-2.0"
 description = "QMux-compatible multiplexing of streams and datagrams over one or many reliable byte pipes"
 repository = "https://github.com/zmuxio/zmux-rs"
@@ -45,9 +45,9 @@ resolver = "3"
 [features]
 default = ["tokio"]
 # The tokio driver: `Session`, `SendStream`, `RecvStream` at the crate root.
-tokio = ["dep:tokio", "tokio/rt", "tokio/net", "tokio/io-util", "tokio/time", "dep:libc", "dep:atomic-waker", "dep:serde", "dep:serde_json", "dep:time"]
+tokio = ["dep:futures-util", "dep:tokio", "tokio/rt", "tokio/net", "tokio/io-util", "tokio/time", "dep:libc", "dep:atomic-waker", "dep:serde", "dep:serde_json", "dep:time"]
 # The std driver: `zmux::blocking`.
-blocking = ["dep:libc", "dep:tokio", "dep:serde", "dep:serde_json", "dep:time"]
+blocking = ["dep:futures-util", "tokio/rt", "tokio/net", "tokio/time", "dep:libc", "dep:tokio", "dep:serde", "dep:serde_json", "dep:time"]
 # Suite 2 of Join and the ChaCha20-Poly1305 of the secure carrier's records.
 seal-chacha = ["dep:chacha20poly1305"]
 # Deterministic values for the conformance trace runner (the trace
@@ -61,6 +61,7 @@ chacha20poly1305 = { version = "0.11", default-features = false, features = ["al
 # The tokio driver's single-waker slots (a pipe's read waker, a maintainer's stop).
 atomic-waker = { version = "1.1.2", optional = true }
 bytes = "1.12.2"
+futures-util = { version = "0.3.34", optional = true, default-features = false, features = ["std"] }
 getrandom = "0.4.4"
 hmac = { version = "0.13", features = ["zeroize"] }
 # The ML-KEM-768 of Group 2 (Join and session epochs) and of the Establish Profiles.
@@ -82,6 +83,7 @@ libc = { version = "0.2.192", optional = true }
 portable-atomic = { version = "1", default-features = false, features = ["fallback"] }
 
 [dev-dependencies]
+socket2 = { version = "0.6", features = ["all"] }
 criterion = { version = "0.8.2", default-features = false, features = ["cargo_bench_support"] }
 proptest = { version = "1.12.0", default-features = false, features = ["std"] }
 serde = { version = "1.0.230", features = ["derive"] }
@@ -186,6 +188,10 @@ required-features = ["tokio"]
 [[test]]
 name = "attempt_cause"
 required-features = ["tokio"]
+
+[[test]]
+name = "blocking_admission"
+required-features = ["blocking"]
 
 [[test]]
 name = "blocking_carriers"
@@ -304,10 +310,6 @@ name = "fault_relay"
 required-features = ["tokio"]
 
 [[test]]
-name = "first_rtt"
-required-features = ["tokio"]
-
-[[test]]
 name = "footprint"
 required-features = ["tokio"]
 
@@ -412,6 +414,10 @@ name = "mp_slowpath"
 required-features = ["tokio"]
 
 [[test]]
+name = "datagram_flows"
+required-features = ["tokio"]
+
+[[test]]
 name = "next_batch"
 required-features = ["tokio"]
 
@@ -425,6 +431,10 @@ required-features = ["tokio"]
 
 [[test]]
 name = "pending_outage"
+required-features = ["tokio"]
+
+[[test]]
+name = "reconnect"
 required-features = ["tokio"]
 
 [[test]]

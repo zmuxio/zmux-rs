@@ -33,8 +33,8 @@ use common::{connect, duplex, eventually, multi_thread, settle, snapshot, watchd
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use zmux::{ApplicationErrorCode, TransportParameters};
 use zmux::{
-    Config, InboundState, Listener, ListenerConfig, OutboundState, PipeAuth, PipeError, PipeHint,
-    PipeIo, PipeOptions, RecvStream, RttSource, SendStream, Session, VarInt,
+    Config, Listener, ListenerConfig, OutboundState, PipeAuth, PipeError, PipeHint, PipeIo,
+    PipeOptions, RecvStream, RttSource, SendStream, Session, VarInt,
 };
 
 fn carrier_failed() -> VarInt {
@@ -139,25 +139,22 @@ fn a_nested_session_runs_over_a_stream_and_closes_it_cleanly() {
             let (oc, os) = outer(Config::default(), Config::default()).await;
             let (nc, ns) = nested_over(&oc, &os, &[(0x1000, b"dest"), (0x1002, &[7])]).await;
             watchdog(30, "echo", echo(&nc, &ns, 4 << 20)).await;
-            // No carrier capability: RTT from the nested session's own
-            // samples, never the kernel's.
-            let p = nc.observation().pipe_stats().remove(0);
-            assert_ne!(p.rtt_source, Some(RttSource::Kernel));
+            let p = nc.pipes()[0].lanes();
             // No lanes by default over an outer session on one ordered
             // pipe, whose streams share one byte stream.
-            assert_eq!((p.lanes_out, p.lanes_in), (1, 1));
+            assert_eq!((p.send.len(), p.receive.len()), (1, 1));
             // A graceful close ends the outer stream with a FIN each way:
             // both sides read everything written, nothing was reset.
-            nc.close(VarInt::ZERO, b"").await;
+            let _ = nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
             eventually(10, "outer streams released", || {
-                oc.stats().streams_active == 0 && os.stats().streams_active == 0
+                oc.stats().streams.active == 0 && os.stats().streams.active == 0
             })
             .await;
             assert_eq!(oc.meter().bytes_written(), os.meter().bytes_read());
             assert_eq!(os.meter().bytes_written(), oc.meter().bytes_read());
             assert!(oc.close_reason().is_none() && os.close_reason().is_none());
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
         }
         settle(base, 10, "nested over a stream").await;
     });
@@ -330,16 +327,11 @@ impl Nested {
     async fn until_active(&self, p: &zmux::Pipe) {
         eventually(10, "pipe active", || {
             p.stats()
-                .is_some_and(|i| i.outbound == Some(OutboundState::Active) && !i.in_probation)
+                .send
+                .is_some_and(|s| s.state == OutboundState::Active && !s.on_probation)
         })
         .await;
     }
-}
-
-fn state(p: &zmux::Pipe) -> (Option<InboundState>, Option<OutboundState>, u64) {
-    p.stats().map_or((None, None, 0), |i| {
-        (i.inbound, i.outbound, i.failure_count)
-    })
 }
 
 #[test]
@@ -351,14 +343,14 @@ fn a_nested_multipath_session_moves_between_stream_pipes_and_a_direct_carrier() 
             let p1 = n.join_stream().await;
             let _p2 = n.join_stream().await;
             watchdog(30, "echo over three pipes", echo(&n.x, &n.y, 2 << 20)).await;
-            let info = p1.stats().unwrap();
-            assert_eq!(info.rtt_source, Some(RttSource::Ack), "no carrier RTT");
+            let info = p1.diagnostics();
+            assert_eq!(info.rtt_source, Some(RttSource::Acks), "no carrier RTT");
             // The relayed pipes alone carry the session once the first
             // stream pipe fails.
             p1.abort().unwrap();
             watchdog(30, "echo over the rest", echo(&n.x, &n.y, 1 << 20)).await;
-            n.x.close(VarInt::ZERO, b"").await;
-            n.oc.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "nested multipath").await;
@@ -457,7 +449,7 @@ fn stream_events_map_to_pipe_events() {
                 }
             );
             assert!(oc.close_reason().is_none() && os.close_reason().is_none());
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
 
             // In a multipath session: a pipe aborted locally resets and
             // stops its stream with ZMUX_CARRIER_FAILED (the reset keeps
@@ -479,11 +471,14 @@ fn stream_events_map_to_pipe_events() {
             let p = n.join_stream().await;
             n.os.abort(VarInt::from_u32(3), b"");
             eventually(10, "the stream pipe failed", || {
-                matches!(state(&p).1, Some(OutboundState::Failed) | None)
+                matches!(
+                    p.stats().send.map(|s| s.state),
+                    Some(OutboundState::Failed) | None
+                )
             })
             .await;
             watchdog(30, "echo on the direct carrier", echo(&n.x, &n.y, 64 << 10)).await;
-            n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "mapping").await;
@@ -518,7 +513,7 @@ fn a_stream_carrier_takes_no_exporter() {
                 Session::start(carrier, zmux::Role::Client, tls).await,
                 Err(zmux::ConnectError::InvalidConfig(_))
             ));
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
         }
         settle(base, 10, "stream carrier without exporter").await;
@@ -541,7 +536,7 @@ fn a_stream_carrier_reports_its_own_failure() {
             assert!(!carrier.with_reports_failure(false).reports_failure());
             let ((a, _), _) = duplex(1 << 10);
             assert!(!a.reports_failure());
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
         }
         settle(base, 10, "stream carrier reports failure").await;
@@ -563,7 +558,7 @@ fn a_stream_carrier_takes_the_parts_of_one_stream() {
             }));
             assert!(mixed.is_err(), "the parts of two streams");
             drop((s2, r1));
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "closed", os.closing()).await;
         }
         settle(base, 10, "mixed parts").await;
@@ -593,15 +588,18 @@ fn a_pipe_never_runs_over_its_own_session() {
             // Once the pipe over the outer session is gone, nothing runs
             // over it any more: the refusal, if any, is not a loop.
             p.abort().unwrap();
-            eventually(10, "the stream pipe retired", || p.stats().is_none()).await;
+            eventually(10, "the stream pipe retired", || {
+                p.stats().ended_at.is_some()
+            })
+            .await;
             let unlooped = n.x.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
             assert!(!matches!(
                 n.oc.test_begin_join(unlooped, &PipeOptions::default())
                     .err(),
                 Some(PipeError::CarrierLoop)
             ));
-            n.x.close(VarInt::ZERO, b"").await;
-            n.oc.close(VarInt::ZERO, b"").await;
+            let _ = n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "loop check").await;
@@ -638,17 +636,16 @@ fn the_listener_refuses_a_join_over_a_stream_of_its_own_session() {
             let st = n.listener.stats();
             assert_eq!((st.refused, st.rejected, st.joins), (1, 0, 0));
             eventually(10, "the refusal reached the joiner", || {
-                n.x.stats().join_refusals == 1
+                n.x.diagnostics().joins.refused == 1
             })
             .await;
-            eventually(10, "the refused pipe retired", || p.stats().is_none()).await;
-            assert_eq!(
-                n.y.observation().pipe_stats().len(),
-                1,
-                "only the direct carrier"
-            );
-            n.x.close(VarInt::ZERO, b"").await;
-            n.oc.close(VarInt::ZERO, b"").await;
+            eventually(10, "the refused pipe retired", || {
+                p.stats().ended_at.is_some()
+            })
+            .await;
+            assert_eq!(n.y.snapshot().pipes.len(), 1, "only the direct carrier");
+            let _ = n.x.close(VarInt::ZERO, b"").await;
+            let _ = n.oc.close(VarInt::ZERO, b"").await;
             n.listener.close();
         }
         settle(base, 10, "looped join").await;
@@ -665,7 +662,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
         {
             let (oc, os) = outer(Config::default(), Config::default()).await;
             let mut limits = ListenerConfig::default();
-            limits.limits.max_pending_per_source = 2;
+            limits.limits.max_pending = Some(2);
             let listener =
                 Listener::new(Config::default(), limits).expect("valid listener configuration");
             let mut held = Vec::new();
@@ -682,7 +679,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
                         .await
                 }));
             }
-            // Whichever took the source's slots first hold them: the other
+            // Whichever took the slots first hold them: the other
             // is refused at once (the tasks may start in any order).
             eventually(10, "one refused", || {
                 handled.iter().any(tokio::task::JoinHandle::is_finished)
@@ -701,7 +698,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
                 let _ = watchdog(10, "the held ones ended", h).await;
             }
             drop(held);
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "pending streams").await;
@@ -712,7 +709,7 @@ fn streams_of_a_connection_without_our_pipes_are_held_to_the_pending_limits() {
 /// pipe wait for its first record outside the pending limits (the lane the
 /// peer may be opening): a second one takes a
 /// slot like any carrier, and an exempt stream that turns out a new session
-/// takes one then, refused when its source has its share.
+/// takes one then, refused when its source holds them all.
 #[test]
 fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
     common::paused(async {
@@ -722,7 +719,7 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             // One pipe of a session of this process on the connection.
             let (nc, ns) = nested_over(&oc, &os, &[]).await;
             let mut limits = ListenerConfig::default();
-            limits.limits.max_pending_per_source = 2;
+            limits.limits.max_pending = Some(2);
             let listener =
                 Listener::new(Config::default(), limits).expect("valid listener configuration");
             let handle = |send, recv| {
@@ -771,9 +768,9 @@ fn a_connection_with_our_pipe_exempts_one_waiting_stream_per_pipe() {
             let _ = watchdog(10, "the other slot holder ended", c2_handled).await;
             drop((c, c2, d));
             let _ = watchdog(10, "client", client).await;
-            nc.close(VarInt::ZERO, b"").await;
+            let _ = nc.close(VarInt::ZERO, b"").await;
             ns.closing().await;
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "exempt streams").await;
@@ -817,7 +814,7 @@ fn a_carrier_beyond_the_global_bound_is_closed_at_once() {
             listener.close();
             let _ = watchdog(10, "the first ended", handled.remove(0)).await;
             drop(held);
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             os.closing().await;
         }
         settle(base, 10, "carriers beyond the bound").await;
@@ -850,9 +847,9 @@ fn an_outer_session_without_the_preamble_carries_a_pipe_from_offset_zero() {
             ));
             let (nc, ns) = nested_over(&oc, &os, &[]).await;
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
-            nc.close(VarInt::ZERO, b"").await;
+            let _ = nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
         }
         settle(base, 10, "plain outer").await;
     });
@@ -869,8 +866,8 @@ fn an_unused_carrier_is_aborted_when_dropped() {
         watchdog(10, "after drop", oc.observation().ping())
             .await
             .unwrap();
-        assert_eq!(os.stats().streams_opened_remote, 0);
-        oc.close(VarInt::ZERO, b"").await;
+        assert_eq!(os.stats().streams.opened_by_peer, 0);
+        let _ = oc.close(VarInt::ZERO, b"").await;
     });
 }
 
@@ -914,26 +911,26 @@ fn a_nested_session_spreads_its_pipe_over_lanes_of_the_outer_session() {
             // Bulk data: a lane opens and confirms, the stream binds to it.
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
             watchdog(30, "echo again", echo(&nc, &ns, 1 << 20)).await;
-            let out = nc.observation().pipe_stats().remove(0);
-            let inp = ns.observation().pipe_stats().remove(0);
-            assert!(out.lanes_out >= 2, "the client opened a lane: {out:?}");
-            assert_eq!(out.lanes_refused, 0);
-            assert_eq!(inp.lanes_in, out.lanes_out, "the server took every lane");
-            let lane1 = out
-                .lanes
-                .iter()
-                .find(|l| l.lane.get() == 1)
-                .expect("lane 1");
+            let out = nc.pipes()[0].lanes();
+            let inp = ns.pipes()[0].lanes();
+            assert!(out.send.len() >= 2, "the client opened a lane: {out:?}");
+            assert_eq!(out.refused, 0);
+            assert_eq!(
+                inp.receive.len(),
+                out.send.len(),
+                "the server took every lane"
+            );
+            let lane1 = out.send.iter().find(|l| l.lane.get() == 1).expect("lane 1");
             assert!(
-                lane1.position_acked.unwrap_or(0) > 23,
+                lane1.bytes_acked.get() > Some(23),
                 "data went on lane 1: {lane1:?}"
             );
             // A stream that names no pipe of a session is refused.
             let (stray, _) = oc.open_bi(None).await.unwrap();
             drop(stray);
-            nc.close(VarInt::ZERO, b"").await;
+            let _ = nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             lanes.await.unwrap();
         }
@@ -972,7 +969,7 @@ fn a_listener_counts_accepted_lanes_as_joins() {
                 .unwrap();
             let ns = watchdog(10, "accepted", listener.accept()).await.unwrap();
             watchdog(30, "echo", echo(&nc, &ns, 1 << 20)).await;
-            let lanes_in = ns.observation().pipe_stats().remove(0).lanes_in;
+            let lanes_in = ns.pipes()[0].lanes().receive.len() as u64;
             assert!(lanes_in >= 2, "a lane besides lane 0");
             eventually(10, "lanes counted", || {
                 listener.stats().joins == lanes_in - 1
@@ -980,9 +977,9 @@ fn a_listener_counts_accepted_lanes_as_joins() {
             .await;
             let st = listener.stats();
             assert_eq!((st.sessions, st.rejected, st.refused), (1, 0, 0));
-            nc.close(VarInt::ZERO, b"").await;
+            let _ = nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             router.await.unwrap();
             listener.close();
@@ -1037,13 +1034,13 @@ fn stream_carrier_lanes_keep_to_half_the_outer_streams() {
             for e in echoes {
                 watchdog(30, "echo", e).await.unwrap();
             }
-            let out = nc.observation().pipe_stats().remove(0);
-            assert!(out.lanes_out <= 3, "lane 0 and at most two: {out:?}");
-            assert_eq!(out.lanes_refused, 0);
-            assert!(oc.stats().streams_opened_local <= 3);
-            nc.close(VarInt::ZERO, b"").await;
+            let out = nc.pipes()[0].lanes();
+            assert!(out.send.len() <= 3, "lane 0 and at most two: {out:?}");
+            assert_eq!(out.refused, 0);
+            assert!(oc.stats().streams.opened_locally <= 3);
+            let _ = nc.close(VarInt::ZERO, b"").await;
             watchdog(10, "nested closed", ns.closing()).await;
-            oc.close(VarInt::ZERO, b"").await;
+            let _ = oc.close(VarInt::ZERO, b"").await;
             watchdog(10, "outer closed", os.closing()).await;
             lanes.await.unwrap();
         }
@@ -1132,8 +1129,8 @@ fn lanes_ended_at_any_point_wake_nothing_under_a_core_lock() {
             }
             tokio::time::sleep(Duration::from_millis(5 + (i * 37) % 120)).await;
             match i % 3 {
-                0 => nc.close(VarInt::ZERO, b"").await,
-                1 => oc.close(VarInt::ZERO, b"").await,
+                0 => drop(nc.close(VarInt::ZERO, b"").await),
+                1 => drop(oc.close(VarInt::ZERO, b"").await),
                 _ => {}
             }
             tokio::time::sleep(Duration::from_millis((i * 13) % 7)).await;

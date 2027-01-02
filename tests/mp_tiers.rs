@@ -213,12 +213,17 @@ fn a_burst_that_drains_within_the_overflow_delay_stays_in_its_tier() {
 fn sustained_overload_overflows_only_the_excess() {
     let d = Duration::from_secs(5);
     let mut n = two_tiers(|c| c.scheduling.overflow_delay = d);
+    // Only a pipe whose rate is known tells what it cannot drain.
+    let rtt = Duration::from_millis(50);
+    zmux::__private::test_hooks::sample_scheduler_path(
+        &mut n.ends[A],
+        PipeId::new(0),
+        Some(rtt),
+        Some(1_000_000),
+    );
+    n.run_for(300);
     n.links.get_mut(&0).unwrap().flows[A].takes = false;
-    let r0 = n.ends[A]
-        .pipe_info(PipeId::new(0))
-        .unwrap()
-        .delivery_rate
-        .unwrap();
+    let r0 = zmux::__private::test_hooks::delivery_rate(&n.ends[A], PipeId::new(0)).unwrap();
     // More than the preferred tier drains within D: the excess, and only
     // the excess, goes to the fallback tier (before the wait reaches D).
     let len = 12u64 << 20;
@@ -252,7 +257,7 @@ fn a_standby_takeover_is_announced_and_withdrawn() {
     n.run_for(200);
     let req = |n: &Net| {
         n.ends[B]
-            .pipe_info(PipeId::new(standby))
+            .pipe_diagnostics(PipeId::new(standby))
             .unwrap()
             .peer_request
             .unwrap()
@@ -330,7 +335,7 @@ fn a_down_attachment_states_its_request_on_another_pipe_after_its_first_record()
     assert_eq!(n.links[&0].statuses, [(down, 1, false, 3)], "on pipe 0");
     assert_eq!(
         n.ends[B]
-            .pipe_info(pipe)
+            .pipe_diagnostics(pipe)
             .unwrap()
             .peer_request
             .unwrap()
@@ -351,7 +356,7 @@ fn a_down_attachment_states_its_request_on_another_pipe_after_its_first_record()
     assert_eq!(n.links[&0].statuses.last(), Some(&(down, 2, true, 3)));
     assert!(
         n.ends[B]
-            .pipe_info(pipe)
+            .pipe_diagnostics(pipe)
             .unwrap()
             .peer_request
             .unwrap()
@@ -397,7 +402,7 @@ fn a_bidi_attachment_states_its_request_on_itself() {
 fn a_fate_group_keeps_the_probation_backoff_across_rejoins() {
     let base = Duration::from_secs(1);
     let probation = |n: &Net, id: u64| {
-        let info = n.ends[A].pipe_info(PipeId::new(id)).unwrap();
+        let info = n.ends[A].pipe_diagnostics(PipeId::new(id)).unwrap();
         info.probation_until
             .map(|u| u.saturating_duration_since(n.now))
     };
@@ -430,7 +435,6 @@ fn large_acknowledgement_snapshots_omit_unchanged_pipes() {
     let mut n = net(|c| c.scheduling.scheduler = Scheduler::Affinity);
     let ids: Vec<u64> = (0..10)
         .map(|_| {
-            // Within the per-source bound of carriers before Confirmed.
             let id = n.add_pipe(&PipeOptions::default()).unwrap();
             n.run_for(50);
             id
@@ -470,7 +474,7 @@ fn a_reinjection_hold_reports_no_false_blocked() {
         .pipes()
         .iter()
         .find(|p| p.pipe.get() == id)
-        .and_then(|p| p.outbound)
+        .and_then(|p| p.send.as_ref().map(|s| s.state))
         != Some(zmux::__private::session::OutboundState::Active)
     {
         n.run_for(1);
@@ -562,7 +566,7 @@ fn wait_answers_are_not_counted() {
         waits.0.load(std::sync::atomic::Ordering::Relaxed) > 0,
         "asked"
     );
-    let st = n.ends[A].stats();
+    let st = n.ends[A].diagnostics();
     assert_eq!((st.scheduler_answers, st.scheduler_fallbacks), (0, 0));
 }
 
@@ -576,7 +580,15 @@ fn probation_settings_take_effect_safely() {
     opts.probation = zmux::Change::Set(Some(zmux::Cap::Fixed(Duration::from_secs(10))));
     let id = n.add_pipe(&opts).unwrap();
     n.run_for(200);
-    assert!(n.ends[A].pipe_info(PipeId::new(id)).unwrap().in_probation);
+    assert!(
+        n.ends[A]
+            .pipe_stats(PipeId::new(id))
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .on_probation
+    );
     n.ends[A]
         .update_pipe(
             PipeId::new(id),
@@ -586,7 +598,15 @@ fn probation_settings_take_effect_safely() {
             },
         )
         .unwrap();
-    assert!(!n.ends[A].pipe_info(PipeId::new(id)).unwrap().in_probation);
+    assert!(
+        !n.ends[A]
+            .pipe_stats(PipeId::new(id))
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .on_probation
+    );
     // A huge base: in probation, without overflow, for as long as it runs.
     let other = n.add_pipe(&PipeOptions::default()).unwrap();
     n.ends[A]
@@ -599,8 +619,15 @@ fn probation_settings_take_effect_safely() {
         )
         .unwrap();
     n.run_for(500);
-    let info = n.ends[A].pipe_info(PipeId::new(other)).unwrap();
-    assert!(info.probation_until.is_none() || info.in_probation);
+    let info = n.ends[A].pipe_stats(PipeId::new(other)).unwrap();
+    assert!(
+        n.ends[A]
+            .pipe_diagnostics(info.pipe)
+            .unwrap()
+            .probation_until
+            .is_none()
+            || info.send.as_ref().unwrap().on_probation
+    );
 }
 
 /// `pipe_options` reads back every runtime setting as the pipe holds it:
@@ -619,11 +646,11 @@ fn pipe_options_read_back_every_held_setting() {
         .with_label("x")
         .with_weight(4)
         .with_liveness(live)
-        .with_quality_band(Some(band));
+        .with_quality_band(band);
     let id = PipeId::new(n.add_pipe(&opts).unwrap());
     let held = n.ends[A].pipe_options(id).unwrap();
     assert_eq!(held.liveness, Change::Set(live));
-    assert_eq!(held.quality_band, Change::Set(Some(band)));
+    assert_eq!(held.quality_band, Change::Set(band));
     assert_eq!(held.weight, Change::Set(4));
     assert_eq!(held.label.as_deref(), Some("x"));
 
@@ -638,7 +665,7 @@ fn pipe_options_read_back_every_held_setting() {
             id,
             &PipeUpdate {
                 liveness: Change::Set(live2),
-                quality_band: Change::Set(None),
+                quality_band: Change::Set(QualityBand::default()),
                 weight: Change::Clear,
                 send_priority: Change::Set(3),
                 ..Default::default()
@@ -647,7 +674,7 @@ fn pipe_options_read_back_every_held_setting() {
         .unwrap();
     let held = n.ends[A].pipe_options(id).unwrap();
     assert_eq!(held.liveness, Change::Set(live2));
-    assert_eq!(held.quality_band, Change::Set(None), "off for the pipe");
+    assert_eq!(held.quality_band, Change::Set(QualityBand::default()));
     assert_eq!(held.weight, Change::Keep);
     assert_eq!(held.send_priority, Change::Set(3));
     assert_eq!(held.label.as_deref(), Some("x"));
@@ -656,14 +683,14 @@ fn pipe_options_read_back_every_held_setting() {
         .update_pipe(
             id,
             &PipeUpdate {
-                quality_band: Change::Set(Some(band2)),
+                quality_band: Change::Set(band2),
                 ..Default::default()
             },
         )
         .unwrap();
     assert_eq!(
         n.ends[A].pipe_options(id).unwrap().quality_band,
-        Change::Set(Some(band2))
+        Change::Set(band2)
     );
     n.ends[A]
         .update_pipe(
@@ -765,9 +792,7 @@ fn a_ping_answer_on_a_quiet_pipe_carries_a_liveness_ping() {
     });
     n.run_for(3000);
     let before = n.links[&2].b_ack_pings.len();
-    n.ends[A]
-        .revalidate_pipes(Some(PipeId::new(2)), n.now)
-        .unwrap();
+    n.ends[A].revalidate_pipe(PipeId::new(2), n.now).unwrap();
     n.run_for(100);
     let answer = n.links[&2].b_ack_pings.get(before).copied();
     assert_eq!(

@@ -42,6 +42,10 @@ takes a `zmux_rustls::Options`: with `Options::with_credential` (a
 `zmux::CarrierCredential` such as `zmux::PrefixAuth`), its prefix goes as the
 client's first bytes.
 
+With the feature `blocking`, `zmux_rustls::blocking` has the same for
+`zmux::blocking` sessions on threads: `dial` and `serve`, and `client` and
+`server` for the handshake on a carrier of the application's.
+
 ```rust,no_run
 # async fn example(
 #     tls: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,

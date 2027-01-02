@@ -87,7 +87,7 @@ impl<B> std::fmt::Debug for RequestUpgrade<B> {
 /// upgraded when it is a WebSocket opening handshake (the HTTP/1.1
 /// Upgrade, or the extended `CONNECT` of HTTP/2, whose server must allow
 /// it: hyper's `enable_connect_protocol`), the client offers a subprotocol
-/// `options` accepts, it gets its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter); the
+/// `options` accepts, it gets its slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter); the
 /// source is the client a trusted intermediary reports,
 /// [`zmux::TrustedProxies::source`] of `peer` and the request's header
 /// fields), and the listener's admission accepts it on the request head
@@ -248,17 +248,28 @@ mod local_body_tests {
         impl Drop for Body<'_> {
             fn drop(&mut self) {
                 self.0.set(true);
-                assert!(self.1.adapter().enter(self.2, None).is_none());
+                assert!(held(self.1, self.2));
             }
         }
+        /// Whether a carrier still holds the only slot. A stalled one gives way
+        /// to the next carrier, but until it has ended no other gives way.
+        fn held(listener: &Listener, addr: SocketAddr) -> bool {
+            let mut entry = listener.adapter().enter(addr, None).unwrap();
+            let decided = std::pin::pin!(entry.decide_upgrade(CarrierInfo::new()));
+            let cx = &mut std::task::Context::from_waker(std::task::Waker::noop());
+            assert!(matches!(
+                Future::poll(decided, cx),
+                std::task::Poll::Ready(Admit::Stall)
+            ));
+            listener.adapter().enter(addr, None).is_none()
+        }
         let mut config = zmux::ListenerConfig::default();
-        config.limits.max_pending_per_source = 2;
+        config.limits.max_pending = Some(1);
         config.admission = Some(zmux::Admission::new(0, |_, _| {
             zmux::AdmissionVerdict::Stall
         }));
         let listener = Listener::new(zmux::Config::default(), config).unwrap();
         let addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
-        let _other = listener.adapter().enter(addr, None).unwrap();
         let dropped = Rc::new(Cell::new(false));
         let request = http::Request::builder()
             .header("Connection", "upgrade")
@@ -286,6 +297,6 @@ mod local_body_tests {
         assert!(!dropped.get());
         drop(future);
         assert!(dropped.get());
-        assert!(listener.adapter().enter(addr, None).is_some());
+        assert!(!held(&listener, addr));
     }
 }

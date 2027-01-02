@@ -3,7 +3,7 @@
 //! yet. It never touches session state: the driver looks up the session by locator and
 //! offers the Hello to it ([`crate::proto::session::SessionCore::open_hello`]).
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::time::{Duration, Instant};
 
@@ -52,28 +52,34 @@ pub const DEFAULT_FIRST_RECORD_TIMEOUT: Duration = Duration::from_secs(2);
 pub struct ListenerLimits {
     /// The listener's bound on carriers before they belong to a session
     /// (default [`DEFAULT_MAX_PENDING`]; `None` is unlimited): a carrier
-    /// holds one of these slots with its source slot, from the moment it
-    /// is taken, through its outer handshake, admission, inbound
-    /// transform, a split half's wait for its pair, classification,
-    /// verification and a new session's transport parameters, and through
-    /// a stall, until it enters a session or is closed. A new carrier that
-    /// finds every slot taken closes the oldest stalled carrier to take
-    /// its slot, or is closed at once (counted as refused) when none is
-    /// stalled. Stalled carriers hold at most half of the slots (rounded
-    /// down, so that with one slot no carrier stalls: a Stall then closes
-    /// it at once, as `stall_overflow`). The memory budget does not cover
-    /// the first bytes a carrier buffers here: a small budget goes with a
-    /// lower bound.
+    /// holds one of these slots, from the moment it is taken, through its
+    /// outer handshake, admission, inbound transform, a split half's wait
+    /// for its pair, classification, verification and a new session's
+    /// transport parameters, and through a stall, until it enters a session
+    /// or is closed. The memory budget does not cover the first bytes a
+    /// carrier buffers here: a small budget goes with a lower bound.
+    ///
+    /// Any source may use every free slot, so many clients behind one proxy
+    /// or address translator can connect at once. When all slots are taken,
+    /// a new carrier displaces the oldest stalled carrier; with none
+    /// stalled, it displaces a carrier of a source that holds more than its
+    /// own source then would: the newest carrier of the source that holds
+    /// the most, or the oldest carrier among the sources one ahead. Shares
+    /// stay equal that way, and sources that hold one slot each, however
+    /// many they are, do not keep a further source out. A carrier that can
+    /// displace none, and a displaced one, is closed
+    /// ([`ListenerStats::refused`]). A source is a client address counted
+    /// by its prefix ([`ListenerLimits::source_prefix_v4`],
+    /// [`ListenerLimits::source_prefix_v6`]).
+    ///
+    /// A displaced carrier gives its slot up at once, but a host callback
+    /// that it runs may take longer to end. At most as many displaced
+    /// carriers as there are slots are still ending at a time: beyond that,
+    /// a new carrier is refused.
     pub max_pending: Option<usize>,
-    /// Carriers before a session per source (default 8; a source counted
-    /// by its prefix, [`ListenerLimits::source_prefix_v4`] and
-    /// [`ListenerLimits::source_prefix_v6`]), held as
-    /// [`ListenerLimits::max_pending`] says. A source stalls at most one
-    /// fewer, so that it always keeps a slot for a new attempt. At least 2,
-    /// since a split bootstrap holds two slots and an exchange carrier's
-    /// further requests compete with the request that created it.
-    pub max_pending_per_source: usize,
-    /// Suspended sessions held at once (default 1024).
+    /// Suspended sessions held at once (default 1024). An outage suspends a
+    /// session only after
+    /// [`Liveness::dead_timeout`](crate::Liveness::dead_timeout).
     pub max_suspended: usize,
     /// Bounds each handshake of a carrier (default 10 s; `None` is no
     /// bound): its outer handshake, admission response and a handshake an
@@ -106,12 +112,10 @@ pub struct ListenerLimits {
     /// 32, 0 counting every IPv4 client as one source; another value is
     /// the configuration error). An IPv4-mapped IPv6 address counts as
     /// IPv4, and ports are ignored. This one aggregation serves everything
-    /// the listener keeps per source, and nothing else: the per-source
-    /// bound, the count of a source's stalled carriers, the stall duration
-    /// and so the limit on failed join verifications, which hold source
-    /// slots. A shorter prefix groups more clients into one share, which
-    /// tightens the bound against one network and also lets its clients
-    /// crowd each other out; the defaults suit public listeners.
+    /// the listener keeps per source, and nothing else: its share of
+    /// [`ListenerLimits::max_pending`] and the stall duration. A shorter
+    /// prefix groups more clients into one share; the defaults suit public
+    /// listeners.
     ///
     /// A change applies to carriers that arrive after it: a carrier's
     /// source is aggregated once, on arrival, and keeps that key until it
@@ -134,7 +138,6 @@ impl Default for ListenerLimits {
     fn default() -> Self {
         Self {
             max_pending: Some(DEFAULT_MAX_PENDING),
-            max_pending_per_source: 8,
             max_suspended: 1024,
             handshake_timeout: Some(crate::proto::session::DEFAULT_HANDSHAKE_TIMEOUT),
             first_record_timeout: DEFAULT_FIRST_RECORD_TIMEOUT,
@@ -152,12 +155,6 @@ impl ListenerLimits {
         let e = crate::InvalidConfig::new;
         if self.max_pending == Some(0) {
             return Err(e("ListenerLimits::max_pending", "must be at least 1"));
-        }
-        if self.max_pending_per_source < 2 {
-            return Err(e(
-                "ListenerLimits::max_pending_per_source",
-                "at least 2: a split bootstrap holds two slots",
-            ));
         }
         if self.pending_join_timeout.is_zero()
             || self.pending_join_timeout > crate::proto::session::MAX_JOIN_TIMEOUT
@@ -186,7 +183,7 @@ impl ListenerLimits {
     }
 
     /// The key the listener counts `addr` under, the one aggregation of
-    /// every per-source limit ([`ListenerLimits::source_prefix_v4`]): its
+    /// everything kept per source ([`ListenerLimits::source_prefix_v4`]): its
     /// prefix, an IPv4-mapped IPv6 address (a dual-stack socket's IPv4
     /// client) as its IPv4 address. The key [`ListenerCore::enter`] takes.
     #[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
@@ -469,11 +466,11 @@ impl<P> std::error::Error for Refused<P> {
 pub enum RejectAction {
     /// Close the carrier.
     Close,
-    /// Keep the carrier without a byte, holding its source slot: a Join
+    /// Keep the carrier without a byte, holding its slot: a Join
     /// until the join timeout, an Establish until the handshake timeout
-    /// and never beyond the listener's maximum stall duration. A source
-    /// that holds its maximum of stalled carriers has it closed at once
-    /// (`stall_overflow`).
+    /// and never beyond the listener's maximum stall duration. It is the
+    /// first to give way when every slot is taken
+    /// ([`ListenerLimits::max_pending`]).
     Stall,
 }
 
@@ -911,26 +908,24 @@ impl Default for ListenerConfig {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct CarrierId(pub u64);
 
-/// The source slot and listener slot one carrier holds
-/// ([`ListenerCore::enter`]) until [`ListenerCore::release`].
+/// The slot one carrier holds ([`ListenerCore::enter`]) until
+/// [`ListenerCore::release`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Slot(pub u64);
 
 /// The result of [`ListenerCore::enter`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Entered {
-    /// The carrier holds `slot`; `evicted` is the stalled carrier whose
-    /// slot it took, to be closed now (its slot is already free).
+    /// The carrier holds `slot`; `evicted` is the carrier it displaced, to
+    /// be closed now (its slot is already free).
     Taken {
         /// The new carrier's slot.
         slot: Slot,
-        /// The stalled carrier to close.
+        /// The displaced carrier to close.
         evicted: Option<Slot>,
     },
-    /// The source holds its share: close the carrier at once (refused).
-    SourceFull,
-    /// Every slot of the listener is taken and none is stalled: close
-    /// the carrier at once (refused).
+    /// Every slot is taken and no carrier gives way: close the carrier at
+    /// once (refused).
     Full,
 }
 
@@ -1038,10 +1033,12 @@ pub struct ListenerCore {
     pair_expiry: BTreeMap<(Instant, CarrierId), [u8; PAIRING_TOKEN_LEN]>,
     /// The slots held ([`ListenerCore::enter`]).
     slots: HashMap<Slot, SlotState>,
-    /// Slots held per source.
-    by_source: HashMap<u64, usize>,
-    /// Stalled slots per source ([`ListenerCore::stall`]).
-    stalled_by: HashMap<u64, usize>,
+    /// The slots each source holds, in the order they were taken.
+    by_source: HashMap<u64, BTreeSet<Slot>>,
+    /// The sources that hold slots, by how many and the oldest of them.
+    shares: BTreeSet<(usize, Slot, u64)>,
+    /// The displaced slots whose carriers have not ended yet.
+    leaving: HashSet<Slot>,
     /// The stalled slots by the order their stall began, oldest first.
     stalls: BTreeMap<u64, Slot>,
     /// The order of the next stall.
@@ -1137,7 +1134,8 @@ impl ListenerCore {
             pair_expiry: BTreeMap::new(),
             slots: HashMap::new(),
             by_source: HashMap::new(),
-            stalled_by: HashMap::new(),
+            shares: BTreeSet::new(),
+            leaving: HashSet::new(),
             stalls: BTreeMap::new(),
             stall_seq: 0,
             next_slot: 1,
@@ -1281,28 +1279,25 @@ impl ListenerCore {
         id
     }
 
-    /// A source slot and a listener slot for a new carrier from `source`,
-    /// taken before anything else is done with it and held until
-    /// [`ListenerCore::release`]. With every listener slot taken, the
-    /// oldest stalled carrier gives its slot up ([`Entered::Taken`]'s
-    /// `evicted`, to be closed now), or the carrier is refused
-    /// ([`Entered::Full`]) when none is stalled.
+    /// A slot for a new carrier from `source`, taken before anything else is
+    /// done with it and held until [`ListenerCore::release`]. With every
+    /// slot taken, another carrier gives its slot up ([`Entered::Taken`]'s
+    /// `evicted`, to be closed now), or this one is refused
+    /// ([`Entered::Full`]): [`ListenerLimits::max_pending`] says which.
     pub fn enter(&mut self, source: u64) -> Entered {
-        if self.held_by(source) >= self.config.limits.max_pending_per_source {
-            return Entered::SourceFull;
-        }
         let mut evicted = None;
-        if self
-            .config
-            .limits
-            .max_pending
-            .is_some_and(|max| self.slot_count() >= max)
+        if let Some(max) = self.config.limits.max_pending
+            && self.slot_count() >= max
         {
-            let Some((_, &oldest)) = self.stalls.first_key_value() else {
+            let Some(old) = self
+                .displaceable(source)
+                .filter(|_| self.leaving.len() < max)
+            else {
                 return Entered::Full;
             };
-            self.release(oldest);
-            evicted = Some(oldest);
+            self.release(old);
+            self.leaving.insert(old);
+            evicted = Some(old);
         }
         let slot = Slot(self.next_slot);
         self.next_slot += 1;
@@ -1313,86 +1308,94 @@ impl ListenerCore {
                 stall: None,
             },
         );
-        *self.by_source.entry(source).or_default() += 1;
+        self.share(source, |held| {
+            held.insert(slot);
+        });
         Entered::Taken { slot, evicted }
     }
 
-    fn held_by(&self, source: u64) -> usize {
-        self.by_source.get(&source).copied().unwrap_or(0)
+    /// The carrier that gives way to a new one of `source` when every slot
+    /// is taken.
+    fn displaceable(&self, source: u64) -> Option<Slot> {
+        if let Some((_, &oldest)) = self.stalls.first_key_value() {
+            return Some(oldest);
+        }
+        let &(most, ..) = self.shares.last()?;
+        let ahead = most.saturating_sub(self.held_by(source));
+        if ahead == 0 {
+            return None;
+        }
+        let &(_, oldest, holder) = self.shares.range((most, Slot(0), 0)..).next()?;
+        if ahead == 1 {
+            return Some(oldest);
+        }
+        self.by_source.get(&holder)?.last().copied()
     }
 
-    /// Gives `slot` back, ending its stall. A slot released already, or
-    /// evicted, is ignored.
+    /// Changes the slots `source` holds.
+    fn share(&mut self, source: u64, change: impl FnOnce(&mut BTreeSet<Slot>)) {
+        let held = self.by_source.entry(source).or_default();
+        if let Some(&oldest) = held.first() {
+            self.shares.remove(&(held.len(), oldest, source));
+        }
+        change(held);
+        if let Some(&oldest) = held.first() {
+            self.shares.insert((held.len(), oldest, source));
+        } else {
+            self.by_source.remove(&source);
+        }
+    }
+
+    fn held_by(&self, source: u64) -> usize {
+        self.by_source.get(&source).map_or(0, BTreeSet::len)
+    }
+
+    /// Gives `slot` back, ending its stall, once the work of its carrier has
+    /// ended. A slot released already is ignored.
     pub fn release(&mut self, slot: Slot) {
+        if self.leaving.remove(&slot) {
+            return;
+        }
         self.unstall(slot);
         if let Some(s) = self.slots.remove(&slot) {
-            decrement(&mut self.by_source, s.source);
+            self.share(s.source, |held| {
+                held.remove(&slot);
+            });
         }
     }
 
-    /// Moves `slot` to `source`, the client a trusted intermediary
-    /// reported: `false` when that source holds its share, or the slot is
-    /// stalled and that source holds its share of stalls
-    /// ([`ListenerCore::stall`]), and the slot stays where it was.
+    /// Counts `slot` for `source` from now on, the client a trusted
+    /// intermediary reported; `false` when the slot is not held any more.
     pub fn move_slot(&mut self, slot: Slot, source: u64) -> bool {
-        let Some((from, stalled)) = self.slots.get(&slot).map(|s| (s.source, s.stall.is_some()))
-        else {
+        let Some(s) = self.slots.get_mut(&slot) else {
             return false;
         };
-        if from == source {
-            return true;
-        }
-        if self.held_by(source) >= self.config.limits.max_pending_per_source
-            || stalled
-                && self.stalled_by.get(&source).copied().unwrap_or(0) + 1
-                    >= self.config.limits.max_pending_per_source
-        {
-            return false;
-        }
-        decrement(&mut self.by_source, from);
-        *self.by_source.entry(source).or_default() += 1;
-        if let Some(s) = self.slots.get_mut(&slot) {
-            s.source = source;
-            if s.stall.is_some() {
-                decrement(&mut self.stalled_by, from);
-                *self.stalled_by.entry(source).or_default() += 1;
-            }
+        let from = std::mem::replace(&mut s.source, source);
+        if from != source {
+            self.share(from, |held| {
+                held.remove(&slot);
+            });
+            self.share(source, |held| {
+                held.insert(slot);
+            });
         }
         true
     }
 
-    /// The carrier holding `slot` starts to stall: `false` when its source
-    /// already has `max_pending_per_source - 1` stalled carriers (so that
-    /// it always keeps a slot for a new attempt), the listener's stalled
-    /// carriers hold half of `max_pending` (rounded down), or the slot is
-    /// not held; the carrier is then closed at once (`stall_overflow`).
-    /// Until [`ListenerCore::unstall`] or [`ListenerCore::release`]; a new
-    /// carrier may evict it meanwhile ([`ListenerCore::enter`]).
+    /// The carrier holding `slot` starts to stall, until
+    /// [`ListenerCore::unstall`] or [`ListenerCore::release`]: the first to
+    /// give way to a new one ([`ListenerCore::enter`]). `false` when the slot
+    /// is not held any more.
     pub fn stall(&mut self, slot: Slot) -> bool {
-        let Some(s) = self.slots.get(&slot) else {
+        let Some(s) = self.slots.get_mut(&slot) else {
             return false;
         };
         if s.stall.is_some() {
             return true;
         }
-        let source = s.source;
-        let per = self.stalled_by.get(&source).copied().unwrap_or(0);
-        if per + 1 >= self.config.limits.max_pending_per_source
-            || self
-                .config
-                .limits
-                .max_pending
-                .is_some_and(|max| self.stalls.len() >= max / 2)
-        {
-            return false;
-        }
-        let seq = self.stall_seq;
+        s.stall = Some(self.stall_seq);
+        self.stalls.insert(self.stall_seq, slot);
         self.stall_seq += 1;
-        self.stalls.insert(seq, slot);
-        *self.stalled_by.entry(source).or_default() += 1;
-        if let Some(s) = self.slots.get_mut(&slot) {
-            s.stall = Some(seq);
-        }
         true
     }
 
@@ -1403,9 +1406,7 @@ impl ListenerCore {
             return false;
         };
         if let Some(seq) = s.stall.take() {
-            let source = s.source;
             self.stalls.remove(&seq);
-            decrement(&mut self.stalled_by, source);
         }
         true
     }
@@ -1420,13 +1421,10 @@ impl ListenerCore {
         (self.slot_count(), self.held_by(source))
     }
 
-    /// The carriers stalled now: the listener's, and `source`'s.
+    /// The carriers stalled now.
     #[must_use]
-    pub fn stalled(&self, source: u64) -> (usize, usize) {
-        (
-            self.stalls.len(),
-            self.stalled_by.get(&source).copied().unwrap_or(0),
-        )
+    pub fn stalled(&self) -> usize {
+        self.stalls.len()
     }
 
     fn find(&mut self, id: CarrierId) -> Option<usize> {
@@ -1652,16 +1650,6 @@ impl ListenerCore {
     }
 }
 
-/// Takes one from `source`'s count, forgetting it at 0.
-fn decrement(counts: &mut HashMap<u64, usize>, source: u64) {
-    if let Some(n) = counts.get_mut(&source) {
-        *n -= 1;
-        if *n == 0 {
-            counts.remove(&source);
-        }
-    }
-}
-
 /// The `PIPE_LANE` that begins the first record held in `buf` (byte-stream
 /// framing), once it decodes: the lane, with the bytes (taken), or a
 /// rejection when the record holds no valid `PIPE_LANE` first.
@@ -1751,7 +1739,7 @@ impl LaneProbe {
 
 /// What the listener's admission ([`crate::ListenerConfig::admission`])
 /// decided ([`ListenerStats::admission`]): counts since the listener was
-/// made, each carrier that took a source slot counted once its outcome is
+/// made, each carrier that took a slot counted once its outcome is
 /// known, all 0 without an admission.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -1774,11 +1762,6 @@ pub struct AdmissionStats {
     /// first message to decide on, an oversized first message on an ordinary
     /// carrier, or a deferred decision whose carrier ended first.
     pub closed: u64,
-    /// An admission stall the listener could not carry out: its source already stalled
-    /// `max_pending_per_source - 1` carriers
-    /// ([`ListenerLimits::max_pending_per_source`]), the listener's stalls held half of
-    /// [`ListenerLimits::max_pending`], or the listener closed meanwhile. Closed at once.
-    pub stall_overflow: u64,
     /// After an upgrade deferred the decision, the first message was longer
     /// than [`crate::Admission::with_max_message`]: closed without a decision.
     pub too_large: u64,
@@ -1841,14 +1824,14 @@ pub struct ListenerStats {
     pub setup_failures: u64,
     /// Inputs closed without a distinguishable reason: unknown,
     /// unauthenticated or replayed joins, lanes that name no pipe, or not
-    /// zmux at all ([`HandleError::Rejected`]); and new carriers closed at once
-    /// because every slot of [`ListenerLimits::max_pending`] was taken and none
-    /// was stalled. An admission's decisions count in [`ListenerStats::admission`]
-    /// only, and a stalled carrier closed to make room is not counted again.
+    /// zmux at all ([`HandleError::Rejected`]). An admission's decisions count in
+    /// [`ListenerStats::admission`] only, and a stalled carrier displaced by a new
+    /// one is not counted again.
     pub rejected: u64,
     /// Inputs refused at a limit: of the listener, its memory budget
-    /// included, with an admission or without, of its source (a
-    /// carrier refused its source slot, before any handshake), of the
+    /// included, with an admission or without (a carrier refused a slot of
+    /// [`ListenerLimits::max_pending`], before any handshake, or displaced
+    /// from it), of the
     /// session (a join closed with `ZMUX_PIPE_RESOURCE_LIMIT`), new sessions
     #[cfg_attr(
         feature = "tokio",
@@ -1958,7 +1941,7 @@ mod tests {
     fn taken(e: Entered) -> (Slot, Option<Slot>) {
         match e {
             Entered::Taken { slot, evicted } => (slot, evicted),
-            other => panic!("not taken: {other:?}"),
+            Entered::Full => panic!("not taken"),
         }
     }
 
@@ -2019,18 +2002,61 @@ mod tests {
         assert!(c.validate().is_err());
     }
 
+    fn listener(max_pending: Option<usize>) -> ListenerCore {
+        let mut config = ListenerConfig::default();
+        config.limits.max_pending = max_pending;
+        ListenerCore::new(config)
+    }
+
+    /// One source may hold every slot until another asks: the newest
+    /// carriers of the source with the most then give way, until the shares
+    /// are equal.
     #[test]
-    fn per_source_limit() {
-        let mut l = ListenerCore::new(ListenerConfig::default());
-        let a = source_name("a");
-        for _ in 0..8 {
-            let (slot, _) = taken(l.enter(a));
-            l.open(Some(slot), Framing::ByteStream);
+    fn a_full_listener_shares_its_slots() {
+        let mut full = listener(Some(6));
+        let [a, b, c, other] = ["a", "b", "c", "other"].map(source_name);
+        let slots: Vec<_> = (0..6).map(|_| taken(full.enter(a)).0).collect();
+        assert_eq!(full.enter(a), Entered::Full, "it has more than a share");
+        for n in 0..3 {
+            let (_, evicted) = taken(full.enter(b));
+            assert_eq!(evicted, Some(slots[5 - n]), "the newest first");
+            full.release(slots[5 - n]);
         }
-        assert_eq!(l.enter(a), Entered::SourceFull);
-        let (slot, _) = taken(l.enter(source_name("b")));
-        l.open(Some(slot), Framing::ByteStream);
-        assert_eq!(l.held(a), (9, 8));
+        assert_eq!((full.held(a), full.held(b)), ((6, 3), (6, 3)));
+        assert_eq!(full.enter(b), Entered::Full, "equal shares");
+        assert_eq!(full.enter(a), Entered::Full);
+        // Two sources hold the most: a third takes its share from both.
+        for _ in 0..2 {
+            let evicted = taken(full.enter(c)).1.expect("one gives way");
+            full.release(evicted);
+        }
+        assert_eq!(
+            (full.held(a), full.held(b), full.held(c)),
+            ((6, 2), (6, 2), (6, 2))
+        );
+        assert_eq!(full.enter(c), Entered::Full);
+        // One ahead of a fourth: the oldest carrier of those gives way.
+        taken(full.enter(other));
+        let oldest = *full.by_source[&b].first().unwrap();
+        assert_eq!(full.held_by(a), 1);
+        assert_eq!(taken(full.enter(other)).1, Some(oldest));
+        assert_eq!(full.held(other), (6, 2));
+    }
+
+    /// Sources that hold a slot each do not keep another one out: the oldest
+    /// carrier gives way.
+    #[test]
+    fn many_sources_share_the_slots() {
+        let mut l = listener(Some(3));
+        let slots: Vec<_> = (0..3).map(|n| taken(l.enter(n)).0).collect();
+        for (n, slot) in slots.iter().enumerate() {
+            assert_eq!(taken(l.enter(10 + n as u64)).1, Some(*slot));
+        }
+        // Not more carriers than slots are ending at a time.
+        assert_eq!(l.enter(20), Entered::Full);
+        l.release(slots[0]);
+        taken(l.enter(20));
+        assert_eq!(l.slot_count(), 3);
     }
 
     /// `set_limits` validates, round-trips, bounds the next decision without
@@ -2039,34 +2065,30 @@ mod tests {
     fn set_limits_applies_to_what_comes_next() {
         let mut l = ListenerCore::new(ListenerConfig::default());
         let a = source_name("a");
-        let (slot, _) = taken(l.enter(a));
-        l.open(Some(slot), Framing::ByteStream);
+        for _ in 0..2 {
+            let (slot, _) = taken(l.enter(a));
+            l.open(Some(slot), Framing::ByteStream);
+        }
         let mut lim = l.config().limits;
         assert_eq!(lim, ListenerLimits::default().resolved());
-        lim.max_pending_per_source = 1;
+        lim.max_pending = Some(0);
         assert!(l.set_limits(lim).is_err());
         assert_eq!(l.config().limits, ListenerLimits::default().resolved());
-        lim.max_pending_per_source = 2;
-        lim.max_pending = None;
+        lim.max_pending = Some(1);
         lim.first_record_timeout = Duration::MAX;
         l.set_limits(lim).unwrap();
         assert_eq!(l.config().limits, lim);
-        let (slot, _) = taken(l.enter(a));
-        l.open(Some(slot), Framing::ByteStream);
-        assert_eq!(l.enter(a), Entered::SourceFull);
+        assert_eq!(l.held(a), (2, 2));
+        assert_eq!(l.enter(a), Entered::Full);
     }
 
     #[test]
     fn slots_are_held_until_released() {
-        let mut l = ListenerCore::new({
-            let mut c = ListenerConfig::default();
-            c.limits.max_pending_per_source = 2;
-            c
-        });
+        let mut l = listener(Some(2));
         let (a, b) = (source_name("a"), source_name("b"));
         let (s1, _) = taken(l.enter(a));
         let (s2, _) = taken(l.enter(a));
-        assert_eq!(l.enter(a), Entered::SourceFull);
+        assert_eq!(l.enter(a), Entered::Full);
         // A slot its holder keeps does not end with the classification.
         let id = l.open(None, Framing::ByteStream);
         l.done(id);
@@ -2074,100 +2096,46 @@ mod tests {
         l.release(s1);
         l.release(s1);
         assert_eq!(l.held(a), (1, 1));
-        // Moved to another source, it frees its share of the first.
+        // Counted for another source, it frees its share of the first.
         assert!(l.move_slot(s2, b));
-        assert_eq!(l.held(a), (1, 0));
+        assert_eq!((l.held(a), l.held(b)), ((1, 0), (1, 1)));
+        assert!(l.move_slot(s2, b));
         taken(l.enter(a));
-        taken(l.enter(a));
-        assert!(!l.move_slot(s2, a), "a holds its share");
+        assert!(l.move_slot(s2, a));
+        assert_eq!((l.held(a), l.held(b)), ((2, 2), (2, 0)));
+        l.release(s2);
+        assert!(!l.move_slot(s2, b), "not held any more");
     }
 
-    /// A stalled slot moves only to a source with room for one more stall.
+    /// A new carrier with every slot taken displaces the oldest stall before
+    /// anything else.
     #[test]
-    fn a_stalled_slot_moves_within_the_stall_share() {
-        let mut l = ListenerCore::new({
-            let mut c = ListenerConfig::default();
-            c.limits.max_pending = None;
-            c.limits.max_pending_per_source = 3;
-            c
-        });
-        let (a, b) = (source_name("a"), source_name("b"));
-        let (b1, _) = taken(l.enter(b));
-        let (b2, _) = taken(l.enter(b));
-        assert!(l.stall(b1) && l.stall(b2));
-        let (a1, _) = taken(l.enter(a));
-        let (a2, _) = taken(l.enter(a));
-        assert!(l.stall(a1));
-        // b holds two stalls, its share: a third would be one too many.
-        assert!(!l.move_slot(a1, b));
-        assert_eq!(l.stalled(b), (3, 2));
-        assert_eq!(l.stalled(a), (3, 1));
-        // A slot that does not stall still moves.
-        assert!(l.move_slot(a2, b));
-        l.release(b1);
-        assert!(l.move_slot(a1, b));
-        assert_eq!(l.stalled(b), (2, 2));
-    }
-
-    /// The listener's bound: a stall holds at most half of it; a new carrier with every
-    /// slot taken evicts the oldest stall, and is refused when none is stalled.
-    #[test]
-    fn the_global_bound_evicts_the_oldest_stall() {
-        let mut l = ListenerCore::new({
-            let mut c = ListenerConfig::default();
-            c.limits.max_pending = Some(4);
-            c
-        });
+    fn the_oldest_stall_gives_way_first() {
+        let mut l = listener(Some(4));
         let slots: Vec<_> = (0..4).map(|n| taken(l.enter(n)).0).collect();
-        assert_eq!(l.enter(9), Entered::Full);
-        assert!(l.stall(slots[1]) && l.stall(slots[0]));
-        assert!(!l.stall(slots[2]), "stalls hold at most half");
-        assert_eq!(l.stalled(0), (2, 1));
+        assert!(l.stall(slots[1]) && l.stall(slots[0]) && l.stall(slots[2]));
+        assert_eq!(l.stalled(), 3);
         let (_, evicted) = taken(l.enter(9));
         assert_eq!(evicted, Some(slots[1]), "the stall that began first");
         assert!(!l.unstall(slots[1]), "evicted: its slot is gone");
-        assert_eq!(l.stalled(0), (1, 1));
-        let (_, evicted) = taken(l.enter(9));
-        assert_eq!(evicted, Some(slots[0]));
+        assert!(!l.stall(slots[1]));
+        assert_eq!(l.stalled(), 2);
+        // Moving a stalled slot leaves its stall as it was.
+        assert!(l.move_slot(slots[0], 9));
+        for slot in [slots[0], slots[2]] {
+            assert_eq!(taken(l.enter(9)).1, Some(slot));
+        }
         assert_eq!(l.enter(9), Entered::Full);
-        assert_eq!(l.held(9), (4, 2));
+        assert_eq!(l.held(9), (4, 3));
     }
 
-    /// With one slot, half of it rounded down is none: no carrier stalls,
-    /// so a carrier holding the slot is never one to evict, and a new one
-    /// finds the listener full.
+    /// Unlimited, the listener refuses no carrier and no stall.
     #[test]
-    fn one_slot_stalls_nothing() {
-        let mut l = ListenerCore::new({
-            let mut c = ListenerConfig::default();
-            c.limits.max_pending = Some(1);
-            c
-        });
-        let (slot, _) = taken(l.enter(0));
-        assert!(!l.stall(slot), "half of one slot, rounded down, is none");
-        assert_eq!(l.enter(1), Entered::Full);
-        l.release(slot);
-        let (_, evicted) = taken(l.enter(1));
-        assert_eq!(evicted, None);
-    }
-
-    /// A source stalls at most `max_pending_per_source - 1` carriers; unlimited, the
-    /// listener never refuses for its own bound.
-    #[test]
-    fn a_source_keeps_a_slot_and_unlimited_never_fills() {
-        let mut l = ListenerCore::new({
-            let mut c = ListenerConfig::default();
-            c.limits.max_pending = None;
-            c.limits.max_pending_per_source = 3;
-            c
-        });
-        let a: Vec<_> = (0..3).map(|_| taken(l.enter(1)).0).collect();
-        assert!(l.stall(a[0]) && l.stall(a[1]));
-        assert!(!l.stall(a[2]));
-        assert!(l.unstall(a[0]));
-        assert!(l.stall(a[2]));
-        for n in 0..10_000 {
-            taken(l.enter(100 + n));
+    fn unlimited_never_fills() {
+        let mut l = listener(None);
+        for _ in 0..3_000 {
+            let (slot, evicted) = taken(l.enter(1));
+            assert!(evicted.is_none() && l.stall(slot));
         }
     }
 
@@ -2221,15 +2189,12 @@ mod tests {
     }
 
     /// A prefix changed while slots are held: new arrivals are counted
-    /// under the new prefix, and every held slot releases, stalls and
-    /// unstalls under the key it took on arrival. Invalid prefixes change
+    /// under the new prefix, and every held slot releases under the key it
+    /// took on arrival. Invalid prefixes change
     /// nothing, and the limits read back carry the defaults.
     #[test]
     fn source_prefixes_hot() {
-        let limits = ListenerLimits {
-            max_pending_per_source: 3,
-            ..ListenerLimits::default()
-        };
+        let limits = ListenerLimits::default();
         let mut l = ListenerCore::new(ListenerConfig {
             limits,
             ..ListenerConfig::default()
@@ -2271,9 +2236,8 @@ mod tests {
         let s3 = taken(l.enter(key(&l, b)));
         let s4 = taken(l.enter(key(&l, mapped)));
         let s5 = taken(l.enter(key(&l, a)));
-        assert!(matches!(l.enter(key(&l, b)), Entered::SourceFull));
         assert_eq!((l.held_by(old_a), l.held_by(new)), (2, 3));
-        assert_eq!(l.stalled_by.get(&old_a), Some(&1));
+        assert_eq!(l.stalled(), 1);
         // Old slots, the stalled one too, release under the old key, new
         // ones under the new.
         l.release(s1);
@@ -2283,7 +2247,7 @@ mod tests {
             l.release(s);
         }
         assert_eq!(l.held_by(new), 0);
-        assert!(l.stalled_by.is_empty() && l.by_source.is_empty());
+        assert!(l.stalls.is_empty() && l.by_source.is_empty() && l.shares.is_empty());
         // 0 is one source for the whole family.
         l.set_limits(ListenerLimits {
             source_prefix_v4: Some(0),
@@ -2299,12 +2263,12 @@ mod tests {
         for bad in [
             ListenerLimits {
                 source_prefix_v4: Some(33),
-                max_pending_per_source: 5,
+                max_pending: Some(5),
                 ..limits
             },
             ListenerLimits {
                 source_prefix_v6: Some(129),
-                max_pending_per_source: 5,
+                max_pending: Some(5),
                 ..limits
             },
         ] {

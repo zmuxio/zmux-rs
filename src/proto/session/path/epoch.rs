@@ -418,44 +418,53 @@ impl SessionCore {
         )
     }
 
-    /// Whether `SESSION_EPOCH` goes on pipe `id`: an epoch pipe that is not
-    /// held.
     fn epoch_send_pipe(&self, id: u64) -> bool {
+        let Some(a) = self.att(id) else { return false };
         self.epoch_pipe(id)
             && crate::proto::session::hold::may_send(
-                self.att(id).is_some_and(Attachment::held),
+                a.held(),
                 crate::proto::session::hold::SendClass::Control,
             )
+            && a.out().is_some_and(|o| {
+                o.is_live() && !o.in_handshake() && !o.shutdown_pending() && !o.writes_ended()
+            })
+    }
+
+    fn active_epochs(&self) -> Option<&Epochs> {
+        if self.state >= State::Closing || self.state == State::Establishing {
+            return None;
+        }
+        let mp = self.mp.as_deref()?;
+        mp.keys.ready()?;
+        Some(&mp.epochs)
+    }
+
+    /// A join or Hold release rechecks a policy that had no usable pipe.
+    fn offer_at(&self, ep: &Epochs) -> Option<Instant> {
+        if self.mp().keys.ready()?.groups.is_empty() {
+            return None;
+        }
+        let policy = self.config.security.epoch_policy;
+        let at = if ep.wanted || policy.joins.is_some_and(|n| ep.joins >= n) {
+            ep.stable_at
+        } else {
+            ep.stable_at.checked_add(policy.period?)?
+        };
+        self.atts
+            .iter()
+            .any(|a| self.epoch_send_pipe(a.id()))
+            .then_some(at)
     }
 
     /// Moves the exchange on by time: the old epoch's deletion, a wanted offer, the
     /// policy's own advances.
     pub(in crate::proto::session) fn epoch_progress(&mut self, now: Instant) {
-        if self.state >= State::Closing || self.state == State::Establishing {
-            return;
-        }
-        let Some(mp) = self.mp.as_deref() else {
+        let Some(ep) = self.active_epochs() else {
             return;
         };
-        if mp.keys.ready().is_none() {
-            return;
-        }
-        match mp.epochs.st {
-            St::Switched { .. } if mp.epochs.previous_expired(now) => {
-                self.enter_stable(now);
-            }
-            St::Stable => {
-                let policy = self.config.security.epoch_policy;
-                let ep = &self.mp().epochs;
-                let due = ep.wanted
-                    || policy
-                        .period
-                        .is_some_and(|p| now.saturating_duration_since(ep.stable_at) >= p)
-                    || policy.joins.is_some_and(|n| ep.joins >= n);
-                if due && self.atts.iter().any(|a| self.epoch_send_pipe(a.id())) {
-                    self.send_offer();
-                }
-            }
+        match ep.st {
+            St::Switched { .. } if ep.previous_expired(now) => self.enter_stable(now),
+            St::Stable if self.offer_at(ep).is_some_and(|at| at <= now) => self.send_offer(),
             _ => {}
         }
     }
@@ -465,6 +474,7 @@ impl SessionCore {
             return;
         };
         let Ok((share, kex)) = group.initiate() else {
+            self.fail_internal("epoch key generation failed", self.now);
             return;
         };
         let d = self.mp().epochs.d;
@@ -791,45 +801,41 @@ impl SessionCore {
         }
     }
 
-    /// Whether pipe `id` owes an epoch frame now.
-    pub(in crate::proto::session) fn epoch_owed(&self, id: u64, now: Instant) -> bool {
-        let Some(ep) = self.epochs() else {
-            return false;
-        };
-        if ep.own.is_none() || !self.epoch_send_pipe(id) {
-            return false;
+    /// Lane zero carries the frame. A writable report makes overdue work visible again.
+    fn epoch_send_at(&self, id: u64, sent: Option<Instant>) -> Option<Instant> {
+        if !self.epoch_send_pipe(id)
+            || !self.out_ref(id).is_some_and(|o| o.open() && o.write_idle())
+        {
+            return None;
         }
-        match ep.sent.iter().find(|(p, _)| *p == id) {
-            None => true,
-            Some((_, at)) => now.saturating_duration_since(*at) >= self.pipe_probe_interval(id),
+        match sent {
+            None => Some(self.now),
+            Some(at) => at.checked_add(self.pipe_probe_interval(id)),
         }
     }
 
-    /// The next time the exchange moves on by itself: a repeat, the deletion of the old
-    /// epoch, an offer the policy holds back.
-    pub(in crate::proto::session) fn epoch_deadline(&self) -> Option<Instant> {
-        let ep = self.epochs()?;
-        let mut next: Option<Instant> = None;
-        let mut at = |t: Option<Instant>| {
-            if let Some(t) = t {
-                next = Some(next.map_or(t, |n| n.min(t)));
-            }
+    pub(in crate::proto::session) fn epoch_owed(&self, id: u64, now: Instant) -> bool {
+        let Some(ep) = self.active_epochs().filter(|ep| ep.own.is_some()) else {
+            return false;
         };
-        if ep.own.is_some() {
-            for &(p, sent) in &ep.sent {
-                at(sent.checked_add(self.pipe_probe_interval(p)));
-            }
-        }
-        match ep.st {
-            St::Switched { since } => at(since.checked_add(EPOCH_RETENTION)),
-            St::Stable => {
-                if let Some(p) = self.config.security.epoch_policy.period {
-                    at(ep.stable_at.checked_add(p));
-                }
-            }
-            _ => {}
-        }
-        next
+        let sent = ep.sent.iter().find(|(p, _)| *p == id).map(|&(_, at)| at);
+        self.epoch_send_at(id, sent).is_some_and(|at| at <= now)
+    }
+
+    pub(in crate::proto::session) fn epoch_deadline(&self) -> Option<Instant> {
+        let ep = self.active_epochs()?;
+        let transition = match ep.st {
+            St::Switched { since } => since.checked_add(EPOCH_RETENTION),
+            St::Stable => self.offer_at(ep),
+            _ => None,
+        };
+        // Like delayed ACKs, due repeats belong to the writer, even if shaping delays it.
+        ep.sent
+            .iter()
+            .filter_map(|&(id, sent)| self.epoch_send_at(id, Some(sent)))
+            .filter(|&at| at > self.now)
+            .chain(transition)
+            .min()
     }
 
     /// Writes the epoch frame pipe `id` owes; `false` when the record is full.
@@ -908,5 +914,129 @@ mod policy_tests {
         ] {
             assert!(ok.validate().is_ok(), "{ok:?}");
         }
+    }
+}
+
+#[cfg(test)]
+mod timer_tests {
+    use super::*;
+    use crate::proto::listener::{ListenerConfig, ListenerCore};
+    use crate::proto::record::Framing;
+    use crate::proto::session::sched::tests::{config, join, pump};
+    use crate::proto::session::{
+        PipeId, PipeOptions, PipeUpdate, PipeWrite, Role, Scheduler, TransmitBuf,
+    };
+
+    const BS: Framing = Framing::ByteStream;
+    const PERIOD: Duration = Duration::from_millis(100);
+
+    fn pair() -> [SessionCore; 2] {
+        let now = Instant::now();
+        let mut ends = [Role::Client, Role::Server].map(|role| {
+            let mut cfg = config(Scheduler::Affinity);
+            cfg.scheduling.liveness.probe_interval = Some(Cap::Fixed(Duration::from_secs(1)));
+            cfg.security.epoch_policy = EpochPolicy {
+                period: Some(PERIOD),
+                ..EpochPolicy::MANUAL
+            };
+            if role == Role::Server {
+                cfg.locator = b"server".to_vec();
+            }
+            let mut s = SessionCore::new(cfg, role, None, now).unwrap();
+            s.attach_pipe(PipeId(0), BS, now);
+            s
+        });
+        let [a, b] = &mut ends;
+        pump(a, b, &[0], now);
+        ends
+    }
+
+    fn attach(a: &mut SessionCore, b: &mut SessionCore) -> PipeId {
+        let now = a.now;
+        let id = a
+            .add_pipe(
+                Some(BS),
+                Some(BS),
+                &PipeOptions::default(),
+                RecordMode::Sealed,
+                None,
+                now,
+            )
+            .unwrap();
+        join(
+            a,
+            b,
+            &mut ListenerCore::new(ListenerConfig::default()),
+            id,
+            now,
+        );
+        id
+    }
+
+    fn hold(a: &mut SessionCore, id: PipeId, held: bool) {
+        a.update_pipe(
+            id,
+            &PipeUpdate {
+                hold: crate::Change::Set(held),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    }
+
+    fn send(a: &mut SessionCore, id: PipeId, now: Instant) {
+        assert!(a.wants_write(id));
+        let mut out = TransmitBuf::default();
+        a.poll_transmit(id, now, &mut out);
+        assert_eq!(a.mp().epochs.sent, [(id.0, now)]);
+        a.pipe_written(id, out.stream_len(), now);
+    }
+
+    #[test]
+    fn overdue_offer_starts_on_join_or_release() {
+        for held in [false, true] {
+            let [mut a, mut b] = pair();
+            let id = held.then(|| attach(&mut a, &mut b));
+            if let Some(id) = id {
+                hold(&mut a, id, true);
+            }
+            let now = a.now + PERIOD;
+            a.handle_timeout(now);
+            a.assert_future_timeout(now);
+            assert!(matches!(a.mp().epochs.st, St::Stable));
+            let id = if let Some(id) = id {
+                hold(&mut a, id, false);
+                id
+            } else {
+                attach(&mut a, &mut b)
+            };
+            send(&mut a, id, now);
+        }
+    }
+
+    #[test]
+    fn repeat_waits_for_carrier() {
+        let [mut a, mut b] = pair();
+        let id = attach(&mut a, &mut b);
+        let now = a.now + PERIOD;
+        a.handle_timeout(now);
+        send(&mut a, id, now);
+        let due = now + a.pipe_probe_interval(id.0);
+        assert_eq!(a.epoch_deadline(), Some(due));
+        a.pipe_write(id, PipeWrite::returned(now, now, 0, true), now);
+        assert_eq!(a.epoch_deadline(), None);
+        a.handle_timeout(due);
+        assert!(!a.epoch_owed(id.0, due));
+        a.assert_future_timeout(due);
+        a.pipe_write(id, PipeWrite::returned(due, due, 0, false), due);
+        assert!(a.epoch_owed(id.0, due));
+        hold(&mut a, id, true);
+        a.assert_future_timeout(due);
+        hold(&mut a, id, false);
+        assert!(a.epoch_owed(id.0, due));
+        send(&mut a, id, due);
+        a.write_failed(id, std::io::ErrorKind::BrokenPipe, due);
+        assert_eq!(a.epoch_deadline(), None);
+        a.assert_future_timeout(due);
     }
 }

@@ -26,7 +26,7 @@ fn config() -> Config {
         ..Default::default()
     };
     c.timeouts.max_idle_timeout = None;
-    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.resume_timeout = Some(Duration::from_secs(3600));
     c
 }
 
@@ -206,7 +206,7 @@ async fn group_without_join_room(affinity: Option<QuotaAffinity>) {
         ))
         .unwrap();
         let start = tokio::time::Instant::now();
-        let base = client.membership().capacity().members[0].id;
+        let base = client.snapshot().capacity.members[0].id;
         let mut groups = vec![group("ga", "a", 1), group("gb", "b", 1)];
         groups[0].quotas[0].affinity = affinity;
         let control = controller
@@ -308,7 +308,7 @@ async fn upgrade_without_join_room(affinity: Option<QuotaAffinity>) {
             .unwrap();
         control
             .subscribe()
-            .wait_for(|s| s.deficits.is_empty() && s.members.len() == 2)
+            .wait_for(|s| s.deficits.is_empty() && client.snapshot().capacity.members.len() == 2)
             .await
             .unwrap();
         assert_eq!(called(&calls, 1).await[0].0, "b");

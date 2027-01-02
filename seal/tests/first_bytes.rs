@@ -107,7 +107,7 @@ async fn profiles_with_a_key_carry_the_parameters_in_message_2() {
             b"first bytes"
         );
         drop(bounded(echo).await.unwrap());
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -209,7 +209,7 @@ async fn profiles_with_a_key_send_the_parameters_after_the_handshake_when_they_d
             b"after handshake"
         );
         drop(bounded(echo).await.unwrap());
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -274,7 +274,7 @@ async fn commit_refusal_closes_the_session_presented_in_message_2() {
         assert_eq!(l.stats().sessions, 0);
         assert_eq!(l.stats().rejected, 1);
         assert_eq!(relay.units.load(Ordering::SeqCst), 2);
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
         assert_eq!(
             bounded(handled).await.unwrap(),
             Err(zmux::HandleError::HostRefused(Box::new(refusal)))
@@ -372,7 +372,6 @@ async fn unfinished_handshakes_leave_room() {
     let budget = zmux::MemoryBudget::new(Some(32 << 20));
     let mut limits = ListenerConfig::default();
     limits.memory_budget = Some(budget.clone());
-    limits.limits.max_pending_per_source = STOPPED + 2;
     let l = listener_with(vec![1], None, limits);
     let mut stopped = Vec::new();
     for _ in 0..STOPPED {
@@ -400,7 +399,7 @@ async fn unfinished_handshakes_leave_room() {
     let s = bounded(l.accept()).await.unwrap();
     bounded(handled).await.unwrap().unwrap();
     assert!(budget.used() > held);
-    c.close(zmux::VarInt::ZERO, b"").await;
+    let _ = c.close(zmux::VarInt::ZERO, b"").await;
     bounded(s.closed()).await;
     drop((c, s));
     for (p, relay, handled) in stopped {
@@ -439,7 +438,7 @@ async fn profiles_without_a_key_send_the_parameters_at_completion() {
         // The parameters came as a unit of their own, after message 2.
         assert!(relay.units.load(Ordering::SeqCst) >= 2);
         drop(s);
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -482,7 +481,7 @@ async fn a_locator_from_message_2_is_unusable_before_message_3() {
     bounded(early.wait_joined()).await.unwrap();
     assert_eq!(l.stats().joins, 1);
     drop(s);
-    c.close(zmux::VarInt::ZERO, b"").await;
+    let _ = c.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A gate that knows two Handles.
@@ -598,7 +597,7 @@ async fn the_parameters_follow_the_configuration_chosen_by_handle() {
             Some(key.handle.clone())
         );
         drop(s);
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
     assert_eq!(seen.lock().unwrap().len(), 2);
 }

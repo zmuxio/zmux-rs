@@ -14,8 +14,12 @@ use std::time::Duration;
 
 use proxy::Profile;
 use tokio::net::{TcpListener, TcpStream};
+use zmux::adapter::redirect::Origin;
 use zmux::control::{ControllerError, ControllerOptions, SessionController, SessionTarget};
-use zmux::{Admission, CandidateOutcome, CarrierKind, Config, Listener, ListenerConfig, Session};
+use zmux::{
+    Admission, CandidateOutcome, CarrierKind, Config, Listener, ListenerConfig, Session,
+    SessionEvent,
+};
 use zmux_http::{Endpoint, ExchangeOptions, ExchangeServer, Options};
 
 const PSK: &[u8] = b"an exchange key";
@@ -93,9 +97,9 @@ async fn origin(config: Config) -> (std::net::SocketAddr, Listener) {
 type Connecting =
     std::pin::Pin<Box<dyn Future<Output = std::io::Result<(TcpStream, zmux::CarrierInfo)>> + Send>>;
 
-fn connect(addr: &str) -> impl Fn() -> Connecting + Send + Sync + Clone + 'static {
+fn connect(addr: &str) -> impl Fn(Origin) -> Connecting + Send + Sync + Clone + 'static {
     let addr = addr.to_owned();
-    move || {
+    move |_| {
         let addr = addr.clone();
         Box::pin(async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) })
     }
@@ -163,19 +167,28 @@ async fn works(client: &Session) {
     assert_eq!(r.read_to_end(1024).await.unwrap(), b"through the proxy");
 }
 
-fn tries(s: &Session) -> Vec<(CarrierKind, CandidateOutcome)> {
-    s.stats()
-        .carrier_candidates
-        .iter()
-        .map(|r| (r.kind, r.outcome))
-        .collect()
+/// The candidates that were answered. One without an answer holds up the others
+/// only until it is overdue, and then ends when another brings the session.
+async fn tries(s: &Session) -> Vec<(CarrierKind, CandidateOutcome)> {
+    let mut tries = Vec::new();
+    while let Ok(event) = tokio::time::timeout(Duration::ZERO, s.next_event()).await {
+        if let Some(SessionEvent::CarrierCandidate { kind, outcome, .. }) = event
+            && !matches!(
+                outcome,
+                CandidateOutcome::Cancelled | CandidateOutcome::TimedOut
+            )
+        {
+            tries.push((kind, outcome));
+        }
+    }
+    tries
 }
 
 /// Auto mode without joins takes, per path, the first kind that passes.
 #[test]
 fn auto_picks_the_best_kind_each_path_passes() {
     support::run(4, 90, || async {
-        use CandidateOutcome::{Refused, TimedOut, Usable};
+        use CandidateOutcome::{Refused, Usable};
         use CarrierKind::{Exchange, Split, Streaming, WebSocket};
         tokio::time::timeout(Duration::from_secs(120), async {
             let (origin, _listener) = origin(Config::default()).await;
@@ -192,40 +205,25 @@ fn auto_picks_the_best_kind_each_path_passes() {
                     "reverse proxy",
                     Some(Profile::REVERSE_PROXY),
                     &ORDER,
-                    vec![
-                        (WebSocket, Refused),
-                        (Streaming, TimedOut),
-                        (Split, TimedOut),
-                        (Exchange, Usable),
-                    ],
+                    vec![(WebSocket, Refused), (Exchange, Usable)],
                 ),
                 (
                     "half duplex",
                     Some(Profile::HALF_DUPLEX),
                     &ORDER,
-                    vec![(WebSocket, Refused), (Streaming, TimedOut), (Split, Usable)],
+                    vec![(WebSocket, Refused), (Split, Usable)],
                 ),
                 (
                     "buffering CDN",
                     Some(Profile::BUFFERING_CDN),
                     &ORDER,
-                    vec![
-                        (WebSocket, Refused),
-                        (Streaming, TimedOut),
-                        (Split, TimedOut),
-                        (Exchange, Usable),
-                    ],
+                    vec![(WebSocket, Refused), (Exchange, Usable)],
                 ),
                 (
                     "WebSocket only",
                     Some(Profile::WEBSOCKET_ONLY),
                     &[Streaming, Split, Exchange, WebSocket],
-                    vec![
-                        (Streaming, Refused),
-                        (Split, Refused),
-                        (Exchange, TimedOut),
-                        (WebSocket, Usable),
-                    ],
+                    vec![(Streaming, Refused), (Split, Refused), (WebSocket, Usable)],
                 ),
             ];
             for (name, profile, order, expect) in cases {
@@ -236,9 +234,9 @@ fn auto_picks_the_best_kind_each_path_passes() {
                 let client = open_controller(order, &addr, name)
                     .await
                     .unwrap_or_else(|e| panic!("{name}: {e}"));
-                assert_eq!(tries(&client), expect, "{name}");
+                assert_eq!(tries(&client).await, expect, "{name}");
                 works(&client).await;
-                client.close(zmux::VarInt::ZERO, b"").await;
+                let _ = client.close(zmux::VarInt::ZERO, b"").await;
             }
         })
         .await
@@ -246,7 +244,7 @@ fn auto_picks_the_best_kind_each_path_passes() {
     });
 }
 
-/// An explicit mode reports its kind's failure and tries no other.
+/// An explicit mode reports its kind's failures and tries no other.
 #[test]
 fn explicit_never_falls_back() {
     support::run(4, 90, || async {
@@ -265,13 +263,18 @@ fn explicit_never_falls_back() {
             else {
                 panic!("expected bootstrap failure");
             };
-            assert_eq!(second.results.len(), 1);
+            // A silent attempt is tried again beside itself.
+            assert_ne!(second.results, []);
+            for result in &second.results {
+                assert_eq!(result.kind, CarrierKind::Streaming);
+                assert_ne!(result.outcome, CandidateOutcome::Usable);
+            }
             assert_eq!(listener.stats().sessions, 0);
             let client = open_controller(&[CarrierKind::Exchange], &addr, "single-exchange")
                 .await
                 .unwrap();
             works(&client).await;
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         })
         .await
         .unwrap();
@@ -329,7 +332,7 @@ fn an_exchange_credential_has_the_metadata_of_the_connection() {
         let (addr, _listener) = origin(Config::default()).await;
         let options = exchange_options().with_credential(Arc::new(EncryptedOnly));
         let dial = |info: zmux::CarrierInfo| {
-            let connect = move || {
+            let connect = move |_| {
                 let info = info.clone();
                 async move { Ok((TcpStream::connect(addr).await?, info)) }
             };
@@ -340,7 +343,7 @@ fn an_exchange_credential_has_the_metadata_of_the_connection() {
             .await
             .unwrap();
         works(&session).await;
-        session.close(zmux::VarInt::ZERO, b"").await;
+        let _ = session.close(zmux::VarInt::ZERO, b"").await;
 
         let mut refused = dial(zmux::CarrierInfo::new());
         let error = tokio::time::timeout(

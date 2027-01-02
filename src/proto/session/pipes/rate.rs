@@ -5,27 +5,41 @@ use std::time::{Duration, Instant};
 /// One second in nanoseconds.
 const SECOND: u64 = 1_000_000_000;
 
-/// At most `N` frames of a kind in any one-second interval at a sustained
-/// `N` per second: 8 `PIPE_PING` frames.
+/// A probe request, by the limits it counts against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// A `QX_PING` request.
+    Session,
+    /// A `PIPE_PING`.
+    Pipe,
+    /// The first `PIPE_PING` of a joined pipe, on its own allowance, so that
+    /// a new pipe does not wait behind the probes of the ones it replaces.
+    Joined,
+}
+
+/// The probe requests of a multipath session: in any one-second interval at
+/// most 16, of which 8 `PIPE_PING` frames and 4 more that are each the first
+/// one of a joined pipe.
 ///
 /// A sliding window, not a token bucket: a bucket of `N` tokens refilled at
 /// `N` per second lets almost `2N` frames into one second. The window keeps
-/// the send times of the last `N` frames inline, as their ages in
-/// nanoseconds before the latest one (saturated far above a second), so a
-/// session holds no allocation for it.
+/// the send times of the last 16 inline, as their ages in nanoseconds before
+/// the latest one (saturated far above a second).
 #[derive(Debug, Clone)]
-pub(crate) struct RateLimiter<const N: usize> {
-    /// When the latest frame was sent (`None`: no frame yet).
+pub(crate) struct ProbeLimit {
+    /// When the latest one was sent (`None`: none yet).
     latest: Option<Instant>,
-    /// The age of each of the last `N` send times at `latest`.
-    ages: [u32; N],
+    /// The age of each of the last send times at `latest`.
+    ages: [u32; Self::ALL],
+    kinds: [Probe; Self::ALL],
 }
 
-impl<const N: usize> Default for RateLimiter<N> {
+impl Default for ProbeLimit {
     fn default() -> Self {
         Self {
             latest: None,
-            ages: [u32::MAX; N],
+            ages: [u32::MAX; Self::ALL],
+            kinds: [Probe::Session; Self::ALL],
         }
     }
 }
@@ -35,11 +49,30 @@ fn nanos(d: Duration) -> u64 {
     u64::try_from(d.as_nanos()).unwrap_or(u64::MAX)
 }
 
-impl<const N: usize> RateLimiter<N> {
-    /// Frames that may be sent at `now`.
-    pub(crate) fn available(&self, now: Instant) -> usize {
+impl ProbeLimit {
+    const ALL: usize = 16;
+
+    /// The ages that count against the allowance of `kind`, and its size.
+    /// `Session` has none but the common one, which covers every kind.
+    fn allowance(&self, kind: Probe) -> ([u32; Self::ALL], usize) {
+        let size = match kind {
+            Probe::Session => return (self.ages, Self::ALL),
+            Probe::Pipe => 8,
+            Probe::Joined => 4,
+        };
+        let mut ages = self.ages;
+        for (age, &sent) in ages.iter_mut().zip(&self.kinds) {
+            if sent != kind {
+                *age = u32::MAX;
+            }
+        }
+        (ages, size)
+    }
+
+    /// How many of `kind` may be sent at `now`.
+    pub(crate) fn available(&self, kind: Probe, now: Instant) -> usize {
         let Some(latest) = self.latest else {
-            return N;
+            return self.allowance(kind).1;
         };
         // A send time t frees its slot once now - t >= 1 s, with
         // t = latest - age.
@@ -47,27 +80,33 @@ impl<const N: usize> RateLimiter<N> {
             nanos(now.saturating_duration_since(latest)),
             nanos(latest.saturating_duration_since(now)),
         );
-        self.ages
-            .iter()
-            .filter(|&&a| (u64::from(a) + ahead) >= SECOND.saturating_add(behind))
-            .count()
+        let free = |kind| {
+            let (ages, size) = self.allowance(kind);
+            let taken = ages
+                .iter()
+                .filter(|&&a| (u64::from(a) + ahead) < SECOND.saturating_add(behind))
+                .count();
+            size.saturating_sub(taken)
+        };
+        free(kind).min(free(Probe::Session))
     }
 
-    /// When enough of the rolling window is free for the requested slots.
-    pub(crate) fn slots_at(&self, now: Instant, count: usize) -> Option<Instant> {
-        if count > N {
-            return None;
-        }
-        if self.available(now) >= count {
+    /// When `count` of `kind` may be sent; `None`: never that many at once.
+    pub(crate) fn slots_at(&self, kind: Probe, now: Instant, count: usize) -> Option<Instant> {
+        if self.available(kind, now) >= count {
             return Some(now);
         }
-        let mut ages = self.ages;
-        let (_, age, _) = ages.select_nth_unstable(N - count);
-        (self.latest? + Duration::from_secs(1)).checked_sub(Duration::from_nanos(u64::from(*age)))
+        let at = |kind| {
+            let (mut ages, size) = self.allowance(kind);
+            let (_, age, _) = ages.select_nth_unstable(size.checked_sub(count)?);
+            (self.latest? + Duration::from_secs(1))
+                .checked_sub(Duration::from_nanos(u64::from(*age)))
+        };
+        Some(at(kind)?.max(at(Probe::Session)?).max(now))
     }
 
-    /// Records a frame sent at `now` (replacing the oldest entry).
-    pub(crate) fn record(&mut self, now: Instant) {
+    /// Records one of `kind` sent at `now`, in place of the oldest.
+    pub(crate) fn record(&mut self, kind: Probe, now: Instant) {
         let age = match self.latest {
             Some(latest) if now < latest => nanos(latest - now),
             latest => {
@@ -79,8 +118,14 @@ impl<const N: usize> RateLimiter<N> {
                 0
             }
         };
-        if let Some(oldest) = self.ages.iter_mut().max() {
+        if let Some((oldest, sent)) = self
+            .ages
+            .iter_mut()
+            .zip(&mut self.kinds)
+            .max_by_key(|e| *e.0)
+        {
             *oldest = u32::try_from(age).unwrap_or(u32::MAX);
+            *sent = kind;
         }
     }
 }
@@ -142,39 +187,39 @@ mod tests {
     fn sixteen_in_any_second() {
         let t0 = Instant::now();
         let ms = |m: u64| t0 + Duration::from_millis(m);
-        let mut r = RateLimiter::<16>::default();
-        assert_eq!(r.available(t0), 16);
+        let mut r = ProbeLimit::default();
+        assert_eq!(r.available(Probe::Session, t0), 16);
         // 10 at 0 ms, 6 at 300 ms.
         for _ in 0..10 {
-            r.record(t0);
+            r.record(Probe::Session, t0);
         }
-        assert_eq!(r.available(ms(300)), 6);
+        assert_eq!(r.available(Probe::Session, ms(300)), 6);
         for _ in 0..6 {
-            r.record(ms(300));
+            r.record(Probe::Session, ms(300));
         }
-        assert_eq!(r.available(ms(300)), 0);
-        assert_eq!(r.slots_at(ms(500), 1), Some(ms(1000)));
-        assert_eq!(r.available(ms(999)), 0);
-        assert_eq!(r.available(ms(1000)), 10);
+        assert_eq!(r.available(Probe::Session, ms(300)), 0);
+        assert_eq!(r.slots_at(Probe::Session, ms(500), 1), Some(ms(1000)));
+        assert_eq!(r.available(Probe::Session, ms(999)), 0);
+        assert_eq!(r.available(Probe::Session, ms(1000)), 10);
         // One more at 1000 ms: the slots of 0 ms stay free beside it.
-        r.record(ms(1000));
-        assert_eq!(r.available(ms(1000)), 9);
-        assert_eq!(r.available(ms(1299)), 9);
-        assert_eq!(r.available(ms(1300)), 15);
-        assert_eq!(r.available(ms(2000)), 16);
+        r.record(Probe::Session, ms(1000));
+        assert_eq!(r.available(Probe::Session, ms(1000)), 9);
+        assert_eq!(r.available(Probe::Session, ms(1299)), 9);
+        assert_eq!(r.available(Probe::Session, ms(1300)), 15);
+        assert_eq!(r.available(Probe::Session, ms(2000)), 16);
         // An earlier time than the latest frame counts from that time.
-        assert_eq!(r.available(ms(999)), 0);
+        assert_eq!(r.available(Probe::Session, ms(999)), 0);
         // Sending whenever a slot is free: 16 per second, never more than
         // 16 within one second.
-        let mut r = RateLimiter::<16>::default();
+        let mut r = ProbeLimit::default();
         let mut sent = Vec::new();
         let mut t = t0;
         while t < t0 + Duration::from_secs(5) {
-            while r.available(t) > 0 {
-                r.record(t);
+            while r.available(Probe::Session, t) > 0 {
+                r.record(Probe::Session, t);
                 sent.push(t);
             }
-            t = r.slots_at(t, 1).unwrap();
+            t = r.slots_at(Probe::Session, t, 1).unwrap();
         }
         for (i, &s) in sent.iter().enumerate() {
             let within = sent[i..]
@@ -184,6 +229,36 @@ mod tests {
             assert!(within <= 16, "{within} frames within a second of {i}");
         }
         assert!(sent.len() >= 16 * 5, "{} frames in 5 s", sent.len());
+    }
+
+    /// Each kind keeps to its allowance, and all of them to 16 a second.
+    #[test]
+    fn probes_have_allowances_of_their_own() {
+        let t0 = Instant::now();
+        let later = t0 + Duration::from_secs(1);
+        let mut r = ProbeLimit::default();
+        for (kind, size) in [(Probe::Pipe, 8), (Probe::Joined, 4), (Probe::Session, 4)] {
+            for left in (0..size).rev() {
+                r.record(kind, t0);
+                if kind != Probe::Session {
+                    assert_eq!(r.available(kind, t0), left);
+                }
+            }
+            assert_eq!(r.slots_at(kind, t0, size + 16), None);
+        }
+        for kind in [Probe::Pipe, Probe::Joined, Probe::Session] {
+            assert_eq!(r.available(kind, t0), 0);
+            assert_eq!(r.slots_at(kind, t0, 1), Some(later));
+        }
+        // Requests alone leave the pipes what remains of the 16.
+        let mut r = ProbeLimit::default();
+        for _ in 0..14 {
+            r.record(Probe::Session, t0);
+        }
+        assert_eq!(r.available(Probe::Pipe, t0), 2);
+        assert_eq!(r.available(Probe::Joined, t0), 2);
+        assert_eq!(r.slots_at(Probe::Joined, t0, 3), Some(later));
+        assert_eq!(r.slots_at(Probe::Joined, t0, 5), None);
     }
 
     /// The bucket for the same limit: 8 at once, then one every 125 ms;

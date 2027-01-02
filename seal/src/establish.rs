@@ -51,7 +51,7 @@ impl Shaping<'_> {
 /// applied to another.
 pub(crate) async fn plan_of<C: Carrier>(
     wait: &C::Wait,
-    kind: Option<CarrierKind>,
+    (kind, variant): (Option<CarrierKind>, Option<Arc<str>>),
     (shaper, profile): (Option<&HandshakeShaper>, Profile),
     shaping: Shaping<'_>,
     message: &'static str,
@@ -59,7 +59,7 @@ pub(crate) async fn plan_of<C: Carrier>(
     let Some(shaper) = shaper else {
         return UnitPlan::default();
     };
-    let view = HandshakeView::new(kind, profile.handshake_name(), message);
+    let view = HandshakeView::new(kind, variant, profile.handshake_name(), message);
     let rules = shaping.with(|budget, limits| limits.rules_under(budget));
     let PlanAnswer::Plan(plan) = ask_handshake(shaper, &view, &rules) else {
         return UnitPlan::default();
@@ -130,7 +130,7 @@ pub(crate) fn shaped_payload(
 }
 
 /// What an Establish learned of the other end.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Peer {
     /// The peer's static key.
@@ -154,6 +154,29 @@ pub struct Peer {
     /// The peer's authentication resists an active quantum adversary: the verdict named a
     /// proof key, the proof verified, and its `KeyAlg` is post-quantum.
     pub pq_authenticated: bool,
+}
+
+impl fmt::Debug for Peer {
+    /// Of the credential only its type and length.
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Peer")
+            .field("static_key", &self.static_key)
+            .field("server_key_id", &self.server_key_id)
+            .field(
+                "credential",
+                &self
+                    .credential
+                    .as_ref()
+                    .map(|(kind, bytes)| (kind, bytes.len())),
+            )
+            .field("verdict", &self.verdict)
+            .field("profile", &self.profile)
+            .field("record_mode", &self.record_mode)
+            .field("app_data", &self.app_data)
+            .field("pq_confidential", &self.pq_confidential)
+            .field("pq_authenticated", &self.pq_authenticated)
+            .finish()
+    }
 }
 
 impl Peer {
@@ -555,7 +578,14 @@ pub(crate) async fn run_client<C: Carrier>(
     let stream = framing == Framing::ByteStream;
     let over = usize::from(p.overhead());
     let clock = zmux::ClockDomain::default();
-    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "hello").await;
+    let plan = plan_of::<C>(
+        &p.wait(&clock),
+        (p.kind(), p.variant()),
+        shaper,
+        shaping,
+        "hello",
+    )
+    .await;
     let handle = psk;
     let items = message_items(&[], &early, &[], &[]);
     let payload = shaped_payload(
@@ -647,7 +677,14 @@ pub(crate) async fn run_client<C: Carrier>(
     .map_err(refused)?;
     let value = credential_value(cfg.credential.as_ref());
     let proof = proof_placeholder(cfg.signer.as_ref());
-    let plan = plan_of::<C>(&p.wait(&clock), p.kind(), shaper, shaping, "finish").await;
+    let plan = plan_of::<C>(
+        &p.wait(&clock),
+        (p.kind(), p.variant()),
+        shaper,
+        shaping,
+        "finish",
+    )
+    .await;
     let payload = shaped_payload(
         &plan,
         (2, profile),

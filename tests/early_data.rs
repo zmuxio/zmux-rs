@@ -83,7 +83,7 @@ fn parameters_wait_for_the_handshake_that_gives_the_exporter() {
         let server = watchdog(5, "accept", listener.accept()).await.unwrap();
         let (_s, mut r) = watchdog(5, "accept_bi", server.accept_bi()).await.unwrap();
         assert_eq!(r.read_to_end(16).await.unwrap(), b"early");
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     });
 }

@@ -108,7 +108,8 @@ async fn blocking_listener_interrupts_carrier_io_on_its_clock() {
     config.runtime.clock_domain = domain;
     let mut limits = ListenerConfig::default();
     limits.limits.first_record_timeout = wait;
-    let listener = b::Listener::new(config, limits, None).unwrap();
+    let listener =
+        b::Listener::new(config, limits, zmux::blocking::ListenerHooks::default()).unwrap();
     let (peer, carrier) = UnixStream::pair().unwrap();
     let reader = carrier.try_clone().unwrap();
     let interrupt = carrier.try_clone().unwrap();
@@ -229,7 +230,7 @@ fn blocking_transform_consumes_first_record_budget() {
         clock.advance(wait);
         Ok(io)
     });
-    let listener = b::Listener::new(config, limits, Some(transform)).unwrap();
+    let listener = b::Listener::new(config, limits, transform.into()).unwrap();
     let pipe = b::PipeIo::reader(std::io::empty()).with_closer(|_| {});
     assert_eq!(
         listener.handle_pipe(pipe, b::adapter::PipeHint::default()),
@@ -282,7 +283,7 @@ async fn quic_without_peek_has_no_residual_setup_bound() {
     entry.handshake_complete();
     let mut first = pin!(entry.admit_first_with_info(std::future::pending()));
     pending(first.as_mut());
-    clock.advance(Duration::from_hours(1));
+    clock.advance(Duration::from_secs(3600));
     pending(first.as_mut());
     assert!(timers.try_recv().is_err());
     listener.close();

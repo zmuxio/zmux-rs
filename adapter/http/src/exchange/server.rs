@@ -221,9 +221,10 @@ impl ExchangeServer {
     /// back at once.
     ///
     /// Every other request takes a place under the listener's limits of
-    /// pending carriers, its source's and the global one
+    /// pending carriers
     /// ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)); one that finds none is answered `503` without
-    /// a body, its body unread, and is not given back. A closed listener
+    /// a body, its body unread, and is not given back, as is one that loses
+    /// its slot to another carrier. A closed listener
     /// holds no place for a request but still authenticates it, to answer
     /// GONE for a carrier it does not know. The server then reads the
     /// request's authentication header alone, within the listener's
@@ -311,6 +312,9 @@ impl ExchangeServer {
             Some(entry) => entry.reserve_memory(bytes),
             None => adapter.reserve_memory(bytes),
         };
+        // A request that lost its slot to another carrier is answered as one
+        // that got none; dropping its entry counts it.
+        let unavailable = || Ok(crate::server::status(http::StatusCode::SERVICE_UNAVAILABLE));
         let reject = |entry: Option<Entry>, status| {
             if let Some(e) = entry {
                 e.release();
@@ -330,13 +334,19 @@ impl ExchangeServer {
             return reject(entry, http::StatusCode::SERVICE_UNAVAILABLE);
         };
         let mut read = Gathered::new(len);
-        let arrived = read_to(
-            &mut body,
-            &mut read,
-            s.header_len,
-            clock.sleep_until(arrival.checked_add(first_record)),
+        let Some(arrived) = while_kept(
+            entry.as_ref(),
+            read_to(
+                &mut body,
+                &mut read,
+                s.header_len,
+                clock.sleep_until(arrival.checked_add(first_record)),
+            ),
         )
-        .await;
+        .await
+        else {
+            return unavailable();
+        };
         if read.overflowed {
             return reject(entry, http::StatusCode::BAD_REQUEST);
         }
@@ -367,14 +377,20 @@ impl ExchangeServer {
         };
 
         // Data and the Data MAC, within the handshake timeout.
-        let complete = read_to(
-            &mut body,
-            &mut read,
-            len,
-            clock.sleep_until(s.handshake.and_then(|t| clock.now().checked_add(t))),
+        let Some(complete) = while_kept(
+            entry.as_ref(),
+            read_to(
+                &mut body,
+                &mut read,
+                len,
+                clock.sleep_until(s.handshake.and_then(|t| clock.now().checked_add(t))),
+            ),
         )
         .await
-            && read.len() == len;
+        else {
+            return unavailable();
+        };
+        let complete = complete && read.len() == len;
         let data_len = header.data_len as usize;
         let raw = held_bytes(read.freeze(), raw_charge);
         let bin = if complete {
@@ -423,6 +439,7 @@ impl ExchangeServer {
             && s.listener.adapter().admission().is_some()
         {
             match arrival.setup_step(s.creation(header.cid)).await {
+                None if arrival.is_displaced() => return unavailable(),
                 None => return Err(Unhandled::Abort),
                 Some(Err(existing)) => lookup = existing,
                 Some(Ok(permit)) => {
@@ -447,6 +464,7 @@ impl ExchangeServer {
                             arrival.stall_local(body).await;
                             return Err(Unhandled::Abort);
                         }
+                        _ if arrival.is_displaced() => return unavailable(),
                         _ => return Err(Unhandled::Abort),
                     }
                 }
@@ -503,6 +521,14 @@ impl ExchangeServer {
             }),
         );
         r
+    }
+}
+
+/// `work`'s output, or `None` once `entry` lost its slot to another carrier.
+async fn while_kept<T>(entry: Option<&Entry>, work: impl Future<Output = T>) -> Option<T> {
+    match entry {
+        Some(entry) => zmux::__private::while_open(entry.displaced(), work).await,
+        None => Some(work.await),
     }
 }
 
@@ -823,6 +849,7 @@ struct Carrier {
 
 #[derive(Clone)]
 struct Piece {
+    partial: bool,
     sent: Option<Instant>,
     data: Bytes,
     fin: bool,
@@ -935,17 +962,35 @@ impl State {
     }
 
     /// Takes a Down Ack; an impossible one fails the carrier.
-    fn take_ack(&mut self, ack: u64, now: Instant, limit: usize) -> Result<(), ()> {
-        if ack <= self.ack {
-            return Ok(());
-        }
+    fn take_ack(
+        &mut self,
+        ack: u64,
+        down: Option<u64>,
+        now: Instant,
+        l: &Limits,
+    ) -> Result<(), ()> {
+        let ack = ack.max(self.ack);
         if ack > self.assigned_end {
             return Err(());
         }
+        // Include the current request before timing the acknowledged pieces.
+        let remaining = (self.slots as u64).saturating_sub(ack - self.ack);
+        let span = down
+            .and_then(|n| n.checked_sub(ack))
+            .filter(|&gap| gap < l.down_window)
+            .map_or(0, |gap| gap + 1);
+        self.slots = usize::try_from(remaining.max(span)).unwrap_or(usize::MAX);
+        if ack == self.ack {
+            return Ok(());
+        }
         for (_, p) in self.pieces.range(..ack) {
             if let Some(sent) = p.sent {
-                self.sizing
-                    .delivered(p.data.len(), self.slots.max(1), limit, sent, now);
+                if p.partial {
+                    self.sizing.partial(sent, now);
+                } else {
+                    self.sizing
+                        .delivered(p.data.len(), self.slots.max(1), l.down_piece, sent, now);
+                }
             }
         }
         self.ack = ack;
@@ -1011,7 +1056,7 @@ impl State {
             && self.pending_since.is_some_and(|t| {
                 self.write_closed
                     || self.pending.len() >= self.pending_limit
-                    || self.slots > 1 && self.pieces.is_empty()
+                    || self.slots.max(self.held.len()) > 1 && self.pieces.is_empty()
                     || now.saturating_duration_since(t) >= l.coalesce
             })
     }
@@ -1059,6 +1104,7 @@ impl State {
         };
         let piece = if let Some(f) = self.down_fin {
             Piece {
+                partial: false,
                 sent: None,
                 data: Bytes::new(),
                 fin: n > f,
@@ -1069,12 +1115,14 @@ impl State {
             fx.writer = self.writer.take();
             let fin = self.write_closed && self.pending.is_empty();
             Piece {
+                partial: data.len() < self.pending_limit,
                 sent: Some(now),
                 data,
                 fin,
             }
         } else {
             Piece {
+                partial: false,
                 sent: None,
                 data: Bytes::new(),
                 fin: self.write_closed && self.pending.is_empty(),
@@ -1234,7 +1282,15 @@ impl Carrier {
             return Ok(Answer::flags(GONE));
         }
         st.last_request = Some(now);
-        if st.take_ack(req.ack, now, self.limits.down_piece).is_err() {
+        if st
+            .take_ack(
+                req.ack,
+                (kind == Kind::Down).then_some(req.seq),
+                now,
+                &self.limits,
+            )
+            .is_err()
+        {
             let fx = st.fail();
             self.apply(st, fx);
             return Ok(Answer::flags(GONE));
@@ -1284,9 +1340,6 @@ impl Carrier {
                     apply(st, Effects::default());
                     return Ok(Answer::flags(BUSY));
                 }
-                st.slots = st
-                    .slots
-                    .max(usize::try_from(n - st.ack + 1).unwrap_or(usize::MAX));
                 st.tickets += 1;
                 let ticket = st.tickets;
                 // A newer repetition displaces the older one, which is
@@ -1442,7 +1495,6 @@ impl AsyncWrite for DownWriter {
         if buf.is_empty() {
             return Poll::Ready(Ok(0));
         }
-        st.sizing.largest_write = st.sizing.largest_write.max(buf.len());
         if st.pending.is_empty() {
             let now = c.clock.now();
             st.pending_limit = st.sizing.size(c.limits.down_piece, now);
@@ -1453,6 +1505,7 @@ impl AsyncWrite for DownWriter {
             st.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        st.sizing.offered(buf.len());
         let n = room.min(buf.len());
 
         st.pending.extend_from_slice(&buf[..n]);
@@ -1716,15 +1769,15 @@ mod tests {
         listener.close();
     }
 
-    /// Every request takes a place under its source's limit of pending
+    /// Every request takes a place under the listener's limit of pending
     /// carriers when it arrives: a new carrier keeps its place until it
     /// enters a session, a request of a known carrier gives it back once
     /// authenticated, and a request that finds none is handed back with
     /// nothing read.
     #[tokio::test]
-    async fn requests_take_the_sources_pending_share() {
+    async fn requests_take_a_pending_place() {
         let mut limits = zmux::ListenerConfig::default();
-        limits.limits.max_pending_per_source = 2;
+        limits.limits.max_pending = Some(2);
         let listener =
             Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
         let server =
@@ -1849,8 +1902,8 @@ mod tests {
         assert!(adapter.reserve_memory(128).is_ok());
     }
 
-    /// A request that finds no free slot of the listener (the global
-    /// bound) is answered 503 as one without a slot of its source.
+    /// A request that finds no free slot of the listener, its source
+    /// holding them all, is answered 503.
     #[tokio::test]
     async fn no_global_slot_is_503() {
         let mut limits = zmux::ListenerConfig::default();
@@ -1864,28 +1917,54 @@ mod tests {
         assert_eq!(send(&server, &[1; 16], Kind::Up, 0, 0, b"").await.flags, 0);
         let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
         let (_, req) = request(&[2; 16], Kind::Up, 0, 0, wire::unix_time(), nonce, b"x");
-        let other: SocketAddr = "192.0.2.7:1000".parse().unwrap();
-        assert_unread_503(&server, req, Some(other)).await;
+        assert_unread_503(&server, req, None).await;
         assert_eq!(server.carriers(), 1);
         listener.close();
     }
 
-    /// The defaults let an exchange carrier make progress: the request
-    /// that creates it holds a slot of its source until it enters a
-    /// session, and its next requests need another one.
+    /// A request that loses its slot to another source while its header is
+    /// still to come is answered 503 too, and is not handed back.
     #[tokio::test]
-    async fn the_default_source_bound_admits_a_carriers_next_requests() {
-        assert!(
-            zmux::ListenerConfig::default()
-                .limits
-                .max_pending_per_source
-                >= 2
+    async fn a_displaced_request_is_503() {
+        let mut limits = zmux::ListenerConfig::default();
+        limits.limits.max_pending = Some(2);
+        let listener =
+            Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
+        let server =
+            ExchangeServer::new(&listener, ExchangeOptions::default().with_psk(*b"test PSK"))
+                .unwrap();
+        let (slow, fast) = (
+            SocketAddr::from(([192, 0, 2, 1], 1)),
+            SocketAddr::from(([192, 0, 2, 2], 1)),
         );
-        let (listener, server) = server(ExchangeOptions::default());
-        let cid = [4; 16];
-        assert_eq!(send(&server, &cid, Kind::Up, 0, 0, b"a").await.flags, 0);
-        assert_eq!(send(&server, &cid, Kind::Up, 0, 1, b"b").await.flags, 0);
-        assert_eq!(server.carriers(), 1);
+        let mut senders = Vec::new();
+        let mut waiting = tokio::task::JoinSet::new();
+        for _ in 0..2 {
+            let (tx, body) = tokio::sync::mpsc::channel::<Bytes>(1);
+            senders.push(tx);
+            let req = Request::post("/zmux/exchange")
+                .header(header::CONTENT_LENGTH, REQUEST_OVERHEAD)
+                .body(Chan(body))
+                .unwrap();
+            let server = server.clone();
+            waiting
+                .spawn(async move { server.handle(req, Some(slow), &PairField::default()).await });
+        }
+        tokio::task::yield_now().await;
+        let nonce = NONCES.fetch_add(1, Ordering::Relaxed).to_be_bytes();
+        let (_, req) = request(&[2; 16], Kind::Up, 0, 0, wire::unix_time(), nonce, b"x");
+        let other = server.handle(req, Some(fast), &PairField::default()).await;
+        assert_eq!(
+            other.unwrap_or_else(|_| panic!("handed back")).status(),
+            StatusCode::OK
+        );
+        let lost = waiting.join_next().await.unwrap().unwrap();
+        assert_eq!(
+            lost.unwrap_or_else(|_| panic!("handed back")).status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        assert!(waiting.try_join_next().is_none());
+        drop(senders);
         listener.close();
     }
 
@@ -1967,7 +2046,7 @@ mod tests {
         let session = listener.accept().await.unwrap();
         let client_pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
         let server_pipe = session.pipe(zmux::PipeId::new(0)).unwrap();
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         tokio::time::timeout(Duration::from_secs(8), seen)
             .await
             .unwrap()
@@ -2144,7 +2223,7 @@ mod tests {
     #[tokio::test]
     async fn a_failed_data_mac_creates_nothing() {
         let mut limits = zmux::ListenerConfig::default();
-        limits.limits.max_pending_per_source = 2;
+        limits.limits.max_pending = Some(2);
         let listener =
             Listener::new(zmux::Config::default(), limits).expect("valid listener configuration");
         let server =
@@ -2340,7 +2419,7 @@ mod tests {
                     .poll(&mut Context::from_waker(Waker::noop()))
                     .is_pending()
             );
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
             session.closed().await;
             while exchange.carriers() != 0 {
                 tokio::task::yield_now().await;
@@ -2570,6 +2649,49 @@ mod tests {
         assert!(carrier.lock().failed);
     }
 
+    #[test]
+    fn cumulative_ack_uses_the_new_span_and_skips_repeats() {
+        let limits = Limits {
+            down_piece: 65536,
+            down_window: 4,
+            coalesce: Duration::from_millis(10),
+            hold: Duration::ZERO,
+            up_store: 0,
+            idle: Duration::ZERO,
+            gone_memory: Duration::ZERO,
+            max_carriers: None,
+        };
+        let mut st = State::default();
+        let sent = Instant::now();
+        st.take_ack(0, Some(3), sent, &limits).unwrap();
+        assert_eq!(st.slots, 4);
+        for n in 0..4 {
+            st.pending_limit = limits.down_piece;
+            st.pending
+                .resize(if n == 0 { 1 } else { limits.down_piece }, 1);
+            let (piece, _) = st.assign(n, sent);
+            assert_eq!(piece.partial, n == 0);
+        }
+        st.held.insert(1, 1);
+        let (step, _) = st.down_step(1, 1, sent, sent, &limits);
+        assert!(matches!(step, Step::Answer(_)));
+        assert!(st.pieces[&1].sent.is_none());
+        let now = sent + Duration::from_millis(1);
+        st.take_ack(2, None, now, &limits).unwrap();
+        assert_eq!(st.slots, 2);
+        assert_eq!(st.sizing.size(limits.down_piece, now), limits.down_piece);
+        let now = sent + Duration::from_millis(101);
+        st.take_ack(4, Some(4), now, &limits).unwrap();
+        assert!(st.pieces.is_empty());
+        assert_eq!(st.slots, 1);
+        assert_eq!(st.sizing.size(limits.down_piece, now), 32768);
+        st.take_ack(4, Some(8), now, &limits).unwrap();
+        assert_eq!(st.slots, 1);
+        st.take_ack(4, Some(7), now, &limits).unwrap();
+        st.take_ack(3, Some(4), now, &limits).unwrap();
+        assert_eq!(st.slots, 4);
+    }
+
     /// The downlink's count follows the bytes zmux wrote that no piece
     /// holds: it grows with each write, falls when a request assigns the
     /// piece, and is empty after a failure.
@@ -2620,7 +2742,10 @@ mod tests {
             let now = st.pending_since.unwrap();
             st.slots = 2;
             assert!(!st.ready(1, now, &carrier.limits));
-            st.take_ack(1, now, 64).unwrap();
+            st.take_ack(1, None, now, &carrier.limits).unwrap();
+            assert_eq!(st.slots, 1);
+            assert!(!st.ready(1, now, &carrier.limits));
+            st.take_ack(1, Some(2), now, &carrier.limits).unwrap();
             assert!(st.ready(1, now, &carrier.limits));
         }
         drop(carrier.lock().fail());

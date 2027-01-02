@@ -2,7 +2,7 @@
 name = "zmux-interop-qmux"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 description = "Interoperability tests between zmux and the `qmux` crate over TCP"
 

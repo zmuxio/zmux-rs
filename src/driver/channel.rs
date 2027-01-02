@@ -48,10 +48,13 @@ pub trait DatagramChannel: Send + Sync + 'static {
     fn channel_prefix(&self) -> channel::Prefix;
 
     /// Returns the structural capacity and current room, including the pipe ID.
-    /// A capacity of zero means the carrier has no usable datagram service.
-    /// Room may change as the path or the transport's send queues change.
+    /// `None` means no known hard limit. `Some(0)` disables the service.
+    /// The room is the largest channel datagram the path takes now. A larger
+    /// one goes in a record, or is refused when it requires the channel. A
+    /// room of 0 means that the channel takes none for the moment, and the
+    /// datagrams within its capacity wait for it.
     /// Called outside the session lock and must not wait.
-    fn datagram_capacity(&self) -> (usize, usize);
+    fn datagram_capacity(&self) -> (Option<usize>, usize);
 
     /// A carrier notification that its most recent capacity snapshot may have changed.
     /// If provided, the subscription must also observe changes that race with the read.
@@ -304,7 +307,7 @@ async fn run(
         let changed = ch.capacity_changed();
         let prefix = ch.channel_prefix();
         let (capacity, room) = ch.datagram_capacity();
-        let generation = {
+        let (generation, retry) = {
             let mut st = shared.lock();
             let time = st.now();
             st.core.tick(time);
@@ -315,7 +318,16 @@ async fn run(
             if !live {
                 return;
             }
-            generation
+            // A path MTU increase need not produce a carrier notification.
+            let retry = if changed.is_none()
+                && capacity.is_none_or(|limit| room < limit)
+                && st.core.datagrams_pending()
+            {
+                time.checked_add(std::time::Duration::from_millis(250))
+            } else {
+                None
+            };
+            (generation, retry)
         };
         let dispatched = !writes.staged.is_empty();
         for NativeDatagram { bytes, outcome } in writes.staged.drain(..) {
@@ -342,7 +354,7 @@ async fn run(
             () = async {
                 match changed {
                     Some(changed) => changed.await,
-                    None => std::future::pending().await,
+                    None => sleep::<Tokio>(&clock, retry).await,
                 }
             } => {}
         }
@@ -448,6 +460,7 @@ async fn try_send_datagram(
     if expiry.is_some_and(|at| clock.now() >= at) {
         return NativeDatagramResult::Expired;
     }
+    let len = bytes.len();
     let send = channel.send(bytes);
     let accepted = if expiry.is_some() {
         let Some(result) = super::sealed::until(sleep::<Tokio>(clock, expiry), send).await else {
@@ -459,6 +472,8 @@ async fn try_send_datagram(
     };
     if accepted.is_ok() {
         NativeDatagramResult::Accepted
+    } else if matches!(channel.datagram_capacity().1, room if room > 0 && len > room) {
+        NativeDatagramResult::TooLarge
     } else {
         NativeDatagramResult::Rejected
     }
@@ -523,23 +538,12 @@ impl Shared<Tokio> {
     /// did not fit its queue.
     fn receive_channel(&self, pipe: PipeId, batch: &mut VecDeque<Bytes>, dropped: u64) {
         let mut st = self.lock();
-        let due = st.core.poll_timeout();
         let now = st.now();
         st.core.channel_dropped(dropped);
         for frame in batch.drain(..) {
             st.core.receive_channel_datagram(pipe, &frame, now);
         }
         let (mut st, _) = self.police_datagrams(st);
-        // A datagram held for a stream not opened yet has a deadline the
-        // task's timer must see.
-        let earlier = match (due, st.core.poll_timeout()) {
-            (_, None) => false,
-            (None, Some(_)) => true,
-            (Some(d), Some(t)) => t < d,
-        };
-        if earlier {
-            st.wake_task();
-        }
         st.after_command();
     }
 }

@@ -133,7 +133,7 @@ fn blocking_calls_on_a_reader_thread_fail_at_once() {
         io::Error::from(zmux::blocking::WaitError::<StreamError>::OnDriverThread).kind(),
         io::ErrorKind::Deadlock
     );
-    client.close(zmux::VarInt::ZERO, b"");
+    let _ = client.close(zmux::VarInt::ZERO, b"");
     server.closing().unwrap();
 }
 
@@ -196,7 +196,7 @@ fn blocking_calls_inside_a_tokio_runtime_fail_at_once() {
     drop(rt);
     drop(spare);
     still_works(&client, &server);
-    client.close(zmux::VarInt::ZERO, b"");
+    let _ = client.close(zmux::VarInt::ZERO, b"");
 }
 
 /// `wait_readable` waits until the next read would not wait: it fails only

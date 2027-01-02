@@ -54,16 +54,6 @@ impl SessionCore {
         });
     }
 
-    /// The confirmed Join pipe waits for [`Self::release_active`].
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub(crate) fn hold_active(&mut self, pipe: PipeId, now: Instant) {
-        if let Some(o) = self.out_mut(pipe.0) {
-            o.hold_active();
-            self.views_changed();
-            self.after_pipe_change(now);
-        }
-    }
-
     /// Whether the pipe writes nothing for an activation hold: the single
     /// "may this pipe write" predicate of the hold states. While the
     /// bootstrap pipe presents its transport parameters (`Built`,
@@ -166,6 +156,7 @@ impl SessionCore {
         };
         o.release_active(now);
         self.views_changed();
+        self.review_service(now);
         self.report_hold(pipe.0);
         self.after_pipe_change(now);
         true

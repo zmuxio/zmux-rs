@@ -110,7 +110,7 @@ mod benchmark {
             if sent == warm {
                 t = Instant::now();
                 allocs = ALLOCS.load(Relaxed);
-                records = client.stats().records_sent;
+                records = client.diagnostics().records_sent;
             }
             if zero_copy {
                 s.write_chunk(chunk.clone()).await.unwrap();
@@ -123,7 +123,7 @@ mod benchmark {
         let (n, _server) = reader.await.unwrap();
         let d = t.elapsed();
         let allocs = ALLOCS.load(Relaxed) - allocs;
-        let records = client.stats().records_sent - records;
+        let records = client.diagnostics().records_sent - records;
         assert_eq!(n, total + warm);
         println!(
             "RESULT carrier=quinn path={} MBps={:.0} allocs_per_record={:.3} allocs_per_MiB={:.1}",

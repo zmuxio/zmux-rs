@@ -6,23 +6,21 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BinaryHeap};
 use std::time::{Duration, Instant};
 
-use crate::proto::session::binding::{Flying, JUDGE_EVERY};
-use crate::proto::session::output::Records;
+use crate::proto::session::binding::{JUDGE_EVERY, copy_arrival};
+use crate::proto::session::output::{Copied, Records};
 use crate::proto::session::pipes::{OutPipe, OutState};
-use crate::proto::session::sched::Eta;
 use crate::proto::session::stream::{Carry, SendPart};
 use crate::proto::session::tier::Gate;
 use crate::proto::session::{SessionCore, StreamKey};
-
-/// The least time by which a copy must arrive before the original does, and
-/// so the least age of what is sent again.
-pub(super) const LEAST_MARGIN: Duration = Duration::from_millis(50);
+use crate::util::f64_of;
 
 /// What was sent again of each stream although the pipe that carries it
 /// still works.
 #[derive(Debug, Default)]
 pub(crate) struct Repairs {
     copies: BTreeMap<StreamKey, Vec<RepairCopy>>,
+    /// The pipes that carried copies of a stream that counted on them.
+    copied: BTreeMap<StreamKey, Vec<u64>>,
     watch: RefCell<Watch>,
 }
 
@@ -77,14 +75,6 @@ struct Original {
     off: u64,
 }
 
-/// When the lowest unacknowledged data of a stream is late: the earliest
-/// time found for the frame that carries it.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct Late {
-    original: Original,
-    at: Instant,
-}
-
 /// The data that holds up a stream, and where and when it was sent.
 #[derive(Debug, Clone, Copy)]
 struct Blocking {
@@ -95,6 +85,9 @@ struct Blocking {
     /// The original handoff and its frozen confirmation wait.
     original: Original,
     sent: Instant,
+    /// The handoff, or the last growth of the acknowledged prefix: one that
+    /// still grows is not overdue.
+    from: Instant,
     source_wait: Duration,
 }
 
@@ -109,9 +102,9 @@ impl Blocking {
         Self { start, ..self }
     }
 
-    /// When it is late for a pipe that is worth a copy `after` the handoff.
+    /// When a copy is worth it that is so `after` the last progress.
     fn late_at(&self, after: Duration) -> Option<Instant> {
-        self.sent.checked_add(after.min(self.source_wait))
+        self.from.checked_add(after)
     }
 }
 
@@ -120,14 +113,21 @@ struct Opportunity {
     penalize: bool,
 }
 
-/// What the choice of a repair needs of a pipe.
+/// What the choice of a repair needs of a pipe with a round trip, in seconds
+/// and bytes per second.
 #[derive(Debug)]
 struct Route {
     id: u64,
-    eta: Eta,
-    half_trip: Duration,
-    /// By how much a copy on the pipe must arrive before the original.
-    margin: Duration,
+    /// What it proved, 0 for nothing.
+    low: f64,
+    /// When the first byte of a copy arrives.
+    arrival: f64,
+    owd: f64,
+    /// The round trip above its minimum.
+    excess: f64,
+    error: f64,
+    /// What the delay of its acknowledgements hides at the least.
+    batching: f64,
     /// The pipe is about to be judged by its stall.
     suspect: bool,
     /// Its last delivery proof, while it may be relied on.
@@ -150,6 +150,19 @@ struct Targets {
 impl Repairs {
     pub(super) fn forget(&mut self, key: StreamKey) {
         self.copies.remove(&key);
+        self.copied.remove(&key);
+    }
+
+    /// Pipe `id` carried a copy of `key`.
+    pub(super) fn note_copy(&mut self, id: u64, key: StreamKey) {
+        let pipes = self.copied.entry(key).or_default();
+        if !pipes.contains(&id) {
+            pipes.push(id);
+        }
+    }
+
+    pub(super) fn copied_on(&self, key: StreamKey) -> &[u64] {
+        self.copied.get(&key).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn copies(&self, key: StreamKey) -> &[RepairCopy] {
@@ -186,28 +199,40 @@ impl Repairs {
 impl Targets {
     // Choose the minimum ETA over destinations that can admit this exact
     // range. The ACK detector independently chooses by PTO plus queue.
-    fn of(b: &Blocking, routes: &[Route]) -> Self {
+    fn of(core: &SessionCore, b: &Blocking, routes: &[Route]) -> Self {
         let mut found = Self::default();
         let from = b.original.pipe;
         let Some(source) = routes.iter().find(|r| r.id == from && !r.suspect) else {
             return found;
         };
         let len = b.end - b.start;
-        let source_arrival = source.eta.of(len) + source.half_trip.as_secs_f64();
+        let source_arrival = source.owd + source.excess;
         let (mut first, mut blocked) = (f64::INFINITY, f64::INFINITY);
         for r in routes {
-            if r.id == from || r.suspect || r.proof.is_none_or(|proof| proof <= b.sent) {
+            if r.id == from
+                || r.suspect
+                || r.low <= 0.0
+                || r.proof.is_none_or(|proof| proof <= b.sent)
+            {
                 continue;
             }
-            let eta = r.eta.of(len);
-            if eta + r.margin.as_secs_f64() >= source_arrival {
+            let service = f64_of(len) / r.low;
+            let eta = r.arrival + service + r.excess;
+            // Both the original and the copy can wait for a delayed
+            // acknowledgement.
+            let after = eta + (r.error + source.error).max(r.batching);
+            // A copy displaces as much service of its pipe.
+            if after + service >= source_arrival {
                 continue;
             }
-            let Ok(after) = Duration::try_from_secs_f64(eta) else {
+            let Ok(after) = Duration::try_from_secs_f64(after) else {
                 continue;
             };
-            let after = after.saturating_add(r.margin);
-            if r.room < len {
+            if r.room < len
+                || !core
+                    .out_ref(r.id)
+                    .is_some_and(|o| core.carrier_ready(o, b.key))
+            {
                 if eta < blocked {
                     (blocked, found.later) = (eta, Some(after));
                 }
@@ -265,10 +290,6 @@ impl SessionCore {
         // The part ends at the next acknowledged byte, and never goes past
         // the Reliable Size of a reset: the peer does not need what a reset
         // dropped, and the sender no longer holds it.
-        let reliable = match send.cold().reset {
-            Some(_) => send.reset_reliable().unwrap_or(0),
-            None => u64::MAX,
-        };
         let end = send
             .mp()
             .acked
@@ -276,7 +297,7 @@ impl SessionCore {
             .find(|&(s, _)| s > x)
             .map_or(c.end, |(s, _)| s.min(c.end))
             .min(send.offset)
-            .min(reliable)
+            .min(send.owed_end())
             .min(x.saturating_add(
                 (self.config.scheduling.spread_chunk as u64).max(send.base.saturating_sub(x)),
             ));
@@ -293,6 +314,10 @@ impl SessionCore {
                 off: c.off,
             },
             sent: batch.time,
+            from: send
+                .mp()
+                .advanced
+                .map_or(batch.time, |at| at.max(batch.time)),
             source_wait: batch
                 .confirmation?
                 .after(end - if x < send.base { 0 } else { x }),
@@ -304,14 +329,20 @@ impl SessionCore {
         let inbound_live = self.atts.any_in_live();
         let mad = self.mp().peer_mad();
         routes.clear();
+        let views = self.views();
         routes.extend(self.atts.iter().filter_map(|a| {
             let (id, o) = (a.id(), a.out()?);
-            let half_trip = o.est().srtt / 2;
+            let (base, owd) = (o.path_base()?, views.owd(o, now));
+            let low = self.route_service(o).low;
+            let batching = mad.saturating_add(mad.max(o.path_rtt() / 2));
             Some(Route {
                 id,
-                eta: self.eta_inputs(a, o),
-                half_trip,
-                margin: LEAST_MARGIN.max(half_trip + mad),
+                low,
+                arrival: copy_arrival(o, owd, low),
+                owd: owd.as_secs_f64(),
+                excess: o.path_rtt().saturating_sub(base).as_secs_f64(),
+                error: o.est().arrival_error().unwrap_or_default().as_secs_f64(),
+                batching: batching.as_secs_f64(),
                 suspect: self
                     .suspect_deadline(id, o, inbound_live, now)
                     .is_some_and(|(due, _)| due <= now),
@@ -319,11 +350,10 @@ impl SessionCore {
                     .delivery_reference(a, inbound_live, now)
                     .map(|(proof, _)| proof),
                 room: if gate.is_some_and(|gate| gate.admits(a))
-                    && o.open()
-                    && o.write_idle()
+                    && o.stream_open()
                     && !o.limiter_held()
-                    && !self.shape_held(id)
-                    && !self.shape_delayed(id)
+                    && !self.shape_holds_all(id)
+                    && !self.record_planned(id)
                 {
                     self.reinject_room(id)
                 } else {
@@ -340,8 +370,8 @@ impl SessionCore {
     }
 
     /// Late data starts no earlier than this long after its handoff.
-    fn least_age(b: &Blocking) -> Duration {
-        LEAST_MARGIN.min(b.source_wait)
+    fn least_age(&self, b: &Blocking) -> Duration {
+        (self.mp().peer_mad() * 2).min(b.source_wait)
     }
 
     /// Looks at every stream in flight once the time for it has come: notes
@@ -362,7 +392,7 @@ impl SessionCore {
         watch.routes.clear();
         let bound = self.copy_bound();
         let mut bytes = 0;
-        for Flying { key, late } in mp.bindings().flying() {
+        for key in mp.bindings().flying() {
             let Some(send) = self.streams.send(*key) else {
                 continue;
             };
@@ -374,15 +404,11 @@ impl SessionCore {
                 watch.examined += 1;
             }
             let Some(b) = self.stream_blocking(*key, send) else {
-                late.set(None);
                 watch.waiting = again;
                 continue;
             };
-            // Split writes share the time of the original frame.
-            let prior = late.get().filter(|l| l.original == b.original);
-            let prior = prior.map(|l| l.at);
-            let least = b.sent + Self::least_age(&b);
-            if prior.unwrap_or(least).min(least) > now {
+            let least = b.sent + self.least_age(&b);
+            if least > now {
                 watch.look_by(Some(least));
                 continue;
             }
@@ -390,16 +416,9 @@ impl SessionCore {
             if watch.routes.is_empty() {
                 self.read_routes(self.gate(), now, &mut watch.routes);
             }
-            let targets = Targets::of(&b, &watch.routes);
+            let targets = Targets::of(self, &b, &watch.routes);
             let time = |after| b.late_at(after);
-            let at = prior
-                .into_iter()
-                .chain(targets.now.and_then(|(_, after)| time(after)))
-                .min();
-            late.set(at.map(|at| Late {
-                original: b.original,
-                at,
-            }));
+            let at = targets.now.and_then(|(_, after)| time(after));
             let ripe = at.is_some_and(|at| at <= now);
             let at = at.into_iter().chain(targets.later.and_then(time)).min();
             let len = b.end - b.start;
@@ -449,6 +468,7 @@ impl SessionCore {
         }
         let outstanding = self.ledger().map_or(0, |l| l.copies());
         let budget = self.copy_bound().saturating_sub(outstanding);
+        let budget = budget.min(self.replica_room());
         if budget == 0 {
             return None;
         }
@@ -470,7 +490,7 @@ impl SessionCore {
                 let b = self.stream_blocking(due.key, send)?;
                 (b.original == due.original).then(|| (b.whole(send), send))
             });
-            let targets = b.map(|(b, _)| Targets::of(&b, &watch.routes));
+            let targets = b.map(|(b, _)| Targets::of(self, &b, &watch.routes));
             let (Some((b, send)), Some(targets)) = (b, targets) else {
                 watch.due.remove(i);
                 watch.waiting = now.checked_add(JUDGE_EVERY);
@@ -481,9 +501,10 @@ impl SessionCore {
                     watch.due.remove(i);
                     watch.look_by(b.late_at(after));
                 }
-                Some((target, _)) if target == writer && b.end - b.start <= budget => {
+                Some((target, _)) if target == writer && (b.start > 0 || budget >= send.base) => {
+                    let end = b.end.min(b.start.saturating_add(budget));
                     return Some(Opportunity {
-                        range: b,
+                        range: Blocking { end, ..b },
                         penalize: self.credit_keeps_back(send),
                     });
                 }
@@ -500,8 +521,12 @@ impl SessionCore {
         None
     }
 
-    pub(in crate::proto::session) fn opp_due(&self, writer: u64, now: Instant) -> bool {
-        self.due_repair(now, || self.gate(), writer).is_some()
+    pub(in crate::proto::session) fn opp_due(&self, writer: u64, lane: u64, now: Instant) -> bool {
+        self.due_repair(now, || self.gate(), writer)
+            .is_some_and(|copy| {
+                self.out_ref(writer)
+                    .is_some_and(|o| self.lane_for(o, copy.range.key) == lane)
+            })
     }
 
     /// Only a future look wakes the timer. Past-due work waits for an
@@ -520,7 +545,7 @@ impl SessionCore {
             .send(key)
             .filter(|send| !send.mp().carried.is_empty())
             .and_then(|send| self.stream_blocking(key, send))
-            .map(|b| b.sent + Self::least_age(&b));
+            .map(|b| b.sent + self.least_age(&b));
         self.mp_mut().repairs_mut().look_by(at);
     }
 
@@ -531,14 +556,17 @@ impl SessionCore {
         gate: Option<Gate>,
         w: &mut Records<'_>,
     ) -> bool {
-        if self.tx_lane != 0 {
-            return true;
-        }
         let Some(copy) = self.due_repair(now, || gate, id) else {
             return true;
         };
         let b = copy.range;
-        let Ok((n, _)) = self.write_copy(b.key, b.start, b.end, false, w, true) else {
+        if self
+            .out_ref(id)
+            .is_none_or(|o| self.lane_for(o, b.key) != self.tx_lane)
+        {
+            return true;
+        }
+        let Ok((n, _)) = self.write_copy(b.key, b.start, b.end, false, w, Copied::Extra) else {
             return false;
         };
         if n == 0 {
@@ -547,6 +575,8 @@ impl SessionCore {
         if let Some(send) = self.streams.send_mut(b.key) {
             send.mp_mut().copy(b.start, b.start + n);
         }
+        self.note_lane_frame(b.key);
+        self.replica_bytes(n, true);
         self.repair_sent(id, b.key, b.start, n);
         if copy.penalize {
             self.penalize(b.original.pipe);
@@ -563,6 +593,7 @@ impl SessionCore {
         }
         let end = start + n;
         let mp = self.mp_mut();
+        mp.repairs_mut().note_copy(id, key);
         let copies = mp.repairs_mut().copies.entry(key).or_default();
         match copies.last_mut() {
             Some(last) if last.target == id && last.end == start => last.end = end,
@@ -604,6 +635,10 @@ impl SessionCore {
         let Some(mp) = self.mp.as_deref_mut() else {
             return;
         };
+        mp.repairs_mut().copied.retain(|_, pipes| {
+            pipes.retain(|&pipe| pipe != id);
+            !pipes.is_empty()
+        });
         mp.repairs_mut().copies.retain(|&key, copies| {
             copies.retain(|copy| {
                 if copy.target != id {
@@ -620,18 +655,16 @@ impl SessionCore {
 
     /// The opportunistic-reinjection penalty, once per episode: the
     /// pipe's rate samples are discarded and its rate halved, and it
-    /// takes no new stream data until everything sent on it so far is
-    /// acknowledged. Directions may now have reason to leave it.
+    /// takes no new stream data until the last ack-eliciting record
+    /// before the repair is acknowledged.
     fn penalize(&mut self, id: u64) {
-        let Some(first) = self.out_mut(id).and_then(OutPipe::penalize) else {
+        let Some(true) = self.out_mut(id).and_then(OutPipe::penalize) else {
             return;
         };
         self.leave_soon();
         self.advance_pick_generation();
         self.check_standby_takeover();
-        if first {
-            self.mp_mut().counters.penalties += 1;
-        }
+        self.mp_mut().counters.penalties += 1;
         self.quality_sample(id, self.now);
     }
 }

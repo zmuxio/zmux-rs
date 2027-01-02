@@ -3,8 +3,8 @@
 use std::time::Duration;
 
 use super::sim::{KIB, MIB, ms};
-use crate::proto::session::estimator::RATE_WINDOW;
-use crate::proto::session::filter::MinFilter;
+use crate::proto::session::path_state::PathState;
+use crate::proto::session::pipes::INITIAL_RTT;
 use crate::proto::session::pipes::SentFrame;
 use crate::proto::session::sched::tests::two_pipes;
 use crate::proto::session::{PipeEnd, PipeId, Scheduler, SessionCore, StreamKey, TransmitBuf};
@@ -25,7 +25,9 @@ fn idle(policy: Scheduler, second: Option<u64>) -> (SessionCore, StreamKey) {
         core.process_ack(id, 0, sent, Duration::ZERO, None, now);
         *core.out_mut(id).unwrap().est_mut() = est;
     }
-    core.out_mut(0).unwrap().est_mut().rate_window.clear();
+    let est = core.out_mut(0).unwrap().est_mut();
+    *est = PathState::new(INITIAL_RTT, now);
+    est.rtt_sample(ms(10), Duration::ZERO, false, now);
     core.streams.send_flow_mut().max = 8 << 20;
     core.streams.send_mut(key).unwrap().max_data = 8 << 20;
     (core, key)
@@ -42,13 +44,10 @@ fn bound(policy: Scheduler, second: u64, size: usize) -> (SessionCore, StreamKey
     (core, key)
 }
 
-/// Pipe `id` shows `rate` while it is the bottleneck.
+/// Pipe `id` showed `rate` for long enough to be known by it.
 fn sample(core: &mut SessionCore, id: u64, rate: u64) {
     let now = core.now;
-    core.out_mut(id)
-        .unwrap()
-        .est_mut()
-        .rate_sample(rate, false, now);
+    core.out_mut(id).unwrap().est_mut().serve(rate, now);
     core.views_changed();
 }
 
@@ -86,28 +85,22 @@ fn transmit(core: &mut SessionCore, id: u64) -> Vec<(u64, u64, bool)> {
         .collect()
 }
 
-/// A direction moves when that gains more than a round trip.
+/// A direction moves when the other pipe delivers it earlier at the least
+/// than its own does at the most.
 #[test]
-fn a_direction_moves_for_more_than_a_round_trip() {
+fn a_direction_moves_for_a_proven_gain() {
     type Setup = fn(&mut SessionCore);
-    let cases: [(&str, u64, usize, Setup, bool); 8] = [
+    let cases: [(&str, u64, usize, Setup, bool); 7] = [
         ("bulk", QUICK, 4 * MIB, |_| {}, true),
-        ("small", QUICK, KIB, |_| {}, false),
-        ("the tail of bulk", QUICK, 200 * KIB, |_| {}, true),
-        ("similar rate", SLOW, 4 * MIB, |_| {}, false),
+        ("small", QUICK, KIB, |_| {}, true),
+        ("the same rate", SLOW, 4 * MIB, |_| {}, false),
+        ("twice the rate", SLOW * 2, 4 * MIB, |_| {}, true),
         (
             "behind the bytes of others",
-            SLOW / 2 * 3,
+            SLOW,
             32 * KIB,
             |core| core.set_pipe_unsent(PipeId(0), 1 << 20, core.now),
             true,
-        ),
-        (
-            "less than a round trip sooner",
-            QUICK,
-            32 * KIB,
-            |core| core.out_mut(0).unwrap().est_mut().srtt = ms(100),
-            false,
         ),
         (
             "unusable pipe",
@@ -131,41 +124,105 @@ fn a_direction_moves_for_more_than_a_round_trip() {
     ];
     for (name, second, size, setup, moves) in cases {
         let (mut core, key) = bound(Scheduler::Affinity, second, size);
+        sample(&mut core, 0, SLOW);
+        sample(&mut core, 2, second);
         setup(&mut core);
         assert_eq!(judged(&mut core, key), if moves { 2 } else { 0 }, "{name}");
     }
 }
 
-/// Only a direction with much to send tries a pipe whose rate is unknown:
-/// one that was not measured for long enough, or not lately.
+/// Silence alone can prove a pipe slower than another, at a time known
+/// before.
 #[test]
-fn bulk_tries_a_pipe_of_unknown_rate() {
-    let never: &[Duration] = &[];
-    let cases = [
-        // When pipe 2 was measured, and how much there is to send.
-        ("never measured", never, 4 * MIB, 2),
-        ("just measured", &[ms(12_000)], 4 * MIB, 2),
-        ("known", &[ms(3000), ms(12_000)], 4 * MIB, 0),
-        ("long unused", &[ms(0), ms(1000)], 4 * MIB, 2),
-        ("little to send", never, 16 * KIB, 0),
-    ];
-    for (name, measured, size, to) in cases {
-        let (mut core, key) = idle(Scheduler::Affinity, None);
-        let start = core.now;
-        assert!(ms(12_000) > ms(1000) + RATE_WINDOW);
-        for at in [0, 1000, 3000, 12_000].map(ms) {
-            core.tick(start + at);
-            for id in [0, 2] {
-                core.out_mut(id).unwrap().est_mut().round += 1;
-            }
-            sample(&mut core, 0, SLOW);
-            if measured.contains(&at) {
-                sample(&mut core, 2, SLOW);
-            }
+fn a_direction_leaves_a_silent_pipe_in_time() {
+    let (mut core, key) = bound(Scheduler::Affinity, SLOW, MIB);
+    core.set_redundant(key, Some(false)).unwrap();
+    while !transmit(&mut core, 0).is_empty() {}
+    sample(&mut core, 0, SLOW * 2);
+    sample(&mut core, 2, SLOW);
+    assert_eq!(judged(&mut core, key), 0);
+    for _ in 0..1000 {
+        let at = core.look_deadline().expect("more to look at");
+        core.tick(at);
+        core.look_timeout(at);
+        if core.streams.send(key).unwrap().mp().bound == Some(2) {
+            return;
         }
+    }
+    panic!("still bound to the silent pipe");
+}
+
+/// Copies of its data measure a pipe of unknown service for a direction that
+/// waits for its own; the direction stays meanwhile.
+#[test]
+fn copies_measure_a_pipe_of_unknown_service() {
+    let cases = [
+        ("unknown", false, 4 * MIB, 50, true),
+        ("known", true, 4 * MIB, 50, false),
+        ("little under way and to send", false, 2 * KIB, 50, false),
+        ("no copies allowed", false, 4 * MIB, 0, false),
+    ];
+    for (name, known, size, percent, tries) in cases {
+        let (mut core, key) = idle(Scheduler::Affinity, None);
+        std::sync::Arc::make_mut(&mut core.config)
+            .datagram
+            .copy_budget_percent = percent;
+        sample(&mut core, 0, SLOW);
+        if known {
+            sample(&mut core, 2, SLOW);
+        }
+        core.set_redundant(key, Some(false)).unwrap();
         assert_eq!(core.write(key, &vec![7; size]).unwrap(), size);
         core.bind(key, 0);
-        assert_eq!(judged(&mut core, key), to, "{name}");
+        assert_ne!(transmit(&mut core, 0).len(), 0);
+        let offset = core.streams.send(key).unwrap().offset;
+        later(&mut core, super::super::JUDGE_EVERY);
+        assert_eq!(judged(&mut core, key), 0, "{name}");
+        assert_eq!(core.trial_ready(2, 0), tries, "{name}");
+        if !tries {
+            continue;
+        }
+        assert!(core.wants_write(PipeId(2)));
+        let train = transmit(&mut core, 2);
+        assert!(!train.is_empty() && train.iter().all(|&(_, end, _)| end <= offset));
+        assert_eq!(core.streams.send(key).unwrap().offset, offset);
+        let bytes: u64 = train.iter().map(|(from, to, _)| to - from).sum();
+        let o = core.out_ref(2).unwrap();
+        assert_eq!(o.evidence().unwrap().trial_flight, bytes);
+        // The copies answer for nothing.
+        assert_eq!(o.answered_frames().count(), 0);
+        let now = core.now;
+        core.pipe_ended(PipeId(0), PipeEnd::Eof, now);
+        let lost = &core.streams.send(key).unwrap().mp().lost;
+        assert!(lost.contains(0, offset), "{lost:?} of {offset}");
+    }
+}
+
+/// A direction left its first data on another pipe. Copies measure the one
+/// it is bound to, unless new data does.
+#[test]
+fn copies_measure_the_bound_pipe_when_no_new_data_can_go() {
+    for credit in [false, true] {
+        let (mut core, key) = idle(Scheduler::Affinity, None);
+        std::sync::Arc::make_mut(&mut core.config)
+            .test_hooks
+            .unpaced = true;
+        sample(&mut core, 0, SLOW);
+        core.set_redundant(key, Some(false)).unwrap();
+        let first = MIB / 32;
+        assert_eq!(core.write(key, &vec![7; first]).unwrap(), first);
+        core.bind(key, 0);
+        while !transmit(&mut core, 0).is_empty() {}
+        assert_eq!(core.streams.send(key).unwrap().demand(), 0);
+        core.bind(key, 2);
+        if !credit {
+            let send = core.streams.send_mut(key).unwrap();
+            send.max_data = send.offset;
+        }
+        core.write(key, &vec![7; MIB]).unwrap();
+        later(&mut core, super::super::JUDGE_EVERY);
+        assert_eq!(judged(&mut core, key), 2);
+        assert_eq!(core.trial_ready(2, 0), !credit, "credit {credit}");
     }
 }
 
@@ -178,7 +235,8 @@ fn a_move_gives_the_pipe_a_write_opportunity() {
     assert!(core.wants_write(PipeId(2)));
 }
 
-/// A better tier takes a direction once it has room, looked at every 20 ms.
+/// A better tier takes a direction once it has room, looked at again in
+/// a moment.
 #[test]
 fn a_better_tier_takes_what_it_has_room_for() {
     let (mut core, key) = bound(Scheduler::Affinity, SLOW, MIB);
@@ -186,7 +244,7 @@ fn a_better_tier_takes_what_it_has_room_for() {
     update(&mut core, 0, 200);
     std::sync::Arc::make_mut(&mut core.config)
         .scheduling
-        .overflow_delay = Duration::from_secs(2);
+        .overflow_delay = ms(1500);
     let load = core.open(crate::proto::frame::Dir::Bidi).unwrap();
     core.streams.send_mut(load).unwrap().max_data = 8 << 20;
     let bytes = vec![7; 2 * MIB];
@@ -195,16 +253,15 @@ fn a_better_tier_takes_what_it_has_room_for() {
     assert_eq!(judged(&mut core, key), 0, "moved to a full tier");
     core.streams.send_mut(load).unwrap().mp_mut().bound = None;
     core.sync_credit(load);
-    later(&mut core, ms(19));
     assert_eq!(judged(&mut core, key), 0, "judged again too soon");
-    later(&mut core, ms(1));
+    later(&mut core, super::super::JUDGE_EVERY);
     assert_eq!(judged(&mut core, key), 2, "the better tier has room");
 }
 
 /// Nothing is looked at while nothing is in flight.
 #[test]
 fn an_acknowledgement_of_everything_stops_the_looks() {
-    let (mut core, key) = bound(Scheduler::Affinity, QUICK, 256);
+    let (mut core, key) = bound(Scheduler::Affinity, SLOW, 256);
     core.set_redundant(key, Some(false)).unwrap();
     assert_eq!(transmit(&mut core, 0).len(), 1);
     assert!(core.look_deadline().is_some());
@@ -271,13 +328,14 @@ fn a_direction_leaves_a_slow_pipe() {
             let now = core.now;
             core.suspect(2, now);
         }
-        core.out_mut(0)
-            .unwrap()
-            .show_pace(16 << 10, Duration::from_secs(10));
+        sample(&mut core, 0, 1600);
         let now = core.now;
-        let min = &mut core.out_mut(2).unwrap().est_mut().min_rtt;
-        *min = MinFilter::default();
-        min.sample(now, c.near, Duration::from_secs(300));
+        let est = core.out_mut(2).unwrap().est_mut();
+        let (srtt, rttvar, rate) = (est.srtt, est.rttvar, est.rate());
+        *est = PathState::new(INITIAL_RTT, now);
+        est.rtt_sample(c.near, Duration::ZERO, false, now);
+        (est.srtt, est.rttvar) = (srtt, rttvar);
+        est.serve(rate, now);
         core.views_changed();
         core.leave_slow(key);
         let run = core.streams.send(key).unwrap().mp().leaving;
@@ -297,4 +355,57 @@ fn a_direction_leaves_a_slow_pipe() {
         let m = core.streams.send(key).unwrap().mp();
         assert!(m.leaving.is_none() && m.lost.contains(0, end), "case {i}");
     }
+}
+
+#[test]
+fn bound_copy_and_spreading_stop_waiting_at_the_same_deadline() {
+    for bound_copy in [false, true] {
+        let policy = if bound_copy {
+            Scheduler::SpreadRoundRobin
+        } else {
+            Scheduler::SpreadEta
+        };
+        let (mut core, key) = two_pipes(policy, Some(SLOW), 256);
+        let now = core.now;
+        let mad = core.mp().peer_mad();
+        let fast = core.out_mut(0).unwrap();
+        fast.batch_sent(0, 512, 1, Some(512), 0);
+        fast.written(0, 512);
+        fast.mp_batch_sent(0, true, None, now, &[]);
+        fast.limit(now);
+        fast.limiter_parts().unwrap().0.hold();
+        let due = now + fast.stall_cost(mad, now);
+        if bound_copy {
+            let send = core.streams.send_mut(key).unwrap();
+            send.mp_mut().leaving = Some(super::super::Leaving {
+                target: 0,
+                urgency: 3,
+                start: 0,
+                end: 512,
+            });
+        }
+        let est = core.out_mut(2).unwrap().est_mut();
+        est.srtt = ms(200);
+        core.views_changed();
+        let allowed = |c: &SessionCore| c.stream_on_pipe(&c.decision(2, Some(0), c.gate()), key);
+        core.tick(due.checked_sub(ms(1)).unwrap());
+        assert!(!allowed(&core), "before deadline, bound copy {bound_copy}");
+        core.tick(due);
+        assert!(allowed(&core), "at deadline, bound copy {bound_copy}");
+    }
+}
+
+#[test]
+fn retiring_a_stream_removes_its_pending_move() {
+    let (mut core, key) = bound(Scheduler::Affinity, QUICK, 8 * KIB);
+    update(&mut core, 2, 200);
+    core.set_redundant(key, Some(false)).unwrap();
+    assert_eq!(transmit(&mut core, 0).first().map(|f| f.0), Some(0));
+    update(&mut core, 2, 0);
+    core.bind(key, 2);
+    sample(&mut core, 0, 1600);
+    core.leave_slow(key);
+    assert_eq!(core.next_leaving(2, 0).map(|(_, k)| k), Some(key));
+    core.retire_stream(key);
+    assert!(core.next_leaving(2, 0).is_none());
 }

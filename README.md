@@ -31,7 +31,9 @@ handles when traffic moves between them.
 ## Install
 
 The default `tokio` feature provides async sessions and streams.
-Enable `blocking` to use `zmux::blocking` with threads and standard I/O traits.
+Enable `blocking` to use `zmux::blocking` with threads and standard I/O traits;
+`zmux-rustls` and `zmux-websocket` have the same feature for TLS and WebSocket
+connections. QUIC, HTTP and WebTransport connections need Tokio.
 
 Create a project and put the two programs in `src/bin`.
 
@@ -98,7 +100,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         send.write_all(b"hello from zmux\n").await?;
         send.finish()?;
         let reply = recv.read_to_end(1 << 20).await?;
-        session.close(VarInt::ZERO, b"").await;
+        session.close(VarInt::ZERO, b"").await?;
         io::stdout().write_all(&reply)?;
         Ok(())
     })
@@ -112,6 +114,44 @@ still read the reply.
 
 To try this across machines, use [TLS](examples/tls.rs) with a verified
 server identity.
+
+## Configure outgoing sockets
+
+Use the same callback with Tokio and blocking TCP, or set `socket_setup`
+on TLS or HTTP options. For WebSocket use
+`zmux_websocket::Options::new().with_socket_setup(setup)`. Return promptly, leaving the socket
+open and unconnected. On Linux with socket2's `all` feature and BBR available:
+
+```rust,ignore
+let setup = zmux::TcpSetup::new(|socket, _peer| {
+    socket2::SockRef::from(socket).set_tcp_congestion(b"bbr")
+});
+let options = zmux::DialOptions { socket_setup: Some(setup), ..Default::default() };
+let pipe = zmux::tcp::dial(addr, options).await?;
+```
+
+For QUIC, HTTP/3 and WebTransport supply your own Quinn endpoint. Start
+with the adapter's transport settings and install the resulting client
+configuration on the endpoint. Quinn's BBR is experimental.
+
+```rust,ignore
+let mut transport = quic_options.transport_config();
+transport.congestion_controller_factory(std::sync::Arc::new(
+    quinn::congestion::BbrConfig::default(),
+));
+client_config.transport_config(std::sync::Arc::new(transport));
+endpoint.set_default_client_config(client_config);
+```
+
+Returning `Err` drops the socket and lets other addresses compete. If all
+fail, the last failure retains its source in the error chain.
+
+Settings apply once per new socket, including retries and races. Reusing
+a connection keeps its settings. Congestion control affects only local sends.
+For downloads, configure the server's TCP listener or apply the transport
+settings to the server instead with
+`server_config.transport_config(std::sync::Arc::new(transport));`.
+At a shared bottleneck the choice can also affect other traffic.
 
 ## What can you build?
 

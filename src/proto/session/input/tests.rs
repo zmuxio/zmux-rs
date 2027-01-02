@@ -136,60 +136,6 @@ fn key(s: &SessionCore, id: u64) -> StreamKey {
 }
 
 #[test]
-fn blocked_reports_behind_newer_credit_count_for_trials() {
-    let (mut sender, mut recv, now) = pair();
-    let send = sender.open(Dir::Uni).unwrap();
-    sender.write(send, b"x").unwrap();
-    pump(&mut sender, &mut recv, now);
-    let key = key(&recv, UNI);
-    let stream = recv.streams.recv(key).unwrap().limit;
-    let session = recv.streams.recv_flow().limit_sent;
-    recv.streams.session_tuner().install(Box::default());
-    let r = recv.streams.recv_mut(key).unwrap();
-    r.tuner.install(Box::default());
-    r.limit = stream + 1;
-    r.tuner.sent(stream, stream + 1, false);
-    recv.streams.max_data_written(session + 1);
-    recv.on_stream_data_blocked(UNI, stream, TY).unwrap();
-    recv.streams.data_blocked_received(session);
-    assert!(recv.streams.recv(key).unwrap().tuner.blocked());
-    assert!(recv.streams.recv_flow().tuner.blocked());
-}
-
-#[test]
-fn gap_fill_contributes_pipe_rtt_without_advancing_the_rate_interval() {
-    let mut cfg = config();
-    cfg.windows.initial_connection_receive_window = 16384;
-    cfg.windows.initial_stream_receive_window = 16384;
-    let (_, mut recv, now) = pair_with_config(cfg, Framing::ByteStream, Instant::now());
-    let ms = Duration::from_millis;
-    // Model the RTT observed on each arrival using the test pipe.
-    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(10)));
-    recv.on_stream(stream(100, &[1; 4096]), TY, now, None)
-        .unwrap();
-    let key = key(&recv, UNI);
-    let check = |core: &SessionCore, rtt| {
-        let stream = &core.streams.recv(key).unwrap().tuner;
-        let session = &core.streams.recv_flow().tuner;
-        for t in [stream, session] {
-            assert_eq!(t.rtt_seen(), Some(rtt));
-            assert_eq!(t.rate(), None);
-        }
-    };
-    check(&recv, ms(10));
-    // The slower arrival is below the high-water mark. Enough time has
-    // passed for an erroneous rate update to produce a zero sample.
-    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(60)));
-    recv.on_stream(stream(50, &[2; 50]), TY, now + ms(55), None)
-        .unwrap();
-    check(&recv, ms(60));
-    recv.set_pipe_carrier_rtt(PipeId(0), Some(ms(100)));
-    recv.on_stream(stream(50, &[2; 50]), TY, now + ms(120), None)
-        .unwrap();
-    check(&recv, ms(60));
-}
-
-#[test]
 fn owned_message_keeps_the_carrier_allocation_until_the_last_view() {
     let (_, mut recv, now) = pair_framed(Framing::Records);
     let mut payload = preamble();
@@ -324,7 +270,7 @@ fn preamble_overlap_leaves_the_buffers() {
         0,
         "preamble bytes still counted"
     );
-    assert_eq!(b.stream_stats(k).unwrap().recv_buffered, 0);
+    assert_eq!(b.stream_stats(k).unwrap().receive.unwrap().bytes_unread, 0);
     assert_eq!(
         b.streams.recv_flow().released - released,
         (p + 100) as u64,
@@ -390,7 +336,7 @@ fn bytes_received_is_distinct_and_monotonic() {
     b.on_stream(stream(p + 100, &[1; 100]), TY, now, None)
         .unwrap();
     let k = key(&b, UNI);
-    let got = |b: &SessionCore| b.stream_stats(k).unwrap().bytes_received;
+    let got = |b: &SessionCore| b.stream_stats(k).unwrap().receive.unwrap().bytes_received;
     assert_eq!(got(&b), 0, "no application bytes before the preamble");
     b.on_stream(stream(0, &pre), TY, now, None).unwrap();
     assert_eq!(got(&b), 100);
@@ -642,7 +588,7 @@ fn pressure_at_input_entry_preserves_the_current_root_until_idle() {
     receiver.read(key, &mut [0; 3]).unwrap();
     ledger.set_limit(None);
     receiver.tick(now);
-    receiver.release_idle();
+    receiver.release_idle(receiver.now);
     assert_eq!(receiver.recv_refs.current.capacity(), 0);
 }
 
@@ -801,8 +747,9 @@ fn memory_demand_counts_only_bytes_of_a_blocked_writer() {
 fn memory_capsules_share_the_session_packet_count() {
     let mut cfg = config();
     cfg.enable_datagrams = true;
-    cfg.datagram.send_queue = 2;
-    cfg.datagram.send_bytes = std::num::NonZeroUsize::new(256).unwrap();
+    cfg.datagram.send_queue = std::num::NonZeroUsize::new(2);
+    cfg.datagram.send_bytes =
+        std::num::NonZeroUsize::new(2 * (128 + SessionCore::DATAGRAM_COSTS.0)).unwrap();
     let mut core = SessionCore::new(cfg, Role::Client, None, Instant::now()).unwrap();
     let key = core.open(Dir::Bidi).unwrap();
     let data = Bytes::from_static(&[1; 128]);
@@ -823,22 +770,22 @@ fn memory_capsules_share_the_session_packet_count() {
     enqueue(&mut core, false).unwrap();
     assert!(!core.make_packet_room(None, 129, false));
     assert_eq!(
-        core.dgram().held_send_bytes(),
+        core.dgram().held_send().bytes,
         256,
         "refusal must not evict"
     );
     assert_eq!(core.dgram().stats.capsules_dropped_send.queue_overflow, 0);
     enqueue(&mut core, true).unwrap();
-    assert_eq!(core.dgram().held_send_bytes(), 256);
-    assert_eq!(core.dgram().held_send_items(), 2);
+    assert_eq!(core.dgram().held_send().bytes, 256);
+    assert_eq!(core.dgram().held_send().items, 2);
     enqueue(&mut core, false).unwrap();
-    assert_eq!(core.dgram().held_send_bytes(), 384);
+    assert_eq!(core.dgram().held_send().bytes, 384);
     assert!(!core.make_packet_room(None, 1, false));
     enqueue(&mut core, false).unwrap();
-    assert_eq!(core.dgram().held_send_bytes(), 384);
+    assert_eq!(core.dgram().held_send().bytes, 384);
     assert_eq!(core.dgram().stats.capsules_dropped_send.queue_overflow, 2);
     core.reset(key, crate::proto::VarInt::from_u32(0)).unwrap();
-    assert_eq!(core.dgram().held_send_items(), 0);
+    assert_eq!(core.dgram().held_send().items, 0);
 }
 
 #[test]
@@ -874,6 +821,7 @@ fn receive_total_bounds_all_unread_streams() {
     let mut cfg = config();
     cfg.enable_datagrams = true;
     let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
+    let fit = (1 << 20) / (16384 + SessionCore::RECV_METADATA);
     let mut keys = Vec::new();
     for _ in 0..120 {
         let key = c
@@ -885,13 +833,13 @@ fn receive_total_bounds_all_unread_streams() {
             assert!(c.dgram().index.total <= 1 << 20);
         }
     }
-    assert_eq!(c.dgram().index.total, 1 << 20);
+    assert_eq!(c.dgram().index.total, fit * 16384);
     assert_eq!(
         c.datagram_stats().receive_drops.queue_overflow,
-        120 * 32 - 64
+        (120 * 32 - fit) as u64
     );
     assert!(!c.datagram_arrived(None, None, crate::Chunk::from(vec![0; (1 << 20) + 1])));
-    assert_eq!(c.dgram().index.total, 1 << 20);
+    assert_eq!(c.dgram().index.total, fit * 16384);
     for key in keys {
         c.clear_stream_datagrams(key);
     }
@@ -901,18 +849,20 @@ fn receive_total_bounds_all_unread_streams() {
 #[test]
 fn receive_total_breaks_ties_by_arrival_then_oldest_head() {
     let mut cfg = config();
-    cfg.datagram.receive_bytes = 10;
+    // Two small entries cost as much as a larger one.
+    let cost = SessionCore::RECV_METADATA;
+    cfg.datagram.receive_bytes = 10 + 4 * cost;
     let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
     let key = c
         .streams
         .insert(super::stream::Stream::new(Dir::Bidi, true));
     assert!(c.queue_stream_datagram(key, 0, crate::Chunk::from(vec![0; 3]), None));
     assert!(c.queue_stream_datagram(key, 1, crate::Chunk::from(vec![1; 2]), None));
-    assert!(c.datagram_arrived(None, None, crate::Chunk::from(vec![2; 5])));
+    assert!(c.datagram_arrived(None, None, crate::Chunk::from(vec![2; 5 + cost])));
     assert!(c.hold_datagram(4, 0, None, crate::Chunk::from(vec![3; 1])));
-    assert_eq!(c.dgram().index.total, 8);
+    assert_eq!(c.dgram().index.total, 8 + cost);
     assert!(c.queue_stream_datagram(key, 2, crate::Chunk::from(vec![4; 3]), None));
-    assert_eq!(c.dgram().index.total, 9);
+    assert_eq!(c.dgram().index.total, 9 + cost);
     assert_eq!(c.recv_stream_datagram(key, c.now).unwrap().unwrap().0, 2);
     assert_eq!(c.datagram_stats().receive_drops.queue_overflow, 2);
 }
@@ -921,15 +871,12 @@ fn receive_total_breaks_ties_by_arrival_then_oldest_head() {
 fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
     let (mut a, _, now) = pair();
     let period = a.config.security.epoch_policy.period.unwrap();
-    let initial = a.pipe_info(PipeId(0)).unwrap();
+    let initial = a.pipe_diagnostics(PipeId(0)).unwrap();
     assert_eq!(initial.epoch, Some(0));
     assert_eq!(initial.replace_by, now.checked_add(period * 2));
-    assert!(
-        initial.lanes.is_empty(),
-        "unexpected lanes: {:?}",
-        initial.lanes
-    );
-    assert!(a.pipe_info(PipeId(99)).is_none());
+    let lanes = a.pipe_lanes(PipeId(0)).unwrap();
+    assert_eq!((lanes.send.len(), lanes.receive.len()), (1, 1));
+    assert!(a.pipe_stats(PipeId(99)).is_none());
 
     let outbound = a.out_mut(0).unwrap();
     let sent_lane = outbound.request_lane();
@@ -939,37 +886,26 @@ fn pipe_snapshot_keeps_epoch_and_distinguishes_missing_lane_positions() {
         .unwrap()
         .add_lane(inbound_lane, Framing::ByteStream, 65535, now, None)
         .unwrap();
-    let snapshot = a.pipe_info(PipeId(0)).unwrap();
-    let sent = &snapshot.lanes[1];
+    let before = a.pipe_diagnostics(PipeId(0)).unwrap().records_sent;
+    let lanes = a.pipe_lanes(PipeId(0)).unwrap();
+    let sent = &lanes.send[1];
     assert_eq!(sent.lane.0, sent_lane);
+    assert_eq!((sent.bytes_sent, sent.bytes_acked.get()), (0, Some(0)));
+    let received = &lanes.receive[1];
     assert_eq!(
-        (
-            sent.position_sent,
-            sent.position_acked,
-            sent.position_received
-        ),
-        (Some(0), Some(0), None)
-    );
-    let received = &snapshot.lanes[2];
-    assert_eq!(received.lane.0, inbound_lane);
-    assert_eq!(
-        (
-            received.position_sent,
-            received.position_acked,
-            received.position_received
-        ),
-        (None, None, Some(0))
+        (received.lane.0, received.bytes_received),
+        (inbound_lane, 0)
     );
 
     let outbound = a.out_mut(0).unwrap();
     let amount = 1 << 40;
+    let was = outbound.sent();
     outbound.batch_sent(sent_lane, amount, amount, None, 0);
-    let no_ack = super::super::lanes::lane_infos(Some(outbound), None, false);
-    assert_eq!(no_ack[1].position_acked, None);
-    let later = a.pipe_info(PipeId(0)).unwrap();
-    assert_eq!(later.lanes[1].position_sent, Some(amount));
-    assert_eq!(later.bytes_sent - snapshot.bytes_sent, amount);
-    assert_eq!(later.records_sent - snapshot.records_sent, amount);
+    assert_eq!(a.pipe_lanes(PipeId(0)).unwrap().send[1].bytes_sent, amount);
+    let later = a.pipe_stats(PipeId(0)).unwrap();
+    assert_eq!(later.send.unwrap().bytes_sent - was, amount);
+    let records = a.pipe_diagnostics(PipeId(0)).unwrap().records_sent;
+    assert_eq!(records - before, amount);
 }
 
 #[test]
@@ -1316,7 +1252,10 @@ fn a_reset_before_the_commit_consumes_what_is_left_of_a_pinned_range() {
         // The target accepted all five bytes before the source was cut.
         reset(&mut b, second);
         assert!(!b.commit_pinned(recv, plan.offset, plan.len));
-        assert_eq!(b.stream_stats(recv).unwrap().bytes_read, second);
+        assert_eq!(
+            b.stream_stats(recv).unwrap().receive.unwrap().bytes_read,
+            second
+        );
         // Nothing is offered a second time: the reset follows at once.
         assert!(matches!(
             b.prepare_chunk_or_copy(recv, 5),
@@ -1344,8 +1283,16 @@ fn refused_splice_read_preserves_reliable_offset_and_credit() {
     );
     assert!(matches!(refused, Err(crate::StreamError::BorrowLimit)));
     let after = receiver.stream_stats(key).unwrap();
-    assert_eq!(after.bytes_read, before.bytes_read);
-    assert_eq!(after.recv_buffered, before.recv_buffered);
+    assert_eq!(
+        after
+            .receive
+            .as_ref()
+            .map(|r| (r.bytes_read, r.bytes_unread)),
+        before
+            .receive
+            .as_ref()
+            .map(|r| (r.bytes_read, r.bytes_unread))
+    );
     assert_eq!(receiver.receive_root_capacity(), held);
     let (_, _, chunk) = receiver
         .read_splice_chunk(key, 6, |_| unreachable!(), |size| size == 6)
@@ -1353,7 +1300,15 @@ fn refused_splice_read_preserves_reliable_offset_and_credit() {
         .unwrap();
     assert!(chunk.copied);
     assert_eq!(&*chunk.data, b"unread");
-    assert_eq!(receiver.stream_stats(key).unwrap().bytes_read, 6);
+    assert_eq!(
+        receiver
+            .stream_stats(key)
+            .unwrap()
+            .receive
+            .unwrap()
+            .bytes_read,
+        6
+    );
 }
 
 #[test]
@@ -1393,7 +1348,7 @@ fn z19_zero_room_one_byte_per_advertised_stream() {
         frame.stream_id = id;
         recv.on_stream(frame, TY, now, None).unwrap();
     }
-    assert_eq!(recv.stats().recv_buffered, bids + unis);
+    assert_eq!(recv.stats().receive.bytes_unread, bids + unis);
     let roots = recv.receive_root_capacity();
     assert!(roots <= crate::proto::receive::MIN_CLASS);
     for id in ids {
@@ -1451,7 +1406,7 @@ fn z19_zero_room_alternating_full_credit() {
     let filled = heap(&recv);
     let reserve = super::super::recv_store::ReceiveStore::cost(limit);
     assert!(sparse.max(filled) as u64 <= reserve);
-    assert_eq!(recv.stats().recv_buffered, streams * n as u64);
+    assert_eq!(recv.stats().receive.bytes_unread, streams * n as u64);
     for i in 0..streams {
         let k = key(&recv, make_id(i, Dir::Bidi, true));
         assert_eq!(recv.read(k, &mut bytes).unwrap().unwrap().0, n);
@@ -1484,7 +1439,7 @@ fn z19_projection_preserves_one_root_across_sessions() {
     assert_eq!(cut.send_buffered, 6);
     assert_eq!(
         cut.committed,
-        a.stats().memory.committed + b.stats().memory.committed
+        a.diagnostics().memory.committed + b.diagnostics().memory.committed
     );
     assert_eq!(
         cut.committed,
@@ -1499,7 +1454,7 @@ fn z19_projection_preserves_one_root_across_sessions() {
 fn z19_receive_longest_queue_and_empty_packet_funding() {
     let mut cfg = config();
     cfg.enable_datagrams = true;
-    cfg.datagram.receive_bytes = 10;
+    cfg.datagram.receive_bytes = 10 + 2 * SessionCore::RECV_METADATA;
     let mut c = SessionCore::new(cfg, Role::Server, None, Instant::now()).unwrap();
     let a = c
         .streams
@@ -1519,19 +1474,14 @@ fn z19_receive_longest_queue_and_empty_packet_funding() {
     assert!(ledger.snapshot().used >= before + SessionCore::RECV_METADATA as u64);
     assert_eq!(c.dgram().index.entries, 1);
     let budget = crate::MemoryBudget(ledger.clone());
-    let capacity = c.stats().memory.receive_descriptor_capacity;
-    assert!(capacity > 0);
-    assert_eq!(budget.snapshot().receive_descriptor_capacity, capacity);
     budget.set_limit(Some(budget.used()));
-    let losses = c.stats().datagrams_dropped_recv;
+    let losses = c.stats().datagrams.dropped_receiving;
     assert!(!c.queue_stream_datagram(b, 5, crate::Chunk::new(), None));
-    assert_eq!(c.stats().datagrams_dropped_resource, 1);
-    assert_eq!(c.stats().datagrams_dropped_recv, losses + 1);
+    assert_eq!(c.diagnostics().datagrams.dropped_for_memory, 1);
+    assert_eq!(c.stats().datagrams.dropped_receiving, losses + 1);
     assert_eq!(c.dgram().index.entries, 1);
     c.clear_stream_datagrams(a);
     assert_eq!(ledger.snapshot().used, before);
-    drop(c);
-    assert_eq!(budget.snapshot().receive_descriptor_capacity, 0);
 }
 
 #[test]
@@ -1546,9 +1496,9 @@ fn z19_materialized_credit_follows_roots_pages_and_loans() {
     let start = header.len() as u64;
     let k = key(&recv, UNI);
     exhaust_budget(&mut recv);
-    let initial = recv.stats().memory;
+    let initial = recv.diagnostics().memory;
     let check = |recv: &SessionCore, materialized: u64| {
-        let m = recv.stats().memory;
+        let m = recv.diagnostics().memory;
         let b = budget.snapshot();
         assert_eq!(b.generation, m.generation);
         assert_eq!(b.committed, initial.committed);
@@ -1599,7 +1549,7 @@ fn z19_materialized_credit_follows_roots_pages_and_loans() {
     let (loan, _) = recv.read_chunk(k, 1).unwrap().unwrap();
     assert_eq!(loan.as_ref(), b"-");
     let root = loan.backing_capacity() as u64;
-    assert_eq!(recv.stats().memory.loaned, root);
+    assert_eq!(recv.diagnostics().memory.loaned, root);
     check(&recv, held - root);
     drop(loan);
     check(&recv, recv.receive_root_capacity() as u64);

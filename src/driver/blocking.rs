@@ -7,7 +7,7 @@
 use std::future::Future;
 use std::io::{self, IoSlice, Read, Write};
 use std::net::{Shutdown, TcpStream};
-use std::pin::pin;
+use std::pin::{Pin, pin};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::task::{Context, Poll, Waker};
@@ -340,8 +340,12 @@ pub struct PipeIo {
     max_record: Option<usize>,
     /// The record mode of an Establish this carrier ran.
     first_mode: Option<crate::proto::seal::RecordMode>,
-    /// The value of the peer a transform authenticated.
+    /// The value of the peer an admission or a transform authenticated.
     admitted: Option<crate::AdmittedValue>,
+    /// The ticket of a Bound prefix the admission redeemed.
+    pub(super) bound_prefix: Option<[u8; 16]>,
+    /// The TLS handshake this process ran for the carrier.
+    tls: Option<crate::TlsState>,
     pub(crate) attachment: Option<Arc<super::attachment::Attachment>>,
     /// The carrier's setup, for the listener's inbound transform.
     pub(crate) setup: Option<super::bootstrap::CarrierSetup>,
@@ -536,6 +540,7 @@ impl PipeIo {
         self.framing = Framing::Records;
         self.max_record = Some(handle::sealed_max_record(self.max_record, overhead));
         self.exporter = None;
+        self.tls = None;
         self
     }
 
@@ -749,10 +754,6 @@ impl PipeIo {
         // socket queries share it.
         let stream = Arc::new(stream);
         let socket = Some(TcpSocket::shared(stream.clone()));
-        // Where the platform has a low-water mark, the carrier offers it.
-        let low_water = socket
-            .as_ref()
-            .is_some_and(|s| s.set_notsent_lowat(super::NOTSENT_LOWAT_SINGLE));
         let (control, abort) = (stream.clone(), stream.clone());
         Self {
             secure: false,
@@ -763,6 +764,8 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
+            bound_prefix: None,
+            tls: None,
             setup: None,
             reader: Some(Reader::Io(Box::new(SharedTcp(stream.clone())))),
             writer: Some(Box::new(SharedTcp(stream))),
@@ -772,14 +775,14 @@ impl PipeIo {
             exporter: None,
             variant: None,
             protocol: None,
-            carrier: Some(crate::CarrierKind::Raw),
+            carrier: Some(crate::CarrierKind::ByteStream),
             unsent: socket.as_ref().and_then(TcpSocket::unsent_query),
             carrier_stats: None,
             accounting_sources: None,
             write_overhead: 0,
             establish_receipts: crate::shaping::EstablishReceipts::default(),
             socket,
-            low_water,
+            low_water: false,
         }
     }
 
@@ -831,6 +834,8 @@ impl PipeIo {
             wait: HandshakeWait::default(),
             attachment: None,
             admitted: None,
+            bound_prefix: None,
+            tls: None,
             setup: None,
             low_water: false,
         }
@@ -913,7 +918,7 @@ impl PipeIo {
     pub fn with_carrier_counters(
         mut self,
         provider: crate::CarrierSource,
-        query: impl Fn() -> Option<crate::CarrierCounts> + Send + Sync + 'static,
+        query: impl Fn() -> Option<crate::CarrierCounters> + Send + Sync + 'static,
     ) -> Self {
         self.carrier_stats = Some(Box::new(super::carrier_stats::Source::new(provider, query)));
         self
@@ -929,7 +934,7 @@ impl PipeIo {
         Ok(())
     }
 
-    pub(super) fn register_carrier_stats(&mut self) {
+    pub(super) fn register_carrier_stats(&mut self, initial: u64) {
         let mut source = self
             .carrier_stats
             .take()
@@ -937,6 +942,13 @@ impl PipeIo {
             .or_else(|| self.socket.as_ref().map(TcpSocket::counter_source))
             .unwrap_or_default();
         source.dedicated |= self.socket.is_some();
+        let shared = self
+            .accounting_sources
+            .as_ref()
+            .is_some_and(|s| s.send.connection.is_some());
+        if !shared && let Some(socket) = &mut self.socket {
+            self.low_water |= socket.enable_low_water(initial);
+        }
         self.attachment
             .get_or_insert_default()
             .register_sample(source, Instant::now);
@@ -990,6 +1002,101 @@ impl PipeIo {
     pub fn with_low_water(mut self) -> Self {
         self.low_water = true;
         self
+    }
+
+    /// The TLS handshake this process ran for the carrier, complete
+    /// (`SessionInfo::tls`). Not to be set where TLS ends at a proxy; it is
+    /// no proof of an end-to-end handshake.
+    #[must_use]
+    pub fn with_terminated_tls(mut self, state: crate::TlsState) -> Self {
+        self.tls = Some(state);
+        self
+    }
+
+    /// The carrier's halves and closer, for a host that goes on with them
+    /// without zmux. What was read before is read first.
+    #[must_use]
+    pub fn into_halves(mut self) -> PipeHalves {
+        let closer = self.shared_closer();
+        PipeHalves {
+            reader: self.reader.map(|r| Box::new(r) as Box<dyn Read + Send>),
+            writer: self.writer,
+            closer: closer.map(|c| Arc::new(move |how| c(how)) as Arc<CloserFn>),
+            binding: CarrierBinding {
+                exporter: self.exporter,
+                secure: self.secure,
+                tls: self.tls,
+            },
+        }
+    }
+
+    /// With the security of the carrier below, for a layer that adds a
+    /// framing and no handshake of its own ([`PipeIo::layered`]).
+    #[must_use]
+    pub fn with_binding(mut self, below: CarrierBinding) -> Self {
+        self.exporter = below.exporter;
+        self.secure = below.secure;
+        self.tls = below.tls;
+        self
+    }
+
+    /// The carrier `layer` makes of this one's halves (TLS, a message
+    /// framing), running its handshake on the calling thread. What is known
+    /// of the connection below (its socket and statistics, abort, unsent
+    /// count, source, the waits of its setup) holds for the new carrier
+    /// where that says nothing itself, and its closer unless `layer` gives
+    /// one, which then ends the lower halves too. Its exporter and security
+    /// do not, unless `layer` takes them over ([`PipeIo::with_binding`]).
+    ///
+    /// # Errors
+    ///
+    /// The error of `layer`; the carrier is dropped.
+    pub fn layered(
+        mut self,
+        layer: impl FnOnce(PipeHalves) -> io::Result<Self>,
+    ) -> io::Result<Self> {
+        let closer = self.shared_closer();
+        let mut upper = layer(PipeHalves {
+            reader: self
+                .reader
+                .take()
+                .map(|r| Box::new(r) as Box<dyn Read + Send>),
+            writer: self.writer.take(),
+            closer: closer
+                .clone()
+                .map(|c| Arc::new(move |how| c(how)) as Arc<CloserFn>),
+            binding: CarrierBinding {
+                exporter: self.exporter.take(),
+                secure: self.secure,
+                tls: self.tls.take(),
+            },
+        })?;
+        if upper.closer.is_none() {
+            upper.closer = closer.map(|c| Box::new(move |how| c(how)) as Closer);
+        }
+        upper.wait = self.wait;
+        upper.attachment = self.attachment;
+        upper.setup = self.setup;
+        upper.abort = upper.abort.or(self.abort);
+        upper.socket = upper.socket.or(self.socket);
+        upper.unsent = upper.unsent.or(self.unsent);
+        upper.carrier_stats = upper.carrier_stats.or(self.carrier_stats);
+        upper.accounting_sources = upper.accounting_sources.or(self.accounting_sources);
+        upper.carrier = upper.carrier.or(self.carrier);
+        upper.variant = upper.variant.or(self.variant);
+        upper.write_overhead = upper.write_overhead.saturating_add(self.write_overhead);
+        upper.low_water |= self.low_water;
+        upper.reports_failure |= self.reports_failure;
+        upper.split |= self.split;
+        Ok(upper)
+    }
+
+    pub(super) fn take_reader(&mut self) -> Option<Reader> {
+        self.reader.take()
+    }
+
+    pub(super) fn put_reader(&mut self, reader: Reader) {
+        self.reader = Some(reader);
     }
 
     /// Called instead of a graceful close when zmux fails the pipe.
@@ -1114,6 +1221,52 @@ impl PipeIo {
     }
 }
 
+type CloserFn = dyn Fn(Shutdown) + Send + Sync;
+
+/// The halves of a carrier ([`PipeIo::into_halves`], [`PipeIo::layered`]).
+#[non_exhaustive]
+pub struct PipeHalves {
+    /// The receiving half, if the carrier has one. On a message carrier
+    /// each read gives one message.
+    pub reader: Option<Box<dyn Read + Send>>,
+    /// The sending half, if the carrier has one. On a message carrier each
+    /// write is one message.
+    pub writer: Option<Box<dyn Write + Send>>,
+    /// Ends the halves' blocked calls from another thread
+    /// ([`PipeIo::with_closer`]).
+    pub closer: Option<Arc<CloserFn>>,
+    /// The carrier's security, for [`PipeIo::with_binding`].
+    pub binding: CarrierBinding,
+}
+
+/// What a carrier's own handshake gives it: its exporter, whether it meets
+/// the Bound contract and its TLS facts ([`PipeHalves::binding`]).
+pub struct CarrierBinding {
+    exporter: Option<crate::proto::exporter::CarrierExporter>,
+    secure: bool,
+    tls: Option<crate::TlsState>,
+}
+
+impl std::fmt::Debug for CarrierBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CarrierBinding")
+            .field("secure", &self.secure)
+            .field("tls", &self.tls)
+            .finish_non_exhaustive()
+    }
+}
+
+impl std::fmt::Debug for PipeHalves {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PipeHalves")
+            .field("reader", &self.reader.is_some())
+            .field("writer", &self.writer.is_some())
+            .field("closer", &self.closer.is_some())
+            .field("binding", &self.binding)
+            .finish()
+    }
+}
+
 impl std::fmt::Debug for PipeIo {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("PipeIo")
@@ -1186,6 +1339,10 @@ impl Io {
 /// the original reader consumes the bytes, in framing order.
 #[derive(Default)]
 struct InputGate {
+    pipe: u64,
+    /// Under the lock: this endpoint closes the carrier, and the read in
+    /// progress may end for that.
+    closing: AtomicBool,
     // Only a socket read may promise progress from queued wire bytes.
     reading: AtomicBool,
     arrived: AtomicBool,
@@ -1221,8 +1378,9 @@ struct GateGuard {
 }
 
 impl GateGuard {
-    fn register(shared: Arc<Shared<Blocking>>, socket: Option<TcpSocket>) -> Self {
+    fn register(shared: Arc<Shared<Blocking>>, pipe: u64, socket: Option<TcpSocket>) -> Self {
         let gate = Arc::new(InputGate {
+            pipe,
             socket,
             ..InputGate::default()
         });
@@ -1491,6 +1649,12 @@ impl Driver for Blocking {
     }
 
     fn close_pipe(state: &mut State<Self>, pipe: u64, half: PipeHalf, abort: bool) {
+        for gate in state.io.inputs.iter().filter(|g| g.pipe == pipe) {
+            // A read that returned before says why itself.
+            if !gate.arrived.load(Ordering::Acquire) {
+                gate.closing.store(true, Ordering::Relaxed);
+            }
+        }
         state.io.closing.push((pipe, half, abort));
         state.io.wake_writers = true;
         if half == PipeHalf::Inbound
@@ -1557,29 +1721,25 @@ impl Driver for Blocking {
             // Also kept: pipe 0's reader reads it (`spawn_pipe`).
             exporter: carrier.exporter.clone(),
             protocol: carrier.protocol.take(),
-            // The std driver's carriers say nothing of a TLS handshake.
-            tls: None,
+            tls: carrier.tls.take(),
             kind: carrier.carrier,
-            variant: carrier.variant.take(),
+            variant: carrier.variant.clone(),
             write_overhead: carrier.write_overhead,
             max_record: carrier.max_record,
             secure: carrier.secure,
             reports_failure: carrier.reports_failure,
             split: carrier.split,
             admitted: carrier.admitted.take(),
-            bound_prefix: None,
+            bound_prefix: carrier.bound_prefix,
         }
     }
 
     fn register_carrier_stats(carrier: &mut PipeIo) {
-        carrier.register_carrier_stats();
+        carrier.register_carrier_stats(super::NOTSENT_LOWAT_MULTIPATH);
     }
 
     fn attach(shared: &Arc<Shared<Self>>, id: u64, mut carrier: PipeIo) -> Result<(), PipeError> {
         carrier.reserve_carrier_memory(shared)?;
-        if let Some(s) = &carrier.socket {
-            s.set_notsent_lowat(super::NOTSENT_LOWAT_MULTIPATH);
-        }
         // The handshake's read ends when the attachment fails: the closer is the session's
         // from now on.
         let closer: Option<Arc<Closer>> = carrier.closer.take().map(Arc::new);
@@ -1669,9 +1829,11 @@ struct Redialer {
 impl Redialer {
     fn spawn(session: &Session, hook: crate::Redial, backoff: crate::Backoff, pipe0: Pipe) {
         let now = session.info().clock_domain.now_with(Instant::now);
-        let birth = pipe0
-            .health()
-            .and_then(|health| health.joined_at)
+        let birth = session
+            .shared()
+            .lock()
+            .core
+            .pipe_joined_at(pipe0.id())
             .unwrap_or(now);
         let r = Self {
             session: session.downgrade(),
@@ -1754,7 +1916,10 @@ impl Redialer {
             let capacity = session.membership().capacity();
             self.retry.attempt_ended(
                 &result,
-                session.info().clock_domain.now_with(Instant::now),
+                (
+                    self.attempted,
+                    session.info().clock_domain.now_with(Instant::now),
+                ),
                 capacity.required.difference(capacity.covered) != crate::Directions::NONE,
             );
             let committed = if result.reason == crate::AttemptReason::Confirmed {
@@ -1781,28 +1946,31 @@ impl Redialer {
         if self
             .retiring
             .as_ref()
-            .is_some_and(|p| handle::dead(p.pipe_signals().as_ref()))
+            .is_some_and(|p| handle::dead(&p.stats()))
         {
             self.retiring = None;
         }
         let Some(p) = &self.member else {
             return;
         };
-        let info = p.pipe_signals();
-        let dead = handle::dead(info.as_ref());
+        let info = p.stats();
+        let dead = handle::dead(&info);
         let now = session.info().clock_domain.now_with(Instant::now);
         if dead
             && let Some(next) = p.replacement_id()
             && let Some(pipe) = session.pipe(next)
         {
-            let joined = pipe
-                .health()
-                .and_then(|health| health.joined_at)
+            let joined = session
+                .shared()
+                .lock()
+                .core
+                .pipe_joined_at(pipe.id())
                 .unwrap_or(now);
             self.member = Some(pipe);
             self.observation = super::retry::PrivateMember::established(joined);
             return;
         }
+        let joined = session.shared().lock().core.pipe_joined_at(p.id());
         self.observation.observe(
             &mut self.retry,
             now,
@@ -1810,15 +1978,16 @@ impl Redialer {
             super::retry::MemberHealth::from_pipes(
                 std::slice::from_ref(p),
                 std::slice::from_ref(&info),
+                joined,
             ),
         );
         if dead {
             let _ = p.close();
             self.member = None;
             drop(self.pending.take());
-        } else if let Some(i) = info.filter(handle::usable) {
+        } else if handle::usable(&info) {
             if let Some(old) = &self.retiring {
-                if i.health.settled() {
+                if info.health.settled() {
                     let member = session.shared().lock().core.member_for_pipe(old.id());
                     if let Some(member) = member {
                         let mut request = crate::ChangeRequest::new(
@@ -1838,7 +2007,7 @@ impl Redialer {
                         self.retiring = None;
                     }
                 }
-            } else if i.replace_by.is_some_and(|t| now >= t) {
+            } else if p.diagnostics().replace_by.is_some_and(|t| now >= t) {
                 self.retiring = self.member.take();
             }
         }
@@ -1978,7 +2147,7 @@ fn join_thread(shared: &Arc<Shared<Blocking>>, id: PipeId, mut pipe: PipeIo, clo
         shared.clone(),
         id,
         framing,
-        pipe.carrier,
+        (pipe.carrier, pipe.variant.clone()),
         pipe.write_overhead,
     );
     let (Some(mut r), Some(mut w)) = (pipe.reader.take(), pipe.writer.take()) else {
@@ -2257,7 +2426,7 @@ pub trait RecordRead: Read + Send {
     fn next_len(&mut self, header: &mut [u8; 16]) -> io::Result<Option<usize>>;
 }
 
-enum Reader {
+pub(super) enum Reader {
     Io(Box<dyn Read + Send>),
     Messages(Box<dyn RecordRead>),
     Prefix(Option<Vec<u8>>, Box<Reader>),
@@ -2283,7 +2452,19 @@ impl Read for Reader {
                 let Some(len) = reader.next_len(&mut [0; 16])? else {
                     return Ok(0);
                 };
-                let dst = out.get_mut(..len).ok_or(io::ErrorKind::InvalidData)?;
+                if len == 0 {
+                    return Err(super::empty_message());
+                }
+                let Some(dst) = out.get_mut(..len) else {
+                    let mut left = len as u64;
+                    while left > 0 {
+                        match io::copy(&mut reader.by_ref().take(left), &mut io::sink())? {
+                            0 => return Err(io::ErrorKind::UnexpectedEof.into()),
+                            n => left -= n,
+                        }
+                    }
+                    return Err(super::message_too_large());
+                };
                 reader.read_exact(dst)?;
                 Ok(len)
             }
@@ -2339,7 +2520,7 @@ where
 }
 
 /// The std I/O shell of [`SealedReader`](crate::proto::seal::SealedReader).
-struct SealedRead {
+pub(super) struct SealedRead {
     lower: Reader,
     records: crate::proto::seal::SealedReader,
     remainder: Option<crate::proto::ReceivedRecord>,
@@ -2562,20 +2743,10 @@ fn spawn_registered(
         attachment,
         ..
     } = pipe;
-    let lowat = if id == 0 {
-        super::NOTSENT_LOWAT_SINGLE
-    } else {
-        super::NOTSENT_LOWAT_MULTIPATH
-    };
-    if id != 0
-        && let Some(s) = &socket
-    {
-        s.set_notsent_lowat(lowat);
-    }
     // Only a writer thread uses the probe: without one there is nothing to
     // tune.
     let queries = Queries {
-        probe: socket.map(|s| Probe::new(s, lowat, Instant::now())),
+        probe: socket.map(|s| Probe::new(s, Instant::now())),
         unsent: unsent.map(|q| UnsentQuery::new(q, Instant::now())),
     };
     let closer: Option<Arc<Closer>> = closer.map(Arc::new);
@@ -2597,14 +2768,20 @@ fn spawn_registered(
         {
             reader.records.set_accounting(ledger.clone());
         }
-        let gate = GateGuard::register(shared.clone(), read_socket);
-        let lease = attachment.clone();
+        let gate = GateGuard::register(shared.clone(), id, read_socket);
+        let lease = attachment.clone().unwrap_or_default();
         let late_exporter = exporter.filter(|_| id == 0);
         let spawned = thread::Builder::new()
             .name("zmux-read".into())
             .spawn(move || {
-                let _lease = lease;
-                reader_thread(&gate, PipeId(id), r, framing, late_exporter);
+                reader_thread(
+                    &gate,
+                    PipeId(id),
+                    lease.outcome(),
+                    r,
+                    framing,
+                    late_exporter,
+                );
             });
         spawned?;
         install.reader = false;
@@ -2883,6 +3060,7 @@ impl BlockingInput {
 fn reader_thread(
     gate: &GateGuard,
     id: PipeId,
+    end: &super::attachment::PipeOutcome,
     mut reader: Reader,
     framing: Framing,
     mut late_exporter: Option<crate::proto::exporter::CarrierExporter>,
@@ -2927,6 +3105,13 @@ fn reader_thread(
             st.core.set_bootstrap_exporter_value(v);
         }
         if st.take_close(id, PipeHalf::Inbound).is_some() {
+            if let Err(error) = result
+                && !gate.closing.load(Ordering::Relaxed)
+            {
+                let error = error.into();
+                end.keep_cause(&error);
+                st.core.carrier_had_failed(id, error);
+            }
             st.after_command();
             st.thread_done(id);
             break;
@@ -3024,12 +3209,15 @@ fn writer_thread(
     // The write call in progress: its start and size.
     let mut call = (clock_now(), 0);
     let mut pick = PickRequest::default();
-    loop {
-        // The carrier is queried without the lock, fed to the core under
-        // it, and its low-water mark set after it (`Probe`).
+    // Every wake and policy callback can cross the next probe deadline.
+    let lock_for_write = |queries: &mut Queries| {
         queries.query(clock_now());
         let mut st = shared.lock();
         queries.feed(&mut st.core, id, clock_now());
+        st
+    };
+    loop {
+        let mut st = lock_for_write(&mut queries);
         let ready = loop {
             if let Some(abortive) = st.take_close(id, PipeHalf::Outbound) {
                 break Err(abortive);
@@ -3057,7 +3245,7 @@ fn writer_thread(
             if st.core.take_pick(&mut pick) {
                 drop(st);
                 pick.run();
-                st = shared.lock();
+                st = lock_for_write(&mut queries);
                 st.core.answer_pick(&pick);
                 st.after_command();
                 continue;
@@ -3072,7 +3260,7 @@ fn writer_thread(
             st.io.writers.register(&mut ticket, &me);
             drop(st);
             park(None);
-            st = shared.lock();
+            st = lock_for_write(&mut queries);
         };
         if let Some(t) = ticket.take() {
             st.io.writers.remove(t);
@@ -3088,14 +3276,14 @@ fn writer_thread(
             break;
         }
         let shutdown = out.shutdown_pending();
-        // Blocking write calls are bounded, each as
+        // Write calls are bounded, each as
         // the core's state is when it starts; a limit holds for the calls
         // of the batch within the latency budget, without the lock.
         let result = write_batch(&mut *writer, &mut out, |out| {
             out.call_limit(false, clock_now(), |left| {
                 let st = shared.lock();
                 (
-                    st.core.write_call_limit(id, left, true, false, clock_now()),
+                    st.core.write_call_limit(id, left, false, clock_now()),
                     st.core.latency_budget(),
                 )
             })
@@ -3403,7 +3591,7 @@ impl Session {
         register: impl FnOnce(&Arc<Shared<Blocking>>),
     ) -> Result<Arc<Shared<Blocking>>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
-        pipe.register_carrier_stats();
+        pipe.register_carrier_stats(super::NOTSENT_LOWAT_SINGLE);
         let carrier = Blocking::carrier_info(pipe);
         let io = Io::default();
         let state = State::with_core(core, transport, carrier, io)?;
@@ -3505,12 +3693,20 @@ impl Session {
     /// the half-close and the linger go on on the session's threads. The
     /// first close or abort decides the code and the reason. A process may
     /// exit once it returned. On a thread that drives sessions it starts
-    /// the close without waiting.
-    pub fn close(&self, code: VarInt, reason: &[u8]) {
+    /// the close without waiting and returns `Ok`.
+    ///
+    /// # Errors
+    ///
+    /// [`DrainError`](crate::DrainError) when the close discarded data the
+    /// streams had written, or the end of a finished stream, with the number
+    /// of bytes; a later call returns the same. The session is closed either
+    /// way.
+    pub fn close(&self, code: VarInt, reason: &[u8]) -> Result<(), crate::DrainError> {
         self.begin_close(code, reason);
-        if !on_driver_thread() {
-            run(self.close_handoff_op(), None);
+        if on_driver_thread() {
+            return Ok(());
         }
+        run(self.close_handoff_op(), None).unwrap_or(Ok(()))
     }
 
     /// Ends the session at once with an application close of `code` and
@@ -3697,15 +3893,15 @@ impl Session {
 }
 
 impl Pipe {
-    /// Waits for the first protocol RTT sample of this attachment's send direction.
-    /// Returns [`PipeError::NotNegotiated`] if pipe acknowledgements are not in use.
-    pub fn wait_first_rtt(&self) -> Result<(), WaitError<PipeError>> {
-        call(self.first_rtt_op())
+    /// Measures the round trip of this pipe with a probe (see
+    /// `zmux::Pipe::ping`).
+    pub fn ping(&self) -> Result<Duration, WaitError<PipeError>> {
+        call(self.ping_op())
     }
 
-    /// Waits at most `timeout` for the first protocol RTT sample.
-    pub fn wait_first_rtt_timeout(&self, timeout: Duration) -> Result<(), WaitError<PipeError>> {
-        call_timeout(Some(timeout), self.first_rtt_op())
+    /// [`ping`](blocking::Pipe#method.ping), waiting at most `timeout`.
+    pub fn ping_timeout(&self, timeout: Duration) -> Result<Duration, WaitError<PipeError>> {
+        call_timeout(Some(timeout), self.ping_op())
     }
 
     /// Waits until the pipe's join is confirmed or failed (see
@@ -4034,7 +4230,7 @@ mod tests {
         use std::sync::Arc;
         use std::task::Waker;
         use std::time::{Duration, Instant};
-        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_hours(1));
+        let (clock, domain) = crate::test_clock::ManualClock::domain(Duration::from_secs(3600));
         let mut timers = clock.registrations();
         let config = crate::Config {
             runtime: crate::RuntimeConfig {
@@ -4212,6 +4408,7 @@ mod tests {
         let socket = Arc::new(listener.accept().unwrap().0);
         let gate = GateGuard::register(
             client.shared().clone(),
+            0,
             Some(TcpSocket::shared(socket.clone())),
         );
         let arrive = |peer: &mut TcpStream, n: usize, queued: usize| {
@@ -4242,8 +4439,8 @@ mod tests {
         assert!(!held(), "later input does not renew the wait");
         drop(st);
         drop(gate);
-        client.close(crate::VarInt::ZERO, b"");
-        server.close(crate::VarInt::ZERO, b"");
+        let _ = client.close(crate::VarInt::ZERO, b"");
+        let _ = server.close(crate::VarInt::ZERO, b"");
     }
 
     #[test]
@@ -4441,7 +4638,7 @@ mod tests {
             if let Some(ping) = ping {
                 assert!(ping.join().unwrap().is_err());
             }
-            server.close(crate::VarInt::ZERO, b"");
+            let _ = server.close(crate::VarInt::ZERO, b"");
             return;
         }
         ping.unwrap().join().unwrap().unwrap();
@@ -4456,8 +4653,8 @@ mod tests {
                 .ping_timeout(Duration::from_secs(10))
                 .is_ok()
         );
-        client.close(crate::VarInt::ZERO, b"");
-        server.close(crate::VarInt::ZERO, b"");
+        let _ = client.close(crate::VarInt::ZERO, b"");
+        let _ = server.close(crate::VarInt::ZERO, b"");
     }
 
     /// An opener whose refusal was handed over before the deadline verdict
@@ -4532,7 +4729,7 @@ mod tests {
         let joins = super::super::blocking_listen::Listener::new(
             config(ClockDomain::default()),
             crate::ListenerConfig::default(),
-            None,
+            crate::blocking::ListenerHooks::default(),
         )
         .unwrap();
         let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4614,8 +4811,8 @@ mod tests {
         assert!(result.open_error.is_some(), "{result:?}");
         drop(applied);
         drop(change);
-        client.close(crate::VarInt::ZERO, b"");
-        server.close(crate::VarInt::ZERO, b"");
+        let _ = client.close(crate::VarInt::ZERO, b"");
+        let _ = server.close(crate::VarInt::ZERO, b"");
     }
 
     /// A split carrier reports its own failure only if both halves do: a
@@ -4834,7 +5031,7 @@ pub mod tcp {
         addr: impl std::net::ToSocketAddrs,
         options: crate::DialOptions,
     ) -> std::io::Result<super::PipeIo> {
-        let stream = crate::dial::connect_blocking(addr)?;
+        let stream = crate::dial::connect_unbounded(addr, options.socket_setup.as_ref())?;
         let mut pipe = super::PipeIo::from_tcp(stream);
         if let Some(credential) = options.credential {
             super::present_pipe(&mut pipe, credential.as_ref())?;
@@ -4886,20 +5083,57 @@ impl SendStream {
     }
 }
 
-impl handle::Membership<'_, Blocking> {
-    /// Waits for the capacity watermark to change.
+/// The next change of a session, which `Membership::changed` watches for.
+#[must_use = "it only watches until it is waited for"]
+pub struct ChangeWait<'a>(Pin<Box<dyn Future<Output = ()> + Send + 'a>>);
+
+impl std::fmt::Debug for ChangeWait<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ChangeWait").finish_non_exhaustive()
+    }
+}
+
+impl ChangeWait<'_> {
+    /// Waits for the change.
     ///
     /// # Errors
     ///
     /// Returns an error if called from a driver thread.
-    pub fn capacity_changed(
+    pub fn wait(self) -> Result<(), WaitError<std::convert::Infallible>> {
+        call(async {
+            self.0.await;
+            Ok(())
+        })
+    }
+
+    /// Waits for the change, at most `timeout`.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error after `timeout` and if called from a driver thread.
+    pub fn wait_timeout(
         self,
-        observed: u64,
-    ) -> Result<crate::CapacitySnapshot, WaitError<std::convert::Infallible>> {
-        if on_driver_thread() {
-            return Err(WaitError::OnDriverThread);
-        }
-        run(self.0.capacity_changed_op(observed), None).ok_or(WaitError::TimedOut)
+        timeout: Duration,
+    ) -> Result<(), WaitError<std::convert::Infallible>> {
+        call_timeout(Some(timeout), async {
+            self.0.await;
+            Ok(())
+        })
+    }
+}
+
+impl<'a> handle::Membership<'a, Blocking> {
+    /// Starts to watch for the next change of the session's pipes, members or
+    /// capacity: a pipe added, removed, usable or not, a changed role or limit,
+    /// a new network under a pipe, the start and the end of the session's
+    /// close. Traffic alone is no change.
+    ///
+    /// Call it, take a [`snapshot`](blocking::Session::snapshot) and then wait,
+    /// and no change is missed. It carries no state, and changes that come
+    /// together may be one. On a session that has ended the wait returns at
+    /// once.
+    pub fn changed(self) -> ChangeWait<'a> {
+        ChangeWait(Box::pin(self.changed_op()))
     }
     /// `replace_pipes_timeout`
     /// without a bound.

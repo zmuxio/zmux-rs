@@ -1,6 +1,7 @@
 //! Ownership of a listener admission. A `Slot` is a lookup key in `ListenerCore`.
 //! Only Reservation owns the right to return it. Neither Reservation nor Setup is Clone.
-use std::sync::{Arc, Weak};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use super::attachment::Attachment;
@@ -48,6 +49,175 @@ impl ListenerCounts {
             admission,
         }
     }
+}
+
+#[derive(Default)]
+pub(super) struct AdmissionCounts {
+    accepted: AtomicU64,
+    fallback: AtomicU64,
+    takeover: AtomicU64,
+    stalled: AtomicU64,
+    closed: AtomicU64,
+    too_large: AtomicU64,
+    peek_timed_out: AtomicU64,
+    handshake_failed: AtomicU64,
+    variants: Mutex<AdmissionVariants>,
+}
+
+/// The outcome of a carrier's admission, counted once
+/// ([`AdmissionStats`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Outcome {
+    Accepted,
+    Fallback,
+    Takeover,
+    Stalled,
+    Closed,
+    TooLarge,
+    PeekTimedOut,
+    HandshakeFailed,
+}
+
+impl AdmissionCounts {
+    /// Counts an outcome, and the verdict of a labelled decision.
+    pub(super) fn count(&self, outcome: Outcome, variant: Option<&Arc<str>>) {
+        let total = match outcome {
+            Outcome::Accepted => &self.accepted,
+            Outcome::Fallback => &self.fallback,
+            Outcome::Takeover => &self.takeover,
+            Outcome::Stalled => &self.stalled,
+            Outcome::Closed => &self.closed,
+            Outcome::TooLarge => &self.too_large,
+            Outcome::PeekTimedOut => &self.peek_timed_out,
+            Outcome::HandshakeFailed => &self.handshake_failed,
+        };
+        total.fetch_add(1, Relaxed);
+        match outcome {
+            Outcome::Accepted => self.count_variant(variant, |v| v.accepted += 1),
+            Outcome::Fallback => self.count_variant(variant, |v| v.fallback += 1),
+            Outcome::Takeover => self.count_variant(variant, |v| v.takeover += 1),
+            Outcome::Stalled => self.count_variant(variant, |v| v.stalled += 1),
+            Outcome::Closed => self.count_variant(variant, |v| v.closed += 1),
+            _ => {}
+        }
+    }
+
+    pub(super) fn snapshot(&self) -> AdmissionStats {
+        AdmissionStats {
+            accepted: self.accepted.load(Relaxed),
+            fallback: self.fallback.load(Relaxed),
+            takeover: self.takeover.load(Relaxed),
+            stalled: self.stalled.load(Relaxed),
+            closed: self.closed.load(Relaxed),
+            too_large: self.too_large.load(Relaxed),
+            peek_timed_out: self.peek_timed_out.load(Relaxed),
+            handshake_failed: self.handshake_failed.load(Relaxed),
+        }
+    }
+
+    pub(super) fn variants(&self) -> AdmissionVariants {
+        self.variants
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    fn count_variant(&self, variant: Option<&Arc<str>>, bump: impl FnOnce(&mut VariantStats)) {
+        if let Some(v) = variant {
+            let mut m = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
+            bump(m.variants.entry(v.clone()).or_default());
+        }
+    }
+}
+
+/// The admission's verdicts on the carriers it labelled
+/// ([`crate::AdmissionDecision::variant`]), per label; they count in the totals of
+/// [`AdmissionStats`] as well.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct VariantStats {
+    /// Accepted.
+    pub accepted: u64,
+    /// To the fallback target.
+    pub fallback: u64,
+    /// Carriers handed to the byte-stream target by Takeover, counted at dispatch.
+    pub takeover: u64,
+    /// Stalled.
+    pub stalled: u64,
+    /// Closed at once.
+    pub closed: u64,
+}
+
+/// The admission's verdicts per label (`Listener::variant_stats`), a copy.
+/// Labels are supplied by the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct AdmissionVariants {
+    /// Verdict counts for each label.
+    pub variants: HashMap<Arc<str>, VariantStats>,
+}
+
+/// What the listener's admission decided on an HTTP request taken as a
+/// carrier (`Entry::decide_upgrade` of either driver, and
+/// `Entry::decide_request` of the tokio one). A request sent to fallback is
+/// handled by its adapter. A takeover delivers its carrier to the listener's
+/// fallback.
+#[derive(PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Admit {
+    /// Accepted: the prefix bytes of the body after those the decision
+    /// removed, to be given back in front of the carrier
+    /// (`PipeIo::with_prefix`; none on a head), which then goes to the
+    /// listener.
+    Accept(Vec<u8>),
+    /// An upgrade's head deferred the decision to its carrier: complete the
+    /// upgrade and hand the carrier on, which is decided on its first bytes.
+    Defer,
+    /// To the adapter's HTTP fallback, every byte of the body read
+    /// replayed in front (none on a head).
+    Fallback(Vec<u8>),
+    /// An explicit carrier takeover by the listener's byte-stream target:
+    /// answer it as an accepted carrier (the response head), make its
+    /// carrier (request body in, response body out for a bidirectional
+    /// one) and hand it, these bytes replayed in front of the body, to
+    /// `Entry::take_over`. Without a listener's fallback the verdict is
+    /// [`Admit::Stall`].
+    TakeOver(Vec<u8>),
+    /// Stall it (`Entry::stall`), then end it without a response.
+    Stall,
+    /// End it at once.
+    Close,
+}
+
+impl std::fmt::Debug for Admit {
+    /// Of the bytes only their number: they may hold a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (name, bytes) = match self {
+            Self::Accept(bytes) => ("Accept", bytes),
+            Self::Fallback(bytes) => ("Fallback", bytes),
+            Self::TakeOver(bytes) => ("TakeOver", bytes),
+            Self::Defer => return f.write_str("Defer"),
+            Self::Stall => return f.write_str("Stall"),
+            Self::Close => return f.write_str("Close"),
+        };
+        f.debug_tuple(name).field(&bytes.len()).finish()
+    }
+}
+
+/// How long an admission stalls the source `source`: a point of its stall
+/// interval that only the source and the listener's `key` choose.
+pub(super) fn stall_duration(
+    admission: &crate::Admission,
+    key: &crate::util::HmacSha256,
+    source: u64,
+) -> Duration {
+    let (min, max) = admission.stall_interval();
+    let mac = key.mac(&[&source.to_be_bytes()]);
+    let mut v = [0u8; 16];
+    v.copy_from_slice(&mac[..16]);
+    let span = max.saturating_sub(min).as_nanos() + 1;
+    let off = u64::try_from(u128::from_be_bytes(v) % span).unwrap_or(u64::MAX);
+    min.saturating_add(Duration::from_nanos(off))
 }
 
 /// Updates the core and account while the listener lock is held, returning
@@ -218,7 +388,6 @@ enum Fate {
 #[derive(Clone, Copy)]
 pub(super) enum Transfer {
     Reply,
-    #[cfg(feature = "tokio")]
     Fallback,
 }
 
@@ -272,7 +441,6 @@ impl<C> Stall<C> {
         self.id
     }
 
-    #[cfg(feature = "tokio")]
     pub(super) fn carrier_mut(&mut self) -> &mut C {
         &mut self.carrier
     }
@@ -415,8 +583,9 @@ impl<T: SlotTable> Authority<T> {
                     self.state = Phase::Pending { slot, group };
                     Err(CommitError::Refused)
                 }
+                Fate::Transfer(Transfer::Fallback) => Ok(()),
                 #[cfg(feature = "tokio")]
-                Fate::Returned | Fate::Transfer(Transfer::Fallback) => Ok(()),
+                Fate::Returned => Ok(()),
                 #[cfg(feature = "tokio")]
                 Fate::Exempt => {
                     self.state = Phase::Pending { slot: None, group };
@@ -546,7 +715,6 @@ impl<T: SlotTable> Authority<T> {
         matches!(self.state, Phase::Stalled { .. })
     }
 
-    #[cfg(feature = "tokio")]
     pub(super) fn admission_worker(&mut self) -> Box<dyn Send + Sync> {
         let Phase::Pending { group, .. } = &mut self.state else {
             unreachable!("decisions precede handoff")
@@ -556,7 +724,6 @@ impl<T: SlotTable> Authority<T> {
 
     pub(super) fn bind(&mut self, attachment: &Arc<Attachment>) {
         if let Phase::Pending { group, .. } = &mut self.state {
-            #[cfg(feature = "tokio")]
             attachment.adopt(group.as_ref());
             *group = Some(attachment.clone());
         }
@@ -726,12 +893,12 @@ pub async fn while_open<T>(stop: impl Future, work: impl Future<Output = T>) -> 
 
 /// Setup and its watchdog share one interrupt target across carrier transforms.
 #[cfg(feature = "blocking")]
-pub(super) struct Interrupt(std::sync::Mutex<Option<Arc<super::blocking::Closer>>>);
+pub(super) struct Interrupt(Mutex<Option<Arc<super::blocking::Closer>>>);
 
 #[cfg(feature = "blocking")]
 impl Interrupt {
     pub(super) fn new(target: Arc<super::blocking::Closer>) -> Arc<Self> {
-        Arc::new(Self(std::sync::Mutex::new(Some(target))))
+        Arc::new(Self(Mutex::new(Some(target))))
     }
 
     pub(super) fn closer(self: &Arc<Self>) -> Arc<super::blocking::Closer> {
@@ -740,10 +907,7 @@ impl Interrupt {
             // A full shutdown is the last; a half one (a read ended while a
             // write runs on) keeps the target for it.
             let current = {
-                let mut slot = owner
-                    .0
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut slot = owner.0.lock().unwrap_or_else(PoisonError::into_inner);
                 if how == std::net::Shutdown::Both {
                     slot.take()
                 } else {
@@ -760,10 +924,7 @@ impl Interrupt {
         &self,
         next: Arc<super::blocking::Closer>,
     ) -> Result<(), crate::HandleError> {
-        let mut current = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut current = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if current.is_none() {
             drop(current);
             next(std::net::Shutdown::Both);
@@ -785,8 +946,7 @@ enum SessionOwner {
     Accepted,
 }
 
-type SessionMap<S> =
-    std::sync::Mutex<std::collections::HashMap<crate::SessionId, (Weak<S>, SessionOwner)>>;
+type SessionMap<S> = Mutex<HashMap<crate::SessionId, (Weak<S>, SessionOwner)>>;
 
 /// Owned by the session's accounting link until its driver ends, including
 /// startup rollback. Removal never has to lock a listener or a session.
@@ -800,7 +960,7 @@ impl<S> Drop for SessionRegistration<S> {
         if let Some(registry) = self.registry.upgrade() {
             registry
                 .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .unwrap_or_else(PoisonError::into_inner)
                 .remove(&self.id);
         }
     }
@@ -827,7 +987,7 @@ impl<D: super::handle::Driver> Sessions<D> {
     ) -> SessionRegistration<super::handle::Shared<D>> {
         self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .insert(
                 session.id,
                 (Arc::downgrade(session), SessionOwner::Establishing),
@@ -839,10 +999,7 @@ impl<D: super::handle::Driver> Sessions<D> {
     }
 
     fn mark(&self, id: crate::SessionId, owner: SessionOwner) -> bool {
-        let mut table = self
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut table = self.0.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(entry) = table.get_mut(&id) {
             entry.1 = owner;
             true
@@ -861,7 +1018,7 @@ impl<D: super::handle::Driver> Sessions<D> {
     pub(super) fn published(&self, id: crate::SessionId) -> bool {
         self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .get(&id)
             .is_some_and(|(_, owner)| *owner != SessionOwner::Establishing)
     }
@@ -874,7 +1031,7 @@ impl<D: super::handle::Driver> Sessions<D> {
     fn snapshot(&self, owner: SessionOwner) -> Vec<Weak<super::handle::Shared<D>>> {
         self.0
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(PoisonError::into_inner)
             .values()
             .filter(|v| v.1 == owner)
             .map(|v| v.0.clone())

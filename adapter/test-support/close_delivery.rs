@@ -44,9 +44,9 @@ pub(crate) async fn close_delivery(
     let code = zmux::VarInt::from_u32(code);
     tokio::time::timeout(Duration::from_secs(60), async {
         if code == zmux::VarInt::ZERO && reason.is_empty() {
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         } else {
-            client.close(code, reason).await;
+            let _ = client.close(code, reason).await;
         }
     })
     .await

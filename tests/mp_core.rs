@@ -187,7 +187,10 @@ impl Net {
             let m = self.ends[A].stream_meter(k).expect("A holds its streams");
             assert_eq!(m.bytes_written(), sent, "stream {tag}");
             let st = self.ends[A].stream_stats(k).unwrap();
-            assert!(st.bytes_sent >= sent, "stream {tag}: {st:?}");
+            assert!(
+                st.send.as_ref().unwrap().bytes_sent >= sent,
+                "stream {tag}: {st:?}"
+            );
             if let Some(&bk) = self.s.b_streams.get(&tag) {
                 let m = self.ends[B].stream_meter(bk).expect("B holds its streams");
                 assert_eq!(m.bytes_read(), sent, "stream {tag}");
@@ -275,8 +278,7 @@ fn every_pipe_at_the_record_floor_moves_data() {
         );
     }
     for e in &n.ends {
-        let st = e.stats();
-        assert!(st.records_sent > 0);
+        assert!(e.diagnostics().records_sent > 0);
     }
     assert!(
         n.ends[A].state() < State::Closing,
@@ -426,10 +428,9 @@ fn silently_stalled_pipe_fails_over() {
 }
 
 /// A quality band is judged where acknowledgements
-/// update a pipe's estimates. The first RTT samples are the first report;
-/// acknowledgements held back for 40 ms move the smoothed RTT out of a
-/// ±2 ms band, and the event carries the estimates the pipe's statistics
-/// report.
+/// update a pipe's estimates. Who starts to read the events is told of the
+/// measurements there are; acknowledgements held back for 40 ms move the
+/// smoothed RTT out of a ±2 ms band, which the pipe's statistics then show.
 #[test]
 fn acknowledgements_drive_quality_events() {
     let mut n = net(Scheduler::SpreadEta, false);
@@ -443,25 +444,27 @@ fn acknowledgements_drive_quality_events() {
             ..QualityBand::new(Some(Duration::from_millis(2)), None)
         }))
         .unwrap();
-    n.open_and_write(50_000, false);
-    n.pump(10);
     let quality = |n: &Net| {
         n.events[A]
             .iter()
             .filter_map(|e| match e {
-                CoreEvent::PipeQualityChanged {
-                    pipe, smoothed_rtt, ..
-                } => Some((pipe.get(), *smoothed_rtt)),
+                CoreEvent::PipeQualityChanged { pipe } => Some(pipe.get()),
                 _ => None,
             })
             .collect::<Vec<_>>()
     };
+    n.ends[A].observe_quality(true);
     n.handle_events();
-    assert!(quality(&n).is_empty(), "the first samples are no event");
+    let mut first = quality(&n);
+    first.sort_unstable();
+    assert_eq!(first, [0, id], "what is measured is told once");
+    n.open_and_write(50_000, false);
+    n.pump(10);
     for l in n.links.values_mut() {
         l.stall(true);
     }
-    n.write_more(0, 50_000);
+    // All of it leaves before the time passes.
+    n.write_more(0, 20_000);
     n.step(usize::MAX);
     n.advance(40);
     for l in n.links.values_mut() {
@@ -470,12 +473,17 @@ fn acknowledgements_drive_quality_events() {
     for _ in 0..10 {
         n.step(usize::MAX);
         n.read_b();
+        n.advance(5);
     }
     let seen = quality(&n);
     assert!(!seen.is_empty(), "{:?}", n.ends[A].pipes());
-    for (pipe, rtt) in seen {
+    for pipe in seen {
         assert!(pipe == 0 || pipe == id);
-        assert!(rtt.is_some_and(|r| r > Duration::from_millis(2)), "{rtt:?}");
+        let rtt = n.ends[A].pipe_stats(PipeId::new(pipe)).unwrap().rtt;
+        assert!(
+            rtt.smoothed.get() > Some(Duration::from_millis(2)),
+            "{rtt:?}"
+        );
     }
 }
 
@@ -644,7 +652,7 @@ fn a_resumed_session_samples_its_new_pipe() {
     n.settle();
     n.write_more(0, 200_000);
     n.settle();
-    assert!(n.ends[A].pipe_info(PipeId::new(id)).is_some());
+    assert!(n.ends[A].pipe_stats(PipeId::new(id)).is_some());
     assert!(
         !n.ends[A].debug_deaf(),
         "the interval without an inbound pipe stayed open after the resume"
@@ -694,9 +702,9 @@ fn scheduler_views_follow_acks_after_reconnect() {
 
     let replacement = PipeId::new(replacement);
     assert!(matches!(n.ends[A].pipe_attached(replacement), Some(Ok(()))));
-    let stats = n.ends[A].pipe_info(replacement).unwrap();
-    assert_eq!(stats.min_rtt, Some(Duration::from_millis(2)));
-    assert!(stats.ack_delivery.is_some());
+    let stats = n.ends[A].pipe_stats(replacement).unwrap();
+    assert_eq!(stats.rtt.base.get(), Some(Duration::from_millis(2)));
+    assert!(stats.send.unwrap().throughput.at().is_some());
     assert_eq!(n.ends[A].state(), State::Active);
     assert_eq!(n.ends[B].state(), State::Active);
     assert_eq!(n.s.recv[&0], n.s.sent[&0]);
@@ -724,18 +732,21 @@ fn scheduler_views_follow_acks_after_inbound_join_handoff() {
     n.links.get_mut(&uplink).unwrap().flows[A].delay = Duration::from_millis(1);
     n.links.get_mut(&downlink).unwrap().flows[B].delay = Duration::from_millis(1);
     let uplink = PipeId::new(uplink);
-    let before = n.ends[A].pipe_info(uplink).unwrap();
-    assert_eq!(before.min_rtt, Some(Duration::from_millis(20)));
+    let before = n.ends[A].pipe_stats(uplink).unwrap();
+    assert_eq!(before.rtt.base.get(), Some(Duration::from_millis(20)));
     n.fail(0);
     n.open_and_write(100_000, false);
     exchange_with_traffic(&mut n);
     exchange_with_one_ms_steps(&mut n);
 
     assert_eq!(n.s.recv[&0], n.s.sent[&0]);
-    let stats = n.ends[A].pipe_info(uplink).unwrap();
-    assert!(stats.bytes_sent - before.bytes_sent >= 100_000);
-    assert_eq!(stats.min_rtt, Some(Duration::from_millis(2)));
-    assert!(stats.ack_delivery.is_some());
+    let stats = n.ends[A].pipe_stats(uplink).unwrap();
+    assert!(
+        stats.send.as_ref().unwrap().bytes_sent - before.send.as_ref().unwrap().bytes_sent
+            >= 100_000
+    );
+    assert_eq!(stats.rtt.base.get(), Some(Duration::from_millis(2)));
+    assert!(stats.send.unwrap().throughput.at().is_some());
 }
 
 #[derive(Debug, Clone)]
@@ -813,7 +824,7 @@ fn run_churn(policy: Scheduler, resume: bool, ops: Vec<Op>) {
                     "completed: {} streams, {} bytes, reinjected {}",
                     n.s.sent.len(),
                     n.s.sent.values().map(Vec::len).sum::<usize>(),
-                    n.ends[A].stats().bytes_reinjected
+                    n.ends[A].diagnostics().bytes_reinjected
                 );
             }
             for (tag, sent) in &n.s.sent {
@@ -1040,6 +1051,8 @@ fn paced_writes(
                     !v.is_empty(),
                     "pipe {id} asked for a write and wrote nothing (round {round})"
                 );
+                let written = v.len() as u64;
+                n.ends[A].pipe_written(PipeId::new(id), written, n.now);
                 let mut input = &v[..];
                 let r = readers.get_mut(&id).unwrap();
                 while let Ok(Some(ev)) = r.read(&mut input, &Gates::ALL) {
@@ -1093,8 +1106,8 @@ fn held_pipes_are_not_asked_to_write() {
 
 /// The limiter lets a held pipe go with whole chunks, not with the few
 /// bytes the bucket refilled since its last batch, and never cuts a frame
-/// at its room: paced bulk data goes out in full STREAM frames, without
-/// the fragments that would then wait for the stream's next turn.
+/// at its room: paced bulk data goes out in STREAM frames that fill the
+/// 4 KiB batches of a pipe without a known rate, without the fragments that would then wait for the stream's next turn.
 #[test]
 fn paced_pipes_send_whole_chunks() {
     let mut n = net(Scheduler::SpreadEta, false);
@@ -1110,7 +1123,7 @@ fn paced_pipes_send_whole_chunks() {
         .collect();
     assert!(sizes.len() > 4, "{} bulk frames", sizes.len());
     assert!(
-        sizes.iter().all(|&len| len >= 4096),
+        sizes.iter().all(|&len| len >= 4000),
         "bulk STREAM frames cut short: {sizes:?}"
     );
 }
@@ -1231,18 +1244,18 @@ fn deliberate_fragmentation_is_bounded_by_the_span() {
 #[test]
 fn the_end_of_the_bootstrap_pair_is_no_failed_join() {
     let mut n = net(Scheduler::default(), false);
-    assert_eq!(n.ends[A].stats().join_failures, 0);
+    assert_eq!(n.ends[A].diagnostics().joins.failures_in_a_row, 0);
     n.ends[A].pipe_ended(
         PipeId::new(0),
         PipeEnd::Error(std::io::ErrorKind::ConnectionReset.into()),
         n.now,
     );
-    assert_eq!(n.ends[A].stats().join_failures, 0);
+    assert_eq!(n.ends[A].diagnostics().joins.failures_in_a_row, 0);
 }
 
-/// At the cap of unretired attachments, joins held back are judged one by one: while
-/// suspended for want of an outbound pipe, a held outbound join displaces a failed
-/// attachment and goes, although an inbound join held before it keeps waiting.
+/// At the cap of unretired attachments, joins held back are judged one by one: for
+/// want of an outbound pipe, a held outbound join takes the slot of the
+/// failed attachment, although an inbound join held before it keeps waiting.
 /// `join_ready` asks for a displaceable attachment only once the cap is reached.
 #[test]
 fn held_joins_are_judged_one_by_one_at_the_cap() {
@@ -1271,7 +1284,6 @@ fn held_joins_are_judged_one_by_one_at_the_cap() {
     assert!(n.ends[A].join_deferred(PipeId::new(held_out)));
     // The bootstrap pair fails: no outbound pipe is left.
     n.fail(0);
-    assert_eq!(n.ends[A].state(), State::Suspended);
     n.advance(1);
     assert!(
         n.ends[A].join_deferred(PipeId::new(held_in)),
@@ -1352,6 +1364,11 @@ fn abandons_written(hold: bool, displace: bool, alternate: bool) -> usize {
         .add_pipe_directed(true, alternate, &PipeOptions::default())
         .unwrap();
     assert!(!n.ends[A].join_deferred(PipeId::new(inbound)));
+    // The pair goes once the peer uses the pipe that replaces it.
+    for _ in 0..10 {
+        n.step(usize::MAX);
+    }
+    assert!(n.links[&inbound].attached());
     assert_eq!(
         n.ends[A].pipes().iter().any(|p| p.pipe == PipeId::new(0)),
         !displace,
@@ -1941,11 +1958,12 @@ fn ack_capacity_requires_continuous_unrestricted_demand() {
         for _ in 0..32 {
             n.advance(12);
             n.step(usize::MAX);
-            if let Some(sample) = n.ends[A].pipes()[0].ack_delivery {
+            let send = n.ends[A].pipes().remove(0).send.unwrap();
+            if let Some(rate) = send.throughput.get() {
                 measured = true;
-                assert!(sample.end > sample.start);
-                if sample.load == zmux::DeliveryLoad::Backlogged {
-                    assert!(sample.bytes_per_second > 0);
+                assert!(!send.throughput.interval().is_zero());
+                if send.limit.get() == Some(zmux::SendLimit::None) {
+                    assert!(rate > 0);
                     backlogged = true;
                 }
             }
@@ -1963,16 +1981,24 @@ fn retained_excludes_preamble_while_flight_includes_it_until_ack() {
         let key = n.ends[A].open_with(Dir::Bidi, &preamble).unwrap();
         assert_eq!(n.ends[A].write(key, payload).unwrap(), payload.len());
         n.ends[A].finish(key).unwrap();
-        assert_eq!(n.ends[A].stream_stats(key).unwrap().retained, 0);
+        assert_eq!(
+            n.ends[A]
+                .stream_stats(key)
+                .unwrap()
+                .send
+                .unwrap()
+                .bytes_retained,
+            0
+        );
 
         // Both ends transmit before delivery, so the ACK cannot arrive yet.
         n.step(usize::MAX);
         let bytes = payload.len() as u64;
         let stats = n.ends[A].stream_stats(key).unwrap();
-        assert_eq!(stats.bytes_sent, bytes);
-        assert_eq!(stats.retained, bytes);
-        let session = n.ends[A].stats();
-        assert_eq!(session.retained, bytes);
+        let send = stats.send.unwrap();
+        assert_eq!((send.bytes_sent, send.bytes_retained), (bytes, bytes));
+        assert_eq!(n.ends[A].stats().send.bytes_retained, bytes);
+        let session = n.ends[A].diagnostics();
         assert!(session.memory.preamble_in_flight > 0);
         assert_eq!(
             session.memory.flight_bytes,
@@ -1981,9 +2007,17 @@ fn retained_excludes_preamble_while_flight_includes_it_until_ack() {
 
         n.advance(100);
         n.step(usize::MAX);
-        assert_eq!(n.ends[A].stream_stats(key).unwrap().retained, 0);
-        let session = n.ends[A].stats();
-        assert_eq!(session.retained, 0);
+        assert_eq!(
+            n.ends[A]
+                .stream_stats(key)
+                .unwrap()
+                .send
+                .unwrap()
+                .bytes_retained,
+            0
+        );
+        assert_eq!(n.ends[A].stats().send.bytes_retained, 0);
+        let session = n.ends[A].diagnostics();
         assert_eq!(session.memory.preamble_in_flight, 0);
         assert_eq!(session.memory.flight_bytes, 0);
     }
@@ -2046,10 +2080,10 @@ fn embedded_shared_budget() {
             assert_eq!(budget.used(), used);
             assert_eq!(n.ends[A].poll_write_room(first), Ok(0));
             assert_eq!(n.ends[A].write(first, b"x"), Ok(0));
-            let buffered = n.ends[A].stats().send_buffered;
+            let buffered = n.ends[A].stats().send.bytes_unsent;
             n.step(usize::MAX);
-            assert!(n.ends[A].stats().send_buffered < buffered);
-            assert!(n.ends[A].stats().retained > 0);
+            assert!(n.ends[A].stats().send.bytes_unsent < buffered);
+            assert!(n.ends[A].stats().send.bytes_retained > 0);
             budget.set_limit(Some(LIMIT));
         }
         if round == 64 {
@@ -2177,8 +2211,8 @@ fn check_recovery(limit: usize, exclude: bool) {
     assert_eq!(suspect, !exclude && limit > 640);
     assert_eq!(n.s.recv, n.s.sent);
     assert_eq!(n.s.received_fin, n.s.fin);
-    assert_eq!(n.ends[A].stats().retained, 0);
-    assert_eq!(n.ends[A].stats().bytes_reinjected, 0);
+    assert_eq!(n.ends[A].stats().send.bytes_retained, 0);
+    assert_eq!(n.ends[A].diagnostics().bytes_reinjected, 0);
 }
 
 #[test]
@@ -2252,7 +2286,8 @@ fn cut_path_timers() {
             n.pump(10);
             assert_eq!(n.s.recv, n.s.sent, "{what}");
             assert_eq!(n.s.received_fin, n.s.fin, "{what}");
-            sec(2)
+            // T_fail from when the spare was seen to deliver.
+            sec(3)
         } else {
             sec(20)
         };

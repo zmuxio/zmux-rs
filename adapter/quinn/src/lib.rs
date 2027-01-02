@@ -68,10 +68,11 @@
 //!   (0-RTT) has none. The exporter does not keep the connection: once it
 //!   is gone it gives no value ([`zmux::ExportError::Unavailable`]);
 //! - flow control sized for its lanes: the peer may open [`LaneWindows::lanes`] lanes at once, and the
-//!   connection's receive window covers that many stream windows and a
-//!   pipe's own, so that a lane blocked by a loss never holds the others
-//!   back at the connection level. The window is charged to the memory
-//!   budget for as long as the carrier lives: the listener's
+//!   connection's receive window grows with what the pipes read up to that
+//!   many stream windows and a pipe's own, so that a lane blocked by a loss
+//!   does not hold the others back at the connection level. The window is
+//!   charged to the memory budget for as long as the carrier lives, every
+//!   increase before it takes effect: the listener's
 //!   ([`Carrier::with_listener`]), or else the session's own
 //!   ([`PipeIo::with_connection_memory`]). The stream window has one
 //!   source, [`LaneWindows::stream_window`]: build the endpoint's transport
@@ -112,7 +113,8 @@ use std::pin::{Pin, pin};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
 
 mod early_data;
-pub use early_data::ServerHandshake;
+pub use early_data::{ClientHandshake, ServerHandshake};
+mod window;
 
 /// Enables 0-RTT provenance for prefix admission on a host's QUIC endpoint.
 /// Apply before accepting connections. Tracks streams actually carrying
@@ -129,6 +131,7 @@ use bytes::Bytes;
 use quinn::rustls;
 use quinn::{Connection, Endpoint, VarInt};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+use window::{ReceiveWindow, WindowCharge};
 use zmux::ApplicationErrorCode;
 use zmux::CarrierConnId;
 use zmux::adapter::Entry;
@@ -143,25 +146,39 @@ use zmux::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct LaneWindows {
-    /// The stream receive window (1 250 000 bytes by default, quinn's
-    /// default): the endpoint's transport configuration takes it from the
-    /// carrier options' `transport_config`, its one source.
+    /// The stream receive window (by default a sixteenth of
+    /// [`zmux::DEFAULT_MEMORY_BUDGET`], so that four lanes together may take
+    /// what a session's window may grow by): the endpoint's
+    /// transport configuration takes it from the carrier options'
+    /// `transport_config`, its one source. It allocates nothing by itself:
+    /// what a connection buffers is bounded by its receive window.
     pub stream_window: u64,
+    /// The receive window a connection starts with. By default 1 250 000
+    /// bytes for each lane and for a pipe, at most
+    /// [`LaneWindows::max_receive_window`].
+    pub initial_receive_window: Option<u64>,
     /// Lanes the peer may open, or have blocked, on the connection at
     /// once (default 4): zmux opens more lanes on a pipe only as the
-    /// peer's stream credit allows. The connection's receive window is set
-    /// to `lanes + 1` stream windows, which a listener's budget is charged
-    /// with from the moment the carrier is made, before any join on it is
-    /// authenticated.
+    /// peer's stream credit allows. The connection's receive window grows
+    /// up to `lanes + 1` stream windows. A listener's budget is charged
+    /// with what it is from the moment the carrier is made, before any join
+    /// on it is authenticated.
     pub lanes: u32,
+    /// The largest UDP payload path MTU discovery may reach (1452 bytes by
+    /// default, what an Ethernet path carries over IPv6). Raise it where
+    /// the path takes larger packets and the peer's endpoint accepts them
+    /// (quinn: [`EndpointConfig::max_udp_payload_size`](quinn::EndpointConfig::max_udp_payload_size)).
+    pub max_udp_payload: u16,
     established_receive_window: Option<u64>,
 }
 
 impl Default for LaneWindows {
     fn default() -> Self {
         Self {
-            stream_window: 1_250_000,
+            stream_window: zmux::DEFAULT_MEMORY_BUDGET / 4 / 4,
+            initial_receive_window: None,
             lanes: 4,
+            max_udp_payload: 1452,
             established_receive_window: None,
         }
     }
@@ -181,10 +198,26 @@ impl LaneWindows {
         self
     }
 
+    /// With this receive window at the start of a connection
+    /// ([`LaneWindows::initial_receive_window`]).
+    #[must_use]
+    pub fn with_initial_receive_window(mut self, bytes: u64) -> Self {
+        self.initial_receive_window = Some(bytes);
+        self
+    }
+
     /// With this many lanes.
     #[must_use]
     pub fn with_lanes(mut self, lanes: u32) -> Self {
         self.lanes = lanes;
+        self
+    }
+
+    /// With path MTU discovery up to this UDP payload
+    /// ([`LaneWindows::max_udp_payload`]).
+    #[must_use]
+    pub fn with_max_udp_payload(mut self, bytes: u16) -> Self {
+        self.max_udp_payload = bytes;
         self
     }
 
@@ -213,10 +246,19 @@ impl LaneWindows {
             })
     }
 
-    /// The connection receive window these windows ask for: a stream
-    /// window for each lane and one for a pipe.
+    /// The receive window a connection starts with, and is charged for
+    /// while it is idle.
     #[must_use]
     pub fn receive_window(&self) -> u64 {
+        self.initial_receive_window
+            .unwrap_or_else(|| INITIAL_STREAM_SHARE.saturating_mul(u64::from(self.lanes) + 1))
+            .min(self.max_receive_window())
+    }
+
+    /// The most a connection's receive window grows to: a stream window for
+    /// each lane and one for a pipe.
+    #[must_use]
+    pub fn max_receive_window(&self) -> u64 {
         self.stream_window
             .saturating_mul(u64::from(self.lanes) + 1)
             .min(VarInt::MAX.into_inner())
@@ -225,23 +267,32 @@ impl LaneWindows {
     /// quinn's transport configuration with these windows (the stream and
     /// connection receive windows) and QUIC datagrams, the datagram channel
     /// of the connection's pipes: received
-    /// ones are buffered up to a stream window, and those waiting to be
-    /// sent up to [`DATAGRAM_SEND_BUFFER`], a short queue, so that the
+    /// ones are buffered up to [`DATAGRAM_RECEIVE_BUFFER`], and those waiting
+    /// to be sent up to [`DATAGRAM_SEND_BUFFER`], a short queue, so that the
     /// sessions' datagram queues drop their oldest datagrams rather than
     /// the connection holding them for long; the rest quinn's defaults. A
     /// carrier's options add their stream limits to it.
     #[must_use]
     pub fn transport_config(&self) -> quinn::TransportConfig {
         let mut t = quinn::TransportConfig::default();
-        t.stream_receive_window(VarInt::from_u64(self.stream_window).unwrap_or(VarInt::MAX))
+        let mut discovery = quinn::MtuDiscoveryConfig::default();
+        discovery.upper_bound(self.max_udp_payload);
+        t.mtu_discovery_config(Some(discovery))
+            .stream_receive_window(VarInt::from_u64(self.stream_window).unwrap_or(VarInt::MAX))
             .receive_window(VarInt::from_u64(self.receive_window()).unwrap_or(VarInt::MAX))
-            .datagram_receive_buffer_size(Some(
-                usize::try_from(self.stream_window).unwrap_or(usize::MAX),
-            ))
+            .datagram_receive_buffer_size(Some(DATAGRAM_RECEIVE_BUFFER))
             .datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
         t
     }
 }
+
+/// What a stream window's worth of a connection's receive window is at its
+/// start.
+const INITIAL_STREAM_SHARE: u64 = 1_250_000;
+
+/// The bytes of received QUIC datagrams a connection holds until they are
+/// taken ([`LaneWindows::transport_config`]); the oldest make room.
+pub const DATAGRAM_RECEIVE_BUFFER: usize = 1_250_000;
 
 /// The bytes of QUIC datagrams a connection holds waiting to be sent
 /// ([`LaneWindows::transport_config`]): about 50 full-size datagrams. A
@@ -534,7 +585,8 @@ impl Options {
 /// A quinn client configuration from a rustls one, with its ALPN
 /// identifiers as they are, early data enabled with
 /// [`Options::with_zero_rtt`], and the transport configuration of
-/// `options` ([`Options::transport_config`]).
+/// `options` ([`Options::transport_config`]). The connection's handshake
+/// data is [`ClientHandshake`], with the TLS metadata in `inner`.
 ///
 /// # Errors
 ///
@@ -549,7 +601,7 @@ pub fn client_config(
         tls.enable_early_data = true;
     }
     let crypto = quinn::crypto::rustls::QuicClientConfig::try_from(tls)?;
-    let mut c = quinn::ClientConfig::new(Arc::new(crypto));
+    let mut c = quinn::ClientConfig::new(early_data::track_client(Arc::new(crypto)));
     c.transport_config(Arc::new(options.transport_config()));
     Ok(c)
 }
@@ -626,7 +678,7 @@ async fn first_pipe(conn: Connection, options: &Options) -> io::Result<PipeIo> {
         Some(c) => Some(c.prefix(&Handshake::of(&conn).carrier_info(&conn))?),
         None => None,
     };
-    let carrier = Carrier::start(conn, None, options, None, options.windows.receive_window());
+    let carrier = Carrier::start_own(conn, options);
     carrier
         .open_pipe(prefix.as_deref().unwrap_or_default())
         .await
@@ -670,105 +722,93 @@ async fn acquire(
     memory: Option<&ParameterMemory>,
 ) -> io::Result<(PipeIo, ZeroRtt)> {
     zmux::adapter::within(options.timeout, async {
-        let mut last = None;
-        for address in tokio::net::lookup_host(addr)
-            .await
-            .map_err(zmux::__private::lookup_error)?
-        {
-            let mut connecting = match endpoint.connect(address, server_name) {
-                Ok(c) => c,
-                Err(e) => {
-                    last = Some((address, io::Error::new(io::ErrorKind::InvalidInput, e)));
-                    continue;
-                }
-            };
-            if let Some(remembered) = memory
-                .and_then(|m| m.get(server_name))
-                .filter(zmux::TransportParameters::is_plain_qmux)
-            {
-                match connecting.into_0rtt() {
-                    Ok((conn, accepted)) => {
-                        let carrier = Carrier::start(
-                            conn,
-                            None,
-                            options,
-                            None,
-                            options.windows.receive_window(),
-                        );
-                        let (send, recv) = carrier
-                            .inner
-                            .conn
-                            .open_bi()
-                            .await
-                            .map_err(io::Error::other)?;
-                        if !recv.is_0rtt() {
-                            // The handshake completed before the stream was opened: the stream
-                            // is a 1-RTT one and nothing goes as 0-RTT data. Rewriting after a
-                            // rejection would start the session a second time on another stream.
-                            let pipe = carrier.inner.pipe(
-                                Send::new(QuinnSend::new(send)),
-                                Recv::new(QuinnRecv::new(recv)),
-                            );
-
-                            return Ok((pipe, ZeroRtt::default()));
-                        }
-                        let retry = Arc::new(Retry::default());
-                        let (mut send, mut recv) = (
-                            Send::new(QuinnSend::new(send)),
-                            Recv::new(QuinnRecv::new(recv)),
-                        );
-                        send.get_mut().retry = Some(retry.clone());
-                        recv.get_mut().retry = Some(retry.clone());
-                        let report = ZeroRtt {
-                            retry: Some(retry.clone()),
-                        };
-                        let decided = retry.clone();
-                        let channel = carrier
-                            .inner
-                            .datagrams
-                            .channel(send.get_ref().stream.id().into());
-                        let rekeyed = channel.clone();
-                        let conn = carrier.inner.conn.clone();
-                        let settled = async move {
-                            let ok = accepted.await;
-                            // After a rejection the pipe goes on on a 1-RTT stream,
-                            // from the session's first record written again.
-                            // Publish the rejection before opening a stream that can reuse
-                            // the old ID. The old sender must never finish that stream.
-                            decided.decide(ok, None);
-                            if !ok && let Ok(streams) = conn.open_bi().await {
-                                decided.decide(false, Some(streams));
-                            }
-                            ok
-                        };
-                        let pipe = carrier
-                            .inner
-                            .pipe_with(send, recv, channel)
-                            .with_early_data(remembered, settled)
-                            .with_early_restart(move || {
-                                // The 1-RTT stream's datagrams start with its ID.
-                                if let Some(id) = retry.switch()? {
-                                    rekeyed.rekey(id);
-                                }
-                                Ok(None)
-                            });
-
-                        return Ok((pipe, report));
+        let ipv4_only = endpoint.local_addr()?.is_ipv4();
+        let (conn, early) = zmux::__private::connect_host(
+            addr,
+            |addr| !ipv4_only || addr.is_ipv4(),
+            |address| async move {
+                let mut connecting = endpoint
+                    .connect(address, server_name)
+                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                if let Some(remembered) = memory
+                    .and_then(|m| m.get(server_name))
+                    .filter(zmux::TransportParameters::is_plain_qmux)
+                {
+                    match connecting.into_0rtt() {
+                        Ok((conn, accepted)) => return Ok((conn, Some((accepted, remembered)))),
+                        Err(c) => connecting = c,
                     }
-                    Err(c) => connecting = c,
                 }
-            }
-
-            match connecting.await {
-                Ok(conn) => return Ok((first_pipe(conn, options).await?, ZeroRtt::default())),
-                Err(e) => last = Some((address, io::Error::other(e))),
-            }
-        }
-        Err(
-            last.map_or_else(zmux::__private::no_address, |(address, error)| {
-                zmux::__private::connect_error(address, error)
-            }),
+                connecting
+                    .await
+                    .map(|conn| (conn, None))
+                    .map_err(io::Error::other)
+            },
         )
+        .await?;
+        let Some((accepted, remembered)) = early else {
+            return Ok((first_pipe(conn, options).await?, ZeroRtt::default()));
+        };
+        let carrier = Carrier::start_own(conn, options);
+        let (send, recv) = carrier
+            .inner
+            .conn
+            .open_bi()
+            .await
+            .map_err(io::Error::other)?;
+        if !recv.is_0rtt() {
+            // The handshake completed before the stream was opened: the stream
+            // is a 1-RTT one and nothing goes as 0-RTT data. Rewriting after a
+            // rejection would start the session a second time on another stream.
+            let pipe = carrier.inner.pipe(
+                Send::new(QuinnSend::new(send)),
+                Recv::new(QuinnRecv::new(recv)),
+            );
+
+            return Ok((pipe, ZeroRtt::default()));
+        }
+        let retry = Arc::new(Retry::default());
+        let (mut send, mut recv) = (
+            Send::new(QuinnSend::new(send)),
+            Recv::new(QuinnRecv::new(recv)),
+        );
+        send.get_mut().retry = Some(retry.clone());
+        recv.get_mut().retry = Some(retry.clone());
+        let report = ZeroRtt {
+            retry: Some(retry.clone()),
+        };
+        let decided = retry.clone();
+        let channel = carrier
+            .inner
+            .datagrams
+            .channel(send.get_ref().stream.id().into());
+        let rekeyed = channel.clone();
+        let conn = carrier.inner.conn.clone();
+        let settled = async move {
+            let ok = accepted.await;
+            // After a rejection the pipe goes on on a 1-RTT stream,
+            // from the session's first record written again.
+            // Publish the rejection before opening a stream that can reuse
+            // the old ID. The old sender must never finish that stream.
+            decided.decide(ok, None);
+            if !ok && let Ok(streams) = conn.open_bi().await {
+                decided.decide(false, Some(streams));
+            }
+            ok
+        };
+        let pipe = carrier
+            .inner
+            .pipe_with(send, recv, channel)
+            .with_early_data(remembered, settled)
+            .with_early_restart(move || {
+                // The 1-RTT stream's datagrams start with its ID.
+                if let Some(id) = retry.switch()? {
+                    rekeyed.rekey(id);
+                }
+                Ok(None)
+            });
+
+        Ok((pipe, report))
     })
     .await
 }
@@ -821,7 +861,7 @@ fn remember(
 }
 
 /// Serves the connections `endpoint` accepts until `listener` is closed or
-/// the endpoint is: each takes its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter), the
+/// the endpoint is: each takes its slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter), the
 /// peer's address) before its handshake, which runs as a setup of
 /// [`zmux::adapter::ListenerAdapter::serve_connections`]. Without an admission
 /// ([`zmux::ListenerConfig::admission`]), each connection is then a
@@ -843,7 +883,7 @@ fn remember(
 ///   its first stream is its first pipe, the prefix after `k` bytes in
 ///   front, and only from then on do its other streams, bidirectional and
 ///   unidirectional, opened before or after, reach the listener, each
-///   with a source slot of its own;
+///   with a slot of its own;
 /// - `Fallback`: the first stream goes to the listener's fallback
 ///   ([`zmux::ListenerConfig::fallback`]) as a [`Takeover`], every byte
 ///   read replayed: its two halves joined as one stream
@@ -855,17 +895,12 @@ fn remember(
 /// - `Close`: the connection is closed at once.
 ///
 /// Nothing is written on a connection's streams before it is accepted.
-/// With an admission, early data is never taken: the handshake is awaited
-/// in full, never through `into_0rtt`; the endpoint's server configuration
-/// should refuse early data (rustls `max_early_data_size` 0), as
-#[cfg_attr(
-    any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"),
-    doc = " [`server_config`] does with options without [`Options::with_zero_rtt`]."
-)]
-#[cfg_attr(
-    not(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs")),
-    doc = " `server_config` does with options without [`Options::with_zero_rtt`]."
-)]
+/// With an admission, no stream is read or decided on before the handshake
+/// completed, those sent in 0-RTT included: a replayed first flight cannot
+/// complete one. Without one, a connection whose sessions allow carrier early
+/// data is served from the client's first flight on, whose source address can
+/// be forged. A host that serves early data should validate addresses first
+/// ([`quinn::Incoming::retry`]) while connections arrive at an unusual rate.
 pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
     let admitted = listener.adapter().admission().is_some();
     // 0-RTT data is taken before the handshake completes only when the
@@ -887,7 +922,7 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
                 .as_mut()
                 .and_then(|entry| entry.reserve_memory(window).ok());
             async move {
-                // Refused at its source's limit or without memory: dropped,
+                // Refused without a slot or without memory: dropped,
                 // the incoming connection is refused.
                 let mut entry = entry.ok_or(())?;
                 let charge = charge.ok_or(())?;
@@ -934,7 +969,7 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
             let options = options.clone();
             async move {
                 let mut service =
-                    start_service(conn, handshake, entry, listener, &options, charge, true);
+                    start_service(conn, handshake, entry, listener, &options, (window, charge), true);
                 let _ = service.wait().await;
             }
         },
@@ -943,7 +978,7 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
 }
 
 /// Serves one QUIC connection whose handshake has completed, as [`serve`]
-/// serves each it accepts: the connection takes its source slot (the
+/// serves each it accepts: the connection takes its slot (the
 /// peer's address), passes the listener's admission on its first
 /// bidirectional stream and its inbound transform, and its streams then
 /// start sessions and join them. It never holds the caller beyond the
@@ -952,8 +987,8 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
 /// connection and its sessions going on. The connection is the host's:
 /// zmux does not close it when its last pipe ends.
 ///
-/// A connection the listener refuses at a limit (its source has no slot
-/// left, or every slot is taken) is closed and counted
+/// A connection the listener refuses at a limit (it gets
+/// no slot, or no memory is left) is closed and counted
 /// ([`ListenerStats`](zmux::ListenerStats)), and the call succeeds: the
 /// connection ended.
 ///
@@ -1019,7 +1054,7 @@ pub fn adopt_connection(
         entry,
         listener.clone(),
         options,
-        charge,
+        (window, charge),
         false,
     )))
 }
@@ -1048,62 +1083,66 @@ fn start_service(
     entry: Entry,
     listener: Listener,
     options: &Options,
-    charge: MemoryCharge,
+    (window, charge): (u64, MemoryCharge),
     owned: bool,
 ) -> ConnService {
     let options = options.clone();
+    let window = ReceiveWindow::new(
+        &conn,
+        &options.windows,
+        window,
+        WindowCharge::Listener(charge),
+    );
     ConnService::start(move |delivery| async move {
         let closing = conn.clone();
         let metadata = Handshake::of(&conn);
         let provenance = metadata.require_ticket_provenance(&listener);
-        delivery
-            .admit(
-                listener,
-                entry,
-                move |first| async move {
-                    provenance?;
-                    let (handshake, (send, recv)) = match early {
-                        Some((completion, pair)) => (Some(completion), pair),
-                        None => (None, conn.accept_bi().await.map_err(io::Error::other)?),
-                    };
-                    let stream_id = u64::from(recv.id());
-                    let info = metadata.server_carrier_info_before(
-                        &conn,
-                        Some(stream_id),
-                        zmux::PREFIX_TOKEN_LEN as u64,
-                    );
-                    let carrier_conn = conn.clone();
-                    let returned = conn.clone();
-                    let io = first
-                        .prepare(QuinnSend::new(send), QuinnRecv::new(recv), move || {
-                            let carrier = Carrier::make(
-                                &carrier_conn,
-                                Some(charge),
-                                options.windows.lanes,
-                                0,
-                                handshake.map(|h| (h, options.plain_qmux_resumption)),
-                                None,
-                            );
-                            if !owned {
-                                carrier.inner.close.leave_to_host();
-                            }
-                            (QuinnStreams(carrier_conn), carrier.inner)
-                        })
-                        .with_connection(Arc::new(conn))
-                        .with_on_return(move || {
-                            if owned {
-                                returned.close(VarInt::from_u32(0), b"");
-                            }
-                        });
-                    Ok((info, io))
-                },
-                move || {
-                    if owned {
-                        closing.close(VarInt::from_u32(0), b"");
-                    }
-                },
-            )
-            .await;
+        Box::pin(delivery.admit(
+            listener,
+            entry,
+            move |first| async move {
+                provenance?;
+                let (handshake, (send, recv)) = match early {
+                    Some((completion, pair)) => (Some(completion), pair),
+                    None => (None, conn.accept_bi().await.map_err(io::Error::other)?),
+                };
+                let stream_id = u64::from(recv.id());
+                let info = metadata.server_carrier_info_before(
+                    &conn,
+                    Some(stream_id),
+                    zmux::PREFIX_TOKEN_LEN as u64,
+                );
+                let carrier_conn = conn.clone();
+                let returned = conn.clone();
+                let io = first
+                    .prepare(QuinnSend::new(send), QuinnRecv::new(recv), move || {
+                        let carrier = Carrier::make(
+                            &carrier_conn,
+                            &options.windows,
+                            window,
+                            handshake.map(|h| (h, options.plain_qmux_resumption)),
+                            None,
+                        );
+                        if !owned {
+                            carrier.inner.close.leave_to_host();
+                        }
+                        (QuinnStreams(carrier_conn), carrier.inner)
+                    })
+                    .with_connection(Arc::new(conn))
+                    .with_on_return(move || {
+                        if owned {
+                            returned.close(VarInt::from_u32(0), b"");
+                        }
+                    });
+                Ok((info, io))
+            },
+            move || {
+                if owned {
+                    closing.close(VarInt::from_u32(0), b"");
+                }
+            },
+        ))
+        .await;
     })
 }
 
@@ -1160,12 +1199,11 @@ impl std::fmt::Debug for Carrier {
 }
 
 struct Inner {
+    physical: Arc<parts::Physical>,
     conn: Connection,
-    /// The connection's identity for zmux: this state's allocation.
-    id: OnceLock<CarrierConnId>,
-    /// The receive window charged to the sessions its pipes carry, without
-    /// a listener (0 with one, which is charged instead).
-    own_charge: u64,
+    /// The connection's receive window, charged to its listener or to the
+    /// sessions its pipes carry.
+    window: Arc<ReceiveWindow>,
     /// The connection's ALPN identifier, where the crypto layer reports it.
     alpn: Option<String>,
     /// The server name the client sent, where the crypto layer reports it.
@@ -1173,7 +1211,6 @@ struct Inner {
     /// Streams of pipes the peer opened, without a listener (made pipes
     /// when taken, so that the queue holds no reference to this state).
     accepted: parts::AcceptQueue<(Send, Recv)>,
-    _charge: Option<MemoryCharge>,
     /// A server connection taken in 0-RTT: timestamp once its handshake
     /// completed; pipes opened before carry replayable data.
     handshake: Option<Completion>,
@@ -1182,6 +1219,7 @@ struct Inner {
     plain_qmux_early: bool,
     /// The connection's QUIC datagrams, the channels of its pipes.
     datagrams: Arc<ConnectionDatagrams>,
+    first: parts::FirstPrefix,
     close: parts::ConnectionClose,
     /// The borrowed lane receiver stops when the last carrier or pipe drops.
     _stop_borrowed_lanes: Option<tokio::sync::oneshot::Sender<()>>,
@@ -1221,6 +1259,19 @@ impl Drop for Inner {
     }
 }
 
+impl zmux::carrier::PoolConnection for Carrier {
+    fn is_closed(&self) -> bool {
+        self.inner.conn.close_reason().is_some()
+    }
+
+    async fn unavailable(&self) {
+        tokio::select! {
+            _ = self.inner.conn.closed() => {}
+            () = self.inner.first.failed() => {}
+        }
+    }
+}
+
 impl Carrier {
     /// The carrier of `conn`, an established connection, without a
     /// listener; its accept loop starts here (inside a tokio runtime). The
@@ -1234,7 +1285,8 @@ impl Carrier {
     /// Returns `InvalidInput` if the actual receive window is missing or invalid.
     pub fn new(conn: Connection, options: &Options) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
-        Ok(Self::start(conn, None, options, None, window))
+        let window = ReceiveWindow::new(&conn, &options.windows, window, WindowCharge::Sessions);
+        Ok(Self::start(conn, None, options, window))
     }
 
     /// Binds zmux to an established client-side connection managed by the host.
@@ -1242,7 +1294,8 @@ impl Carrier {
     /// Reserve incoming unidirectional streams and QUIC datagrams for this
     /// binding. Use the same entry point for all bindings of the connection.
     /// Incoming bidirectional streams and connection shutdown remain with
-    /// the host. Live bindings on the same connection share one lane
+    /// the host, and the connection's receive window stays as the host
+    /// configured it. Live bindings on the same connection share one lane
     /// receiver, datagram router and carrier identity. A new binding may
     /// wait for the previous receiver to stop. Clones of its
     /// [`Self::datagrams`] keep that receiver's binding alive.
@@ -1285,9 +1338,8 @@ impl Carrier {
                     let (stop, stopped) = tokio::sync::oneshot::channel();
                     let carrier = Self::make(
                         conn,
-                        None,
-                        options.windows.lanes,
-                        window,
+                        &options.windows,
+                        ReceiveWindow::fixed(conn, window, WindowCharge::Sessions),
                         None,
                         Some((stop, receiver.clone())),
                     );
@@ -1334,13 +1386,25 @@ impl Carrier {
     ) -> io::Result<Self> {
         let window = options.windows.established_receive_window()?;
         let charge = listener.adapter().reserve_memory(window)?;
-        Ok(Self::start(
-            conn,
-            Some(listener.clone()),
-            options,
-            Some(charge),
-            0,
-        ))
+        let window = ReceiveWindow::new(
+            &conn,
+            &options.windows,
+            window,
+            WindowCharge::Listener(charge),
+        );
+        Ok(Self::start(conn, Some(listener.clone()), options, window))
+    }
+
+    /// The carrier of a connection dialed with `options`' transport
+    /// configuration.
+    fn start_own(conn: Connection, options: &Options) -> Self {
+        let window = ReceiveWindow::new(
+            &conn,
+            &options.windows,
+            options.windows.receive_window(),
+            WindowCharge::Sessions,
+        );
+        Self::start(conn, None, options, window)
     }
 
     /// The independently owned carrier with its receivers started.
@@ -1348,10 +1412,9 @@ impl Carrier {
         conn: Connection,
         listener: Option<Listener>,
         options: &Options,
-        charge: Option<MemoryCharge>,
-        own_charge: u64,
+        window: Arc<ReceiveWindow>,
     ) -> Self {
-        let carrier = Self::make(&conn, charge, options.windows.lanes, own_charge, None, None);
+        let carrier = Self::make(&conn, &options.windows, window, None, None);
         parts::start_receivers(QuinnStreams(conn), &carrier.inner, listener);
         carrier
     }
@@ -1359,13 +1422,12 @@ impl Carrier {
     /// Prepares a carrier before its streams or close authority are assigned.
     fn make(
         conn: &Connection,
-        charge: Option<MemoryCharge>,
-        lanes: u32,
-        own_charge: u64,
+        windows: &LaneWindows,
+        window: Arc<ReceiveWindow>,
         handshake: Option<(Completion, bool)>,
         borrowed: Option<(tokio::sync::oneshot::Sender<()>, Arc<BorrowedReceiver>)>,
     ) -> Self {
-        conn.set_max_concurrent_uni_streams(VarInt::from_u32(lanes));
+        conn.set_max_concurrent_uni_streams(VarInt::from_u32(windows.lanes));
         let (stop_borrowed_lanes, receiver) = borrowed.unzip();
         let accepted = parts::AcceptQueue::default();
         if receiver.is_some() {
@@ -1374,19 +1436,22 @@ impl Carrier {
         }
         let inner = Arc::new(Inner {
             conn: conn.clone(),
-            id: OnceLock::new(),
-            own_charge,
+            physical: parts::Physical::of(conn),
+            window,
             alpn: alpn(conn),
             server_name: Handshake::of(conn).server_name,
             accepted,
-            _charge: charge,
             plain_qmux_early: handshake.as_ref().is_some_and(|h| h.1),
             handshake: handshake.map(|h| h.0),
-            datagrams: ConnectionDatagrams::with_receiver(conn.clone(), receiver),
+            datagrams: ConnectionDatagrams::with_receiver(
+                conn.clone(),
+                windows.max_udp_payload,
+                receiver,
+            ),
+            first: parts::FirstPrefix::default(),
             close: parts::ConnectionClose::default(),
             _stop_borrowed_lanes: stop_borrowed_lanes,
         });
-        let _ = inner.id.set(CarrierConnId::new(&inner));
         Self { inner }
     }
 
@@ -1414,15 +1479,19 @@ impl Carrier {
     ///
     /// `Other` when the stream cannot be opened or the prefix written.
     pub async fn open_pipe(&self, prefix: &[u8]) -> io::Result<PipeIo> {
+        let first = self.inner.first.begin().await?;
         let (send, recv) = self.inner.conn.open_bi().await.map_err(io::Error::other)?;
         let mut send = Send::new(QuinnSend::new(send));
-        if !prefix.is_empty() {
+        let result = if prefix.is_empty() {
+            Ok(())
+        } else {
             send.get_mut()
                 .stream
                 .write_all(prefix)
                 .await
-                .map_err(io::Error::other)?;
-        }
+                .map_err(io::Error::other)
+        };
+        first.finish(result)?;
         Ok(self.inner.pipe(send, Recv::new(QuinnRecv::new(recv))))
     }
 
@@ -1440,7 +1509,7 @@ impl Carrier {
 
 impl Inner {
     fn id(&self) -> CarrierConnId {
-        self.id.get().expect("set at creation").clone()
+        self.physical.id()
     }
 
     /// A pipe carrier on a bidirectional stream, with the connection's
@@ -1463,11 +1532,12 @@ impl Inner {
         // The handshake notification task can lag a stream accepted in 1-RTT.
         let early_stream = recv.get_ref().stream.is_0rtt();
         let completed = self.handshake.clone().filter(|_| early_stream);
-        let io = with_packet_counters(parts::pipe(send, recv, self.clone()), self, |inner| {
-            &inner.conn
-        })
+        let io = with_packet_counters(
+            parts::pipe(send, recv, &self.window, self.clone()),
+            self,
+            |inner| &inner.conn,
+        )
         .with_carrier_transport(zmux::CarrierKind::Quic, self.id())
-        .with_connection_memory(self.own_charge)
         .with_datagram_channel(channel)
         .with_close_code(move |code| {
             closer.close.set_code(code.into_inner());
@@ -1543,7 +1613,10 @@ impl Handshake {
         let (data, early) = match conn.handshake_data() {
             Some(data) => match data.downcast::<ServerHandshake>() {
                 Ok(tracked) => (tracked.inner, Some(tracked.early)),
-                Err(data) => (Some(data), None),
+                Err(data) => match data.downcast::<ClientHandshake>() {
+                    Ok(tracked) => (tracked.inner, None),
+                    Err(data) => (Some(data), None),
+                },
             },
             None => (None, None),
         };
@@ -1684,6 +1757,10 @@ impl parts::CarrierState<QuinnSend, QuinnRecv> for Inner {
         }
     }
 
+    fn window(&self) -> &Arc<ReceiveWindow> {
+        &self.window
+    }
+
     fn conn_id(&self) -> CarrierConnId {
         self.id()
     }
@@ -1701,7 +1778,10 @@ impl parts::CarrierState<QuinnSend, QuinnRecv> for Inner {
     }
 }
 
-/// Installs on-demand packet counters from the Quinn connection.
+/// Installs on-demand packet counters from the Quinn connection, and lets the
+/// accepting end follow a client that moves to another network. Quinn does not
+/// show a client its own change of address: there the application calls
+/// [`Session::network_changed`].
 #[doc(hidden)]
 #[must_use]
 pub fn with_packet_counters<T: std::marker::Send + Sync + 'static>(
@@ -1711,16 +1791,30 @@ pub fn with_packet_counters<T: std::marker::Send + Sync + 'static>(
 ) -> PipeIo {
     let key = connection(owner).stable_id();
     let identity = CarrierConnId::new(owner);
+    let moves = connection(owner).side().is_server();
     let owner = Arc::downgrade(owner);
-    io.with_carrier_counters(zmux::CarrierSource::Quinn, move || {
-        let owner = owner.upgrade()?;
+    let counted = owner.clone();
+    let mut io = io.with_carrier_counters(zmux::CarrierSource::Quinn, move || {
+        let owner = counted.upgrade()?;
         let path = connection(&owner).stats().path;
-        Some(zmux::CarrierCounts::Quic {
-            packets_sent: path.sent_packets,
-            packets_lost: path.lost_packets,
-        })
-    })
-    .with_carrier_counter_identity::<Connection>(key, identity)
+        Some(zmux::CarrierCounters::new(
+            zmux::LossUnit::QuicPackets,
+            path.sent_packets,
+            path.lost_packets,
+        ))
+    });
+    if moves {
+        io = io.with_carrier_route(move || {
+            let owner = owner.upgrade()?;
+            let connection = connection(&owner);
+            Some(zmux::CarrierRoute {
+                local: None,
+                remote: connection.remote_address(),
+                rtt: connection.rtt(),
+            })
+        });
+    }
+    io.with_carrier_counter_identity::<Connection>(key, identity)
 }
 
 /// The QUIC datagrams of a connection as the datagram channels of its
@@ -1733,16 +1827,23 @@ pub type ConnectionDatagrams = parts::Datagrams<QuinnDatagrams>;
 pub type QuicChannel = parts::QuicChannel<QuinnDatagrams>;
 
 impl parts::Datagrams<QuinnDatagrams> {
-    /// The datagrams of `conn`. Make one per connection: its receive loop
-    /// takes every datagram of the connection.
+    /// The datagrams of `conn`, whose UDP payloads are at most
+    /// `max_udp_payload` bytes ([`LaneWindows::max_udp_payload`]). Make one
+    /// per connection: its receive loop takes every datagram of the
+    /// connection.
     #[must_use]
-    pub fn new(conn: Connection) -> Arc<Self> {
-        Self::with_receiver(conn, None)
+    pub fn new(conn: Connection, max_udp_payload: u16) -> Arc<Self> {
+        Self::with_receiver(conn, max_udp_payload, None)
     }
 
-    fn with_receiver(conn: Connection, receiver: Option<Arc<BorrowedReceiver>>) -> Arc<Self> {
+    fn with_receiver(
+        conn: Connection,
+        max_udp_payload: u16,
+        receiver: Option<Arc<BorrowedReceiver>>,
+    ) -> Arc<Self> {
         Self::with(QuinnDatagrams {
             conn,
+            max_udp_payload,
             disabled: OnceLock::new(),
             receiver,
         })
@@ -1752,6 +1853,7 @@ impl parts::Datagrams<QuinnDatagrams> {
 /// A quinn connection's QUIC datagrams ([`ConnectionDatagrams`]).
 pub struct QuinnDatagrams {
     conn: Connection,
+    max_udp_payload: u16,
     /// The connection's configuration disables QUIC datagrams (no receive
     /// buffer): quinn then sends none either.
     disabled: OnceLock<bool>,
@@ -1772,7 +1874,11 @@ impl std::fmt::Debug for QuinnDatagrams {
 static OVERSIZED_DATAGRAM: [u8; 1 << 16] = [0; 1 << 16];
 
 impl parts::DatagramConn for QuinnDatagrams {
-    fn max_datagram_size(&self) -> usize {
+    fn datagram_limit(&self) -> Option<usize> {
+        Some(parts::quic_datagram_limit(&self.conn, self.max_udp_payload))
+    }
+
+    fn max_datagram_size(&self) -> Option<usize> {
         let disabled = *self.disabled.get_or_init(|| {
             // Larger than any QUIC datagram: refused without being sent,
             // and refused first when the local configuration disables them.
@@ -1783,9 +1889,9 @@ impl parts::DatagramConn for QuinnDatagrams {
             )
         });
         if disabled {
-            return 0;
+            return None;
         }
-        self.conn.max_datagram_size().unwrap_or(0)
+        self.conn.max_datagram_size()
     }
 
     async fn send_datagram(&self, datagram: Bytes) -> io::Result<()> {
@@ -2149,7 +2255,7 @@ enum After {
 #[must_use]
 pub fn candidate(
     endpoint: Endpoint,
-    addr: std::net::SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs + Clone + std::marker::Send + Sync + 'static,
     server_name: &str,
     options: &Options,
 ) -> zmux::control::Candidate {
@@ -2164,6 +2270,7 @@ pub fn candidate(
                 Arc::make_mut(&mut options).credential = request.credential;
             }
             let (endpoint, name, options) = (endpoint.clone(), name.clone(), options.clone());
+            let addr = addr.clone();
             async move { dial(&endpoint, addr, &name, &options).await }
         }),
     )
@@ -2208,7 +2315,7 @@ mod delivery_tests {
 
         tokio::time::timeout(Duration::from_secs(60), async {
             let mut limits = zmux::ListenerConfig::default();
-            limits.limits.max_pending_per_source = 2;
+            limits.limits.max_pending = Some(2);
             let listener = Listener::new(zmux::Config::default(), limits).unwrap();
             let peer = "127.0.0.1:0".parse().unwrap();
             let entry = listener.adapter().enter(peer, None).unwrap();

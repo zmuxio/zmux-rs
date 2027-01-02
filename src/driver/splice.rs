@@ -226,7 +226,7 @@ impl SpliceOptions {
 #[non_exhaustive]
 pub enum SpliceEnd {
     /// The upstream part ended with a FIN, which was forwarded after its
-    /// data.
+    /// data and the datagrams received before it.
     Finished,
     /// The upstream part was reset with this code; the downstream part
     /// was reset with it, after the bytes below the upstream Reliable Size.
@@ -577,7 +577,7 @@ impl std::error::Error for SpliceError {}
 ///
 /// | Event | Action |
 /// |---|---|
-/// | FIN read upstream | finish downstream after the data before it |
+/// | FIN read upstream | finish downstream after the data and the datagrams received before it |
 /// | upstream reset (code c, Reliable Size s) | the bytes below s are forwarded without waiting for capacity, made reliable downstream, and the downstream part reset with c; towards a peer without `RESET_STREAM_AT`, once they were passed to its carrier |
 /// | downstream stopped with c | stop upstream with c |
 /// | either session ends | reset and stop the other side's stream with the session's nonzero application close code, else `ZMUX_CARRIER_FAILED` |
@@ -634,7 +634,8 @@ pub async fn splice(
 /// - [`SendPolicy::StreamOnly`] converts datagrams to DATAGRAM capsules at a
 ///   capsule boundary.
 ///
-/// After the source's FIN, its direction uses [`SendPolicy::DatagramOnly`].
+/// Datagrams that arrive after the source's data and FIN use
+/// [`SendPolicy::DatagramOnly`].
 /// The outgoing datagram carriage options still apply.
 ///
 /// A limiter reserves exactly the encoded size of each reliable capsule.
@@ -919,6 +920,8 @@ struct Direction<'a> {
     /// Bytes `w` took: the direction's completion accumulator.
     progress: &'a Progress<'a>,
     phase: Phase,
+    /// The FIN gave way to the datagrams received before it.
+    swept: bool,
 }
 
 impl<'a> Direction<'a> {
@@ -942,6 +945,7 @@ impl<'a> Direction<'a> {
             pending_grant: None,
             progress,
             phase: Phase::Run,
+            swept: false,
         }
     }
 
@@ -993,6 +997,13 @@ impl<'a> Direction<'a> {
                 return Poll::Ready(());
             }
             Poll::Ready(Ok(Upstream::Readable(0))) => {
+                // Datagrams that came with the FIN go first: the reader
+                // of this task takes all of them on its next turn.
+                if !self.swept && self.r.oldest_datagram().is_some() {
+                    self.swept = true;
+                    waker.wake_by_ref();
+                    return Poll::Pending;
+                }
                 self.forward_fin(waker);
                 return Poll::Ready(());
             }

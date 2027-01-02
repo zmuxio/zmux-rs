@@ -110,7 +110,7 @@ async fn open_streams_transfer_with_the_limit_below_use() {
         let after = budget.snapshot();
         assert!(after.committed <= before.committed, "{before:?} {after:?}");
         assert_eq!(after.sequence, before.sequence);
-        a.close(0u32.into(), b"").await;
+        let _ = a.close(0u32.into(), b"").await;
         drop((a, b));
         settle(&budget).await;
     }
@@ -277,7 +277,7 @@ async fn unread_streams_leave_the_send_space_to_others() {
         peer.windows.initial_stream_receive_window = WINDOW;
         let (a, b) = pair_with(config, peer).await;
         others_proceed((&budget, &a, &b), limit, count, writes, backlog).await;
-        a.close(0u32.into(), b"").await;
+        let _ = a.close(0u32.into(), b"").await;
         drop((a, b));
         settle(&budget).await;
     }
@@ -424,6 +424,38 @@ async fn held_views_do_not_stop_other_readers() {
     drop((feeding.await.unwrap(), views));
 }
 
+/// A packet that waits for memory is not refused, one that cannot wait is.
+#[tokio::test(start_paused = true)]
+async fn packets_that_wait_for_memory_are_not_refused() {
+    use zmux::helpers::{PacketOptions, PacketStream, SendPolicy};
+    for policy in [SendPolicy::DatagramOnly, SendPolicy::StreamOnly] {
+        let (budget, mut config) = limited();
+        config.enable_datagrams = true;
+        let (a, _b) = pair_with(config.clone(), config).await;
+        let (tx, rx) = a.open_bi(None).await.unwrap();
+        tx.pin_id().unwrap();
+        let options = zmux::DatagramSendOptions::default();
+        // What the reservation holds can come back, so waiting makes sense.
+        let _held = tx.try_reserve_datagram(0, 8192, options).unwrap();
+        let mut packets = PacketStream::wrap(tx, rx, PacketOptions::with_policy(policy));
+        let refused = || a.diagnostics().datagrams.refused_for_memory;
+        let packet = || bytes::Bytes::from(vec![7; 1000]);
+        budget.set_limit(Some(budget.used()));
+
+        let mut waiting = Box::pin(packets.send_packet(0, packet(), options));
+        let polled =
+            std::future::poll_fn(|cx| std::task::Poll::Ready(waiting.as_mut().poll(cx))).await;
+        assert!(polled.is_pending(), "{policy:?}: {polled:?}");
+        drop(waiting);
+        assert_eq!(refused(), 0, "{policy:?}");
+        assert!(matches!(
+            packets.try_send_packet(0, packet(), options),
+            Err(zmux::PacketError::ResourceExhausted)
+        ));
+        assert_eq!(refused(), 1, "{policy:?}");
+    }
+}
+
 /// A session of two pipes, over a listener.
 #[cfg(feature = "test-hooks")]
 struct Joinable {
@@ -493,7 +525,7 @@ async fn several_pipes_transfer_with_the_limit_below_use() {
     tokio::time::timeout(Duration::from_secs(600), transfer(streams, LEN / 2))
         .await
         .unwrap_or_else(|_| panic!("stalled: {:?}", budget.snapshot()));
-    assert!(pipe.stats().unwrap().bytes_sent > 1 << 20);
+    assert!(pipe.stats().send.as_ref().unwrap().bytes_sent > 1 << 20);
     let after = budget.snapshot();
     assert!(after.committed <= before.committed, "{before:?} {after:?}");
     assert_eq!(after.sequence, before.sequence);

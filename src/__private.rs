@@ -11,16 +11,18 @@ pub mod atomic {
     pub use crate::atomic::{AtomicI64, AtomicU64};
 }
 
-pub use crate::proto::decision::host_future;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-pub use crate::{
-    dial::{connect_error, lookup_error, no_address},
-    driver::{bootstrap::CarrierSetup, setup::while_open},
-};
+pub use crate::driver::{bootstrap::CarrierSetup, setup::while_open};
+pub use crate::proto::decision::host_future;
 
+#[cfg(all(feature = "blocking", not(loom)))]
+pub use crate::{
+    dial::connect_blocking,
+    driver::layer::{Layer, LayerCodec},
+};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use crate::{
-    dial::connect_tcp,
+    dial::{connect_host, connect_tcp},
     driver::{
         listen::{RequestFallback, SetupCancellation, TrackRequestFallback},
         setup_read::{ReadProbe, SetupRead},

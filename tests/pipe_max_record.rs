@@ -35,7 +35,7 @@ async fn check(capped: &Session, other: &Session) {
     send.finish().unwrap();
     let (_s, mut r) = other.accept_bi().await.unwrap();
     assert_eq!(r.read_to_end(1 << 20).await.unwrap().len(), 200_000);
-    let stats = capped.pipe(PipeId::new(0)).unwrap().stats().unwrap();
+    let stats = capped.pipe(PipeId::new(0)).unwrap().diagnostics();
     assert!(
         stats.records_sent >= 200_000 / CAP as u64,
         "{} records",
@@ -176,13 +176,13 @@ async fn a_sealed_join_keeps_the_carrier_record_limit() {
                 .into_iter()
                 .find(|p| p.id() != PipeId::new(0))
                 .unwrap();
-            let before = joined.stats().unwrap().records_sent;
+            let before = joined.diagnostics().records_sent;
             let (mut send, _recv) = from.open_bi(None).await.unwrap();
             send.write_all(&[7; 200_000]).await.unwrap();
             send.finish().unwrap();
             let (_s, mut r) = to.accept_bi().await.unwrap();
             assert_eq!(r.read_to_end(1 << 20).await.unwrap().len(), 200_000);
-            let records = joined.stats().unwrap().records_sent - before;
+            let records = joined.diagnostics().records_sent - before;
             // At most SEALED_CAP - 18 bytes of plaintext each, where the Sealed maximum alone
             // would take four.
             assert!(

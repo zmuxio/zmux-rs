@@ -242,7 +242,7 @@ fn bound_over_tls() {
         assert!(io.bound_exporter().is_none(), "an http origin");
         drop(io);
 
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         drop(ss);
         listener.close();
         serving.await.unwrap();
@@ -276,14 +276,9 @@ fn not_bound_over_h2c() {
             .unwrap();
         let ss = listener.accept().await.unwrap();
         for session in [&cs, &ss] {
-            let sample = session
-                .observation()
-                .pipe_stats()
-                .remove(0)
-                .carrier_sample
-                .unwrap();
+            let sample = session.snapshot().carriers.remove(0);
             assert_eq!(sample.source, zmux::CarrierSource::Unknown);
-            assert_eq!(sample.counts, None);
+            assert_eq!(sample.counters.at(), None);
         }
         // A client that claims the contract on its own.
         let claimed = h2
@@ -296,7 +291,7 @@ fn not_bound_over_h2c() {
                 true
             });
         assert!(joined_bound(&cs, claimed).await.is_err());
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         drop(ss);
         listener.close();
         serving.await.unwrap();
@@ -366,7 +361,7 @@ fn bound_websocket_over_h2() {
         assert!(io.bound_exporter().is_some());
         joined_bound(&cs, io).await.unwrap();
 
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         drop(ss);
         listener.close();
         serving.await.unwrap();
@@ -492,7 +487,7 @@ fn a_bearer_ticket_passes_over_another_tls_stack() {
         };
         let split = async |info: zmux::CarrierInfo| {
             let connector = connector.clone();
-            let connect = move || {
+            let connect = move |_| {
                 let (connector, info) = (connector.clone(), info.clone());
                 async move {
                     let tcp = TcpStream::connect(addr).await?;
@@ -538,7 +533,7 @@ fn a_bearer_ticket_passes_over_another_tls_stack() {
                 .await
                 .unwrap()
                 .unwrap();
-            session.close(zmux::VarInt::ZERO, b"").await;
+            let _ = session.close(zmux::VarInt::ZERO, b"").await;
         }
         listener.close();
         serving.await.unwrap();
@@ -659,4 +654,173 @@ async fn timer_response(alpn: &'static [u8], first: bool) {
         other => panic!("missing response: {other:?}"),
     };
     assert_eq!(n, if first { 1 } else { 5 });
+}
+
+/// Answers every request with a 308 to the same target at `https`, one
+/// without the field `x-gateway: key` with a 401.
+async fn upgrading_front(
+    https: std::net::SocketAddr,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap();
+    let task = tokio::spawn(async move {
+        loop {
+            let (mut conn, _) = tcp.accept().await.unwrap();
+            tokio::spawn(async move {
+                let mut head = Vec::new();
+                while !head.ends_with(b"\r\n\r\n") {
+                    let Ok(b) = conn.read_u8().await else { return };
+                    head.push(b);
+                }
+                let head = String::from_utf8(head).unwrap();
+                let target = head.split(' ').nth(1).unwrap();
+                let status = if head.contains("x-gateway: key\r\n") {
+                    format!(
+                        "308 Permanent Redirect\r\nLocation: https://localhost:{}{target}",
+                        https.port()
+                    )
+                } else {
+                    "401 Unauthorized".to_owned()
+                };
+                let r =
+                    format!("HTTP/1.1 {status}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                let _ = conn.write_all(r.as_bytes()).await;
+                let _ = conn.shutdown().await;
+                let rest = tokio::io::copy(&mut conn, &mut tokio::io::sink()).await;
+                drop(rest);
+            });
+        }
+    });
+    (addr, task)
+}
+
+/// A carrier configured with an `http` URL follows the server's redirect to
+/// `https` on the same host: `connect` is asked for the secure origin, and
+/// every request has the fields of `headers`. Without a `connect` that makes
+/// TLS connections the redirect is refused and says so.
+#[test]
+fn an_http_url_is_upgraded_to_https() {
+    support::run(2, 90, || async {
+        let (connector, acceptor) = tls();
+        let listener = Listener::new(Config::default(), ListenerConfig::default()).unwrap();
+        let exchange_options = zmux_http::ExchangeOptions::default().with_psk(*b"a shared secret");
+        let exchange = zmux_http::ExchangeServer::new(&listener, exchange_options.clone()).unwrap();
+        let options = Options::default().with_exchange(exchange);
+        let endpoint = zmux_http::Endpoint::new(listener.clone(), options).unwrap();
+        let (https, serving) = tls_server(endpoint, acceptor).await;
+        let (front, fronting) = upgrading_front(https).await;
+        let headers = http::HeaderMap::from_iter([(
+            http::HeaderName::from_static("x-gateway"),
+            http::HeaderValue::from_static("key"),
+        )]);
+        let options = Options::default().with_headers(headers.clone());
+        let exchange_options = exchange_options.with_headers(headers);
+        let authority = format!("localhost:{}", front.port());
+
+        for kind in ["streaming", "split", "exchange"] {
+            let asked = Arc::new(std::sync::Mutex::new(Vec::new()));
+            let (connector, origins) = (connector.clone(), asked.clone());
+            let connect = move |origin: zmux::adapter::redirect::Origin| {
+                let connector = connector.clone();
+                origins.lock().unwrap().push(origin.clone());
+                async move {
+                    let tcp = TcpStream::connect(("127.0.0.1", origin.port())).await?;
+                    let io: Box<dyn Duplex> = if origin.secure {
+                        Box::new(tls_conn(&connector, tcp, b"http/1.1").await)
+                    } else {
+                        Box::new(tcp)
+                    };
+                    Ok((io, zmux::CarrierInfo::new()))
+                }
+            };
+            let candidate = match kind {
+                "streaming" => zmux_http::candidate(connect, &authority, &options),
+                "split" => zmux_http::candidate_split(connect, &authority, &options),
+                _ => zmux_http::candidate_exchange(connect, &authority, &exchange_options),
+            };
+            let pipe = candidate
+                .opener()
+                .unwrap()
+                .open(zmux::OpenRequest::bootstrap(
+                    zmux::AttemptId(1),
+                    std::time::Instant::now() + zmux::DEFAULT_HANDSHAKE_TIMEOUT,
+                    None,
+                ))
+                .await
+                .carriers
+                .pop()
+                .unwrap();
+            let (client, server) = tokio::time::timeout(Duration::from_secs(20), async {
+                tokio::join!(
+                    Session::start(pipe, zmux::Role::Client, Config::default()),
+                    listener.accept()
+                )
+            })
+            .await
+            .unwrap_or_else(|_| panic!("{kind}: in time"));
+            let (client, server) = (client.unwrap(), server.unwrap());
+            let (mut send, _recv) = client.open_bi(None).await.unwrap();
+            send.write_all(b"hello").await.unwrap();
+            send.finish().unwrap();
+            let (_send, mut recv) = server.accept_bi().await.unwrap();
+            assert_eq!(recv.read_to_end(16).await.unwrap(), b"hello", "{kind}");
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
+            let asked = asked.lock().unwrap();
+            let secure = asked.iter().filter(|o| o.secure).count();
+            assert!(!asked[0].secure && secure > 0, "{kind}: {asked:?}");
+            assert!(
+                asked.iter().all(|o| o.host() == "localhost"
+                    && o.port() == if o.secure { https.port() } else { front.port() }),
+                "{kind}: {asked:?}"
+            );
+        }
+
+        let refusals = [
+            zmux_http::dial_http1(&authority, &options).await.unwrap(),
+            zmux_http::dial_exchange(&authority, &exchange_options).unwrap(),
+        ];
+        for mut io in refusals {
+            let _ = io.write_handshake(b"x").await;
+            let e = io.read_handshake(&mut Vec::new()).await.unwrap_err();
+            let e = std::error::Error::source(&e)
+                .and_then(|e| e.downcast_ref::<zmux::adapter::redirect::RedirectError>())
+                .unwrap_or_else(|| panic!("not a redirect error: {e}"));
+            assert_eq!(e.reason, "the carrier's connections carry no TLS");
+        }
+        fronting.abort();
+        serving.abort();
+    });
+}
+
+/// A connection of either scheme.
+trait Duplex: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin {}
+impl<T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Send + Unpin> Duplex for T {}
+
+/// A field the carrier sets itself, or one that frames the message, fails
+/// the request and is named.
+#[tokio::test]
+async fn headers_that_conflict_with_the_carrier_are_refused() {
+    let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = tcp.local_addr().unwrap().to_string();
+    for name in ["host", "content-length", "zmux-pipe-pair"] {
+        let headers = http::HeaderMap::from_iter([(
+            http::HeaderName::from_static(name),
+            http::HeaderValue::from_static("1"),
+        )]);
+        let options = Options::default().with_headers(headers);
+        let e = zmux_http::dial_http1(&addr, &options).await.unwrap_err();
+        assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
+        assert!(e.to_string().contains(name), "{e}");
+    }
+    let headers = http::HeaderMap::from_iter([(
+        http::header::CONTENT_TYPE,
+        http::HeaderValue::from_static("text/plain"),
+    )]);
+    let options = zmux_http::ExchangeOptions::default()
+        .with_psk(*b"a shared secret")
+        .with_headers(headers);
+    let mut io = zmux_http::dial_exchange(&addr, &options).unwrap();
+    let e = io.read_handshake(&mut Vec::new()).await.unwrap_err();
+    assert!(e.to_string().contains("content-type"), "{e}");
 }

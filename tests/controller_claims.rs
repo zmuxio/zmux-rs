@@ -35,7 +35,7 @@ fn config() -> Config {
         ..Default::default()
     };
     c.timeouts.max_idle_timeout = None;
-    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.resume_timeout = Some(Duration::from_secs(3600));
     c
 }
 
@@ -114,7 +114,7 @@ impl Net {
     }
 
     fn members(&self) -> Vec<MemberSnapshot> {
-        self.client.membership().capacity().members
+        self.client.snapshot().capacity.members
     }
 
     fn member_of(&self, pipe: PipeId) -> MemberSnapshot {
@@ -234,7 +234,6 @@ async fn claims_at_binding_fill_the_quota_and_drain_with_it() {
             &[claim("a", &[ZERO]), claim("a", &[added])],
         )
         .unwrap();
-    assert_eq!(control.snapshot().members, net.members());
     assert_eq!(
         net.settled().await,
         [owned(&[ZERO], "a"), owned(&[added], "a")]
@@ -511,8 +510,7 @@ async fn begin_as(
     layout: &[Directions],
     drain: Vec<MemberId>,
 ) -> zmux::CapacityChange {
-    let membership = net.client.membership();
-    let mut request = ChangeRequest::new(&membership.capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&net.client.snapshot().capacity, Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: candidate.map(Into::into),
         attachments: layout
@@ -670,6 +668,37 @@ async fn a_claimed_pipe_follows_the_topology_of_its_candidate() {
     assert_eq!(member.covered, Directions::RECEIVE);
 }
 
+/// A target may go as far as the limits in force, also past those the session
+/// started with.
+#[tokio::test(start_paused = true)]
+async fn a_controller_grows_past_the_opening_limits() {
+    let net = Net::new().await;
+    let control = net
+        .controller("claims-growth")
+        .manage(&net.client, SessionTarget::default(), &[])
+        .unwrap();
+    let limit = net
+        .client
+        .membership()
+        .session_policy()
+        .limits
+        .attachment_limit();
+    refused(
+        control.set_target(target(1, "a", limit + 4)),
+        &ControllerError::Invalid("quotas exceed the attachment limit"),
+    );
+    for session in [&net.server, &net.client] {
+        let mut policy = session.membership().session_policy();
+        policy.revision += 1;
+        policy.limits.steady_attachments = u32::try_from(limit).unwrap() + 5;
+        session.membership().set_session_policy(policy).unwrap();
+    }
+    control.set_target(target(1, "a", limit + 4)).unwrap();
+    // The bootstrap member belongs to no candidate.
+    assert_eq!(net.settled().await.len(), limit + 5);
+    assert_eq!(net.dialed().len(), limit + 4);
+}
+
 #[tokio::test(start_paused = true)]
 async fn takeover_applies_its_claims_or_keeps_the_binding() {
     let net = Net::new().await;
@@ -733,9 +762,9 @@ async fn repeating_a_claim_changes_nothing_and_a_released_handle_is_stale() {
     let claims = claim("a", &[added]);
     control.claim(&claims).unwrap();
     tokio::time::sleep(SETTLED).await;
-    let before = net.client.membership().capacity();
+    let before = net.client.snapshot().capacity;
     control.claim(&claims).unwrap();
-    assert_eq!(net.client.membership().capacity(), before);
+    assert_eq!(net.client.snapshot().capacity, before);
     control.release().unwrap();
     assert!(matches!(
         control.claim(&claims),
@@ -763,7 +792,6 @@ async fn a_kept_member_counts_and_is_never_surplus() {
         .controller("keep-surplus")
         .manage(&net.client, target(1, "a", 3), &claims)
         .unwrap();
-    assert_eq!(control.snapshot().members, net.members());
     assert!(net.member_of(last).kept && !net.member_of(second).kept);
     assert_eq!(net.settled().await.len(), 3);
     control.set_target(target(2, "a", 2)).unwrap();
@@ -905,7 +933,7 @@ async fn the_host_retires_a_kept_member() {
     replacing.replace = replace(vec![net.member_of(ZERO).id]);
     control.set_target(replacing).unwrap();
     let mut view = control.subscribe();
-    view.wait_for(|s| s.members.len() == 3).await.unwrap();
+    view.wait_for(|_| net.members().len() == 3).await.unwrap();
     assert!(!net.member_of(ZERO).draining);
     assert_eq!(net.settled().await.len(), 2);
     assert!(net.client.pipe(ZERO).is_none());
@@ -940,9 +968,9 @@ async fn an_unclaimed_member_returns_to_the_host() {
     assert_eq!(format!("{now:?}"), format!("{options:?}"));
 
     // The host's already.
-    let state = net.client.membership().capacity();
+    let state = net.client.snapshot().capacity;
     control.unclaim(before.id).unwrap();
-    assert_eq!(net.client.membership().capacity(), state);
+    assert_eq!(net.client.snapshot().capacity, state);
 
     // Its fate is no longer the candidate's.
     control.claim(&claim("a", &[added])).unwrap();
@@ -1051,9 +1079,9 @@ async fn keep_outlives_the_binding() {
         .unwrap();
     assert!(!net.member_of(ZERO).kept);
     control.claim(&keep("a", &[ZERO])).unwrap();
-    let before = net.client.membership().capacity();
+    let before = net.client.snapshot().capacity;
     control.claim(&keep("a", &[ZERO])).unwrap();
-    assert_eq!(net.client.membership().capacity(), before);
+    assert_eq!(net.client.snapshot().capacity, before);
 }
 
 /// A claim-only candidate is filled by claims and never dialed: not for a
@@ -1143,7 +1171,7 @@ async fn a_drain_by_the_host_holds_the_surplus_until_it_ends() {
             .controller("host-drains")
             .manage(&net.client, target(1, "a", 3), &claims)
             .unwrap();
-        let capacity = net.client.membership().capacity();
+        let capacity = net.client.snapshot().capacity;
         let mut request = ChangeRequest::new(&capacity, Duration::from_secs(60));
         request.drain = vec![net.member_of(third).id];
         let change = net.client.membership().begin_change(request).unwrap();

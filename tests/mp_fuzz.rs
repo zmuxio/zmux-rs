@@ -22,6 +22,13 @@
 //! ```
 //!
 //! `MP_FUZZ_STATS=1` prints one line of coverage counters per case.
+//!
+//! `MP_FUZZ_CASES=from..to` runs the cases of these numbers instead
+//! (`numbered_cases`): a number is always the same case, so that shards
+//! cover a range and a failure is run again by its number.
+//!
+//! A failing case is printed before it is shrunk, a case may take
+//! [`CASE_TIME`] and shrinking [`SHRINK_TIME`].
 
 #![allow(
     clippy::cast_possible_truncation,
@@ -32,7 +39,8 @@
     reason = "short conventional names in scenario code"
 )]
 
-use std::sync::Arc;
+use std::panic::{AssertUnwindSafe, catch_unwind, resume_unwind};
+use std::sync::{Arc, Once};
 use std::time::{Duration, Instant};
 
 #[path = "common/basics.rs"]
@@ -43,18 +51,23 @@ mod mp_net;
 use basics::small_windows;
 use mp_net::{A, B, Joined, MpNet, Observe};
 use proptest::prelude::*;
-use proptest::test_runner::FileFailurePersistence;
+use proptest::strategy::ValueTree as _;
+use proptest::test_runner::{FileFailurePersistence, RngAlgorithm, TestRng, TestRunner};
 use zmux::__private::frame::{Dir, Frame, Frames, Gates};
 use zmux::__private::session::{
     Config, CoreEvent, FrameInfo, InboundState, OutboundState, Pick, PickAnswer, PipeAuth, PipeId,
-    PipeOptions, PipeSnapshot, Scheduler, SessionCore, SessionError, SessionStats, State,
-    StreamError, StreamKey,
+    PipeOptions, PipeSnapshot, Scheduler, SessionCore, SessionError, State, StreamError, StreamKey,
 };
 use zmux::__private::varint;
 use zmux::Chunk;
 use zmux::{TransportErrorCode, VarInt};
 
 const MIB: u64 = 1 << 20;
+/// The longest a case may run (milliseconds are usual): one that hangs
+/// fails and is printed.
+const CASE_TIME: Duration = Duration::from_secs(120);
+/// The longest the shrinking of a failing case goes on.
+const SHRINK_TIME: Duration = Duration::from_secs(60);
 /// The retransmit budget's cap.
 const RETAINED_CAP: u64 = 16 * MIB;
 
@@ -356,12 +369,15 @@ impl Observe for Wellformed {
 
 /// What a case knows besides the network.
 struct Fuzz {
+    /// When the case began ([`CASE_TIME`]).
+    began: Instant,
     /// Send buffer and session window cap per end.
     limits: [(u64, u64); 2],
     streams: Vec<Stream>,
     cov: Coverage,
-    /// The largest statistics seen per end (counters only grow).
-    peak: [SessionStats; 2],
+    /// The largest statistics seen per end (counters only grow), in the order
+    /// of the report from `dup` on.
+    peak: [[u64; 8]; 2],
     max_pipes: usize,
     /// Pipes each end removed gracefully (the retirement bug of
     /// `abandon_after_a_failed_drain_is_sent`).
@@ -388,10 +404,11 @@ fn net(setup: &Setup) -> Net {
     });
     let [ca, cb] = configs;
     let fuzz = Fuzz {
+        began: Instant::now(),
         limits,
         streams: Vec::new(),
         cov: Coverage::default(),
-        peak: [SessionStats::default(), SessionStats::default()],
+        peak: Default::default(),
         max_pipes: setup.max_pipes as usize,
         drained: [Vec::new(), Vec::new()],
     };
@@ -412,6 +429,10 @@ impl Net {
     /// A round of the network ([`MpNet::step`]); then the events are
     /// checked and the stream identifiers learnt.
     fn tick(&mut self, limit: usize) {
+        assert!(
+            self.s.began.elapsed() < CASE_TIME,
+            "the case runs for more than {CASE_TIME:?}"
+        );
         self.step(limit);
         self.check_events();
         self.refresh_ids();
@@ -459,7 +480,7 @@ impl Net {
         let local = self.ends[A]
             .pipes()
             .iter()
-            .filter(|i| i.local && i.pipe != PipeId::new(0))
+            .filter(|i| i.joined_locally && i.pipe != PipeId::new(0))
             .count();
         if !force && local + 1 >= self.s.max_pipes {
             return false;
@@ -779,24 +800,29 @@ impl Net {
             }
             let st = s.stats();
             let (send_buffer, window) = self.s.limits[side];
-            assert!(st.retained <= RETAINED_CAP, "end {side}: {st:?}");
-            assert!(st.send_buffered <= send_buffer, "end {side}: {st:?}");
-            assert!(st.recv_buffered <= window, "end {side}: {st:?}");
+            assert!(st.send.bytes_retained <= RETAINED_CAP, "end {side}: {st:?}");
+            assert!(st.send.bytes_unsent <= send_buffer, "end {side}: {st:?}");
+            assert!(st.receive.bytes_unread <= window, "end {side}: {st:?}");
             let held = s.held_bytes();
             assert!(
-                held <= st.send_buffered + st.recv_buffered + 2 * RETAINED_CAP,
+                held <= st.send.bytes_unsent + st.receive.bytes_unread + 2 * RETAINED_CAP,
                 "end {side}: held {held}, {st:?}"
             );
             let p = &mut self.s.peak[side];
-            p.bytes_duplicate_received =
-                p.bytes_duplicate_received.max(st.bytes_duplicate_received);
-            p.bytes_reinjected = p.bytes_reinjected.max(st.bytes_reinjected);
-            p.bytes_opportunistic = p.bytes_opportunistic.max(st.bytes_opportunistic);
-            p.reinjections = p.reinjections.max(st.reinjections);
-            p.pipe_failures = p.pipe_failures.max(st.pipe_failures);
-            p.penalties = p.penalties.max(st.penalties);
-            p.scheduler_fallbacks = p.scheduler_fallbacks.max(st.scheduler_fallbacks);
-            p.retained = p.retained.max(st.retained);
+            let d = s.diagnostics();
+            let seen = [
+                d.bytes_duplicate,
+                d.bytes_reinjected,
+                d.bytes_opportunistic,
+                d.reinjections,
+                st.pipes.failed,
+                d.slowdown_penalties,
+                d.scheduler_fallbacks,
+                st.send.bytes_retained,
+            ];
+            for (most, now) in p.iter_mut().zip(seen) {
+                *most = (*most).max(now);
+            }
         }
         // The bytes a receiving part
         // counts are distinct offsets, so duplicates over several pipes
@@ -811,14 +837,15 @@ impl Net {
                     continue;
                 };
                 let half = &s.halves[h];
+                let received = st.receive.unwrap().bytes_received;
                 assert!(
-                    st.bytes_received <= half.sent,
+                    received <= half.sent,
                     "stream {tag}/{h}: {} bytes received of {} written",
-                    st.bytes_received,
+                    received,
                     half.sent
                 );
                 if half.fin_read {
-                    assert_eq!(st.bytes_received, half.sent, "stream {tag}/{h}");
+                    assert_eq!(received, half.sent, "stream {tag}/{h}");
                 }
             }
         }
@@ -834,12 +861,13 @@ impl Net {
         streams
             && self.ends.iter().all(|s| {
                 let st = s.stats();
+                let flight = s.diagnostics().memory.flight_bytes;
                 // An ACK on the faster pipe can cover all payload before
                 // the preamble. Its gap still pins the acknowledged prefix.
-                st.memory.flight_bytes == 0
-                    && st.retained == 0
-                    && st.send_buffered == 0
-                    && st.recv_buffered == 0
+                flight == 0
+                    && st.send.bytes_retained == 0
+                    && st.send.bytes_unsent == 0
+                    && st.receive.bytes_unread == 0
             })
     }
 
@@ -883,8 +911,9 @@ impl Net {
         self.links.iter().any(|(&id, l)| {
             l.healthy()
                 && self.ends.iter().all(|s| {
-                    s.pipe_info(PipeId::new(id)).is_some_and(|i| {
-                        usable(i.outbound) && i.inbound == Some(InboundState::Open)
+                    s.pipe_stats(PipeId::new(id)).is_some_and(|i| {
+                        usable(i.send.as_ref().map(|s| s.state))
+                            && i.receive.as_ref().map(|r| r.state) == Some(InboundState::Open)
                     })
                 })
         })
@@ -965,18 +994,24 @@ impl Net {
             .into_iter()
             .filter(|i| {
                 !matches!(
-                    i.outbound,
+                    i.send.as_ref().map(|s| s.state),
                     Some(
                         OutboundState::Active
                             | OutboundState::Joining
                             | OutboundState::Suspect
                             | OutboundState::Draining
                     )
-                ) && i.inbound != Some(InboundState::Open)
-                    && i.inbound != Some(InboundState::Joining)
+                ) && i.receive.as_ref().map(|r| r.state) != Some(InboundState::Open)
+                    && i.receive.as_ref().map(|r| r.state) != Some(InboundState::Joining)
             })
             .filter(|i| !self.s.drained[side].contains(&i.pipe))
-            .map(|i| (i.pipe, i.inbound, i.outbound))
+            .map(|i| {
+                (
+                    i.pipe,
+                    i.receive.as_ref().map(|r| r.state),
+                    i.send.as_ref().map(|s| s.state),
+                )
+            })
             .collect()
     }
 
@@ -994,14 +1029,14 @@ impl Net {
         eprintln!(
             "MPFUZZ {label} streams={} bytes={bytes} dup={} reinj={} opp={} episodes={} fail={} penal={} fallback={} retained_max={} susp={} resumed={} joins={} refused={} late={}",
             self.s.streams.len(),
-            a.bytes_duplicate_received + b.bytes_duplicate_received,
-            a.bytes_reinjected + b.bytes_reinjected,
-            a.bytes_opportunistic + b.bytes_opportunistic,
-            a.reinjections + b.reinjections,
-            a.pipe_failures + b.pipe_failures,
-            a.penalties + b.penalties,
-            a.scheduler_fallbacks + b.scheduler_fallbacks,
-            a.retained.max(b.retained),
+            a[0] + b[0],
+            a[1] + b[1],
+            a[2] + b[2],
+            a[3] + b[3],
+            a[4] + b[4],
+            a[5] + b[5],
+            a[6] + b[6],
+            a[7].max(b[7]),
             self.s.cov.suspended,
             self.s.cov.resumed,
             self.links.values().filter(|l| l.attached()).count() - 1,
@@ -1041,8 +1076,10 @@ enum TierChange {
     ReceiveStandby(bool),
     Weight(u64),
     Probation(Option<Duration>),
-    /// Revalidation of the pipe, or of every pipe.
-    Revalidate(bool),
+    /// Revalidation of the pipe.
+    Revalidate,
+    /// Another network under the pipe, or under every pipe.
+    Network(bool),
 }
 
 #[derive(Debug, Clone)]
@@ -1197,7 +1234,8 @@ fn tier_change() -> impl Strategy<Value = TierChange> {
             Just(Some(Duration::from_millis(200)))
         ]
         .prop_map(TierChange::Probation),
-        any::<bool>().prop_map(TierChange::Revalidate),
+        Just(TierChange::Revalidate),
+        any::<bool>().prop_map(TierChange::Network),
     ]
 }
 
@@ -1486,8 +1524,10 @@ impl Net {
                                 ..Default::default()
                             },
                         ),
-                        TierChange::Revalidate(all) => {
-                            s.revalidate_pipes((!all).then_some(pipe), now)
+                        TierChange::Revalidate => s.revalidate_pipe(pipe, now),
+                        TierChange::Network(all) => {
+                            s.network_changed((!all).then_some(pipe), now);
+                            Ok(())
                         }
                     };
                     self.check_events();
@@ -1595,10 +1635,10 @@ fn run_case(setup: &Setup, ops: &[Op]) {
         for side in [A, B] {
             let st = n.ends[side].stats();
             assert!(
-                st.memory.flight_bytes == 0
-                    && st.retained == 0
-                    && st.send_buffered == 0
-                    && st.recv_buffered == 0,
+                n.ends[side].diagnostics().memory.flight_bytes == 0
+                    && st.send.bytes_retained == 0
+                    && st.send.bytes_unsent == 0
+                    && st.receive.bytes_unread == 0,
                 "end {side}: data left after settling: {st:?}"
             );
             assert_eq!(n.ends[side].held_bytes(), 0, "end {side}: held bytes");
@@ -1621,6 +1661,7 @@ proptest! {
     #![proptest_config(ProptestConfig {
         cases: cases(),
         max_shrink_iters: 20_000,
+        max_shrink_time: SHRINK_TIME.as_millis() as u32,
         // Seeds go to tests/mp_fuzz.proptest-regressions (an integration
         // test has no lib.rs beside it for the default to find).
         failure_persistence: Some(Box::new(FileFailurePersistence::WithSource("proptest-regressions"))),
@@ -1631,8 +1672,84 @@ proptest! {
     /// written there, budgets hold, and a healed network completes every
     /// stream.
     #[test]
-    fn exactly_once_under_churn(setup in setup(), ops in prop::collection::vec(op(), 1..120)) {
-        run_case(&setup, &ops);
+    fn exactly_once_under_churn((setup, ops) in case()) {
+        static SHOWN: Once = Once::new();
+        if let Err(failure) = try_case(&setup, &ops) {
+            SHOWN.call_once(|| eprintln!("shrinking {}", listing(&setup, &ops)));
+            resume_unwind(failure);
+        }
+    }
+}
+
+/// A setup and its operations.
+fn case() -> impl Strategy<Value = (Setup, Vec<Op>)> {
+    (setup(), prop::collection::vec(op(), 1..120))
+}
+
+/// The case of a number, always the same.
+fn numbered(number: u32) -> (Setup, Vec<Op>) {
+    let mut seed = [7; 32];
+    seed[..4].copy_from_slice(&number.to_le_bytes());
+    let rng = TestRng::from_seed(RngAlgorithm::ChaCha, &seed);
+    let mut runner = TestRunner::new_with_rng(ProptestConfig::default(), rng);
+    let tree = case().new_tree(&mut runner).expect("no case is filtered");
+    tree.current()
+}
+
+fn try_case(setup: &Setup, ops: &[Op]) -> std::thread::Result<()> {
+    catch_unwind(AssertUnwindSafe(|| run_case(setup, ops)))
+}
+
+fn listing(setup: &Setup, ops: &[Op]) -> String {
+    use std::fmt::Write as _;
+    let mut out = format!("{setup:?}\n");
+    for op in ops {
+        let _ = writeln!(out, "  {op:?}");
+    }
+    out
+}
+
+/// Drops operations while the case still fails, for [`SHRINK_TIME`] at most.
+fn shrink(setup: &Setup, mut ops: Vec<Op>) -> Vec<Op> {
+    let end = Instant::now() + SHRINK_TIME;
+    let mut step = ops.len() / 2;
+    while step > 0 {
+        let mut at = 0;
+        while at < ops.len() && Instant::now() < end {
+            let mut fewer = ops.clone();
+            fewer.drain(at..(at + step).min(ops.len()));
+            if try_case(setup, &fewer).is_err() {
+                ops = fewer;
+            } else {
+                at += step;
+            }
+        }
+        step /= 2;
+    }
+    ops
+}
+
+/// The cases of `MP_FUZZ_CASES`, or those which found a bug:
+///
+/// - 3853: `data_of_a_returned_pipe_is_sent_again`;
+/// - 8657: `graceful_removal_of_a_joining_pipe_fails_it`.
+#[test]
+fn numbered_cases() {
+    let numbers = match std::env::var("MP_FUZZ_CASES") {
+        Ok(range) => {
+            let (from, to) = range.split_once("..").expect("from..to");
+            (from.parse().expect("a number")..to.parse().expect("a number")).collect()
+        }
+        Err(_) => vec![3853, 8657],
+    };
+    for number in numbers {
+        let (setup, ops) = numbered(number);
+        if let Err(failure) = try_case(&setup, &ops) {
+            eprintln!("case {number} failed, shrinking {}", listing(&setup, &ops));
+            let ops = shrink(&setup, ops);
+            eprintln!("case {number} shrunk to {}", listing(&setup, &ops));
+            resume_unwind(failure);
+        }
     }
 }
 
@@ -1840,9 +1957,9 @@ fn abandon_after_a_failed_drain_is_sent() {
         n.run(10_000, usize::MAX);
         assert!(n.alive());
         assert!(
-            n.ends[A].pipe_info(pipe).is_none(),
+            n.ends[A].pipe_stats(pipe).is_none(),
             "carrier error {carrier_error}: {:?}",
-            n.ends[A].pipe_info(pipe)
+            n.ends[A].pipe_stats(pipe)
         );
     }
 }
@@ -1892,7 +2009,7 @@ fn custom_policy_fallbacks_are_counted() {
         "the fallback carries the data"
     );
     assert!(
-        n.ends[A].stats().scheduler_fallbacks > 0,
+        n.ends[A].diagnostics().scheduler_fallbacks > 0,
         "{:?}",
         n.ends[A].stats()
     );
@@ -2344,6 +2461,187 @@ fn graceful_removal_during_a_delayed_join_keeps_the_session() {
             per_tick: 21,
         },
         Op::Stop { side: A, sel: 0 },
+    ];
+    run_case(&setup, &ops);
+}
+
+/// A pipe back from an outage serves while its log still lists what was
+/// given to another pipe meanwhile. When that one failed, the log counted
+/// as carrying the data, which nothing sent again. Found by
+/// `numbered_cases` (3853, minimized).
+#[test]
+fn data_of_a_returned_pipe_is_sent_again() {
+    let setup = Setup {
+        resume: false,
+        policies: [Scheduler::SpreadRoundRobin, Scheduler::SpreadRateWeighted],
+        tight_windows: false,
+        suspect_floor: Duration::from_millis(50),
+        probation: Some(Duration::from_millis(200)),
+        spread_chunk: 4096,
+        max_pipes: 8,
+        dead_timeout: Some(Duration::from_secs(1)),
+        cap: 1 << 20,
+        rst: false,
+        seed: 16_472_304_000_804_402_795,
+    };
+    let add = |opts, cap, rst| Op::Add {
+        opts: Box::new(opts),
+        cap,
+        rst,
+    };
+    let ops = [
+        Op::Write {
+            side: A,
+            sel: 9,
+            len: 22_072,
+            chunk: true,
+        },
+        Op::Delay {
+            sel: 11,
+            which: 1,
+            ms: 177,
+        },
+        Op::Run {
+            ms: 233,
+            per_tick: 4975,
+        },
+        add(
+            po!(send_priority: Some(3), receive_priority: 0, receive_standby: false, weight: u64::MAX, suspect_floor: Some(Duration::from_millis(50)), fate_group: 1),
+            16_384,
+            false,
+        ),
+        Op::Step(17_291),
+        Op::Open {
+            side: B,
+            bidi: false,
+            len: 30_535,
+            commit: false,
+        },
+        Op::Open {
+            side: B,
+            bidi: true,
+            len: 16_478,
+            commit: true,
+        },
+        add(
+            po!(receive_priority: 0, send_standby: Some(true), receive_standby: true, weight: 1, suspect_floor: None),
+            65_536,
+            false,
+        ),
+        Op::Break {
+            sel: 244,
+            how: Break::Eof(0),
+        },
+        Op::Step(2591),
+        add(
+            po!(receive_priority: 0, send_standby: Some(true), receive_standby: true, weight: 0, dead_timeout: Some(Duration::from_secs(1))),
+            16_384,
+            true,
+        ),
+        Op::Run {
+            ms: 47,
+            per_tick: 1416,
+        },
+        Op::Delay {
+            sel: 160,
+            which: 2,
+            ms: 4,
+        },
+        Op::Remove {
+            side: A,
+            sel: 66,
+            graceful: false,
+        },
+        Op::Step(usize::MAX),
+        Op::Advance(978),
+    ];
+    run_case(&setup, &ops);
+}
+
+/// A pipe removed gracefully while it joins fails: draining, the Reply
+/// opened it again with the drain's deadline left behind, which was due for
+/// ever. Found by `numbered_cases` (8657, minimized).
+#[test]
+fn graceful_removal_of_a_joining_pipe_fails_it() {
+    let setup = Setup {
+        resume: true,
+        policies: [Scheduler::SpreadEta, Scheduler::Affinity],
+        tight_windows: true,
+        suspect_floor: Duration::from_millis(250),
+        probation: None,
+        spread_chunk: 16_384,
+        max_pipes: 4,
+        dead_timeout: None,
+        cap: 1 << 20,
+        rst: true,
+        seed: 10_830_983_106_772_251_108,
+    };
+    let add = |opts, cap, rst| Op::Add {
+        opts: Box::new(opts),
+        cap,
+        rst,
+    };
+    let ops = [
+        add(
+            po!(receive_priority: 1, receive_standby: false, weight: 1, suspect_floor: None),
+            16_384,
+            false,
+        ),
+        Op::Stall { sel: 137, which: 1 },
+        Op::Run {
+            ms: 567,
+            per_tick: 111_789,
+        },
+        Op::Break {
+            sel: 153,
+            how: Break::Eof(1),
+        },
+        add(
+            po!(receive_priority: 1, receive_standby: false, weight: 1, suspect_floor: None, probation: Some(Duration::from_millis(300))),
+            1 << 20,
+            false,
+        ),
+        add(
+            po!(receive_priority: 0, receive_standby: false, weight: u64::MAX, suspect_floor: None),
+            1 << 20,
+            true,
+        ),
+        Op::Remove {
+            side: A,
+            sel: 141,
+            graceful: true,
+        },
+        Op::Remove {
+            side: A,
+            sel: 150,
+            graceful: true,
+        },
+        Op::Break {
+            sel: 151,
+            how: Break::Eof(1),
+        },
+        Op::Remove {
+            side: A,
+            sel: 28,
+            graceful: false,
+        },
+        Op::Open {
+            side: A,
+            bidi: false,
+            len: 5594,
+            commit: false,
+        },
+        Op::Unstall(253),
+        Op::Open {
+            side: B,
+            bidi: false,
+            len: 17_254,
+            commit: true,
+        },
+        Op::Run {
+            ms: 110,
+            per_tick: 4302,
+        },
     ];
     run_case(&setup, &ops);
 }

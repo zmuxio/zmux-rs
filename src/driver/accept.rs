@@ -41,6 +41,7 @@ pub(crate) struct JoinCarrier {
     pub(crate) overhead: u16,
     pub(crate) max_record: Option<usize>,
     pub(crate) kind: Option<crate::CarrierKind>,
+    pub(crate) variant: Option<Arc<str>>,
     pub(crate) reports_failure: bool,
     /// What it wrote before the Hello was read.
     pub(crate) payment: crate::proto::session::CarrierPayment,
@@ -351,7 +352,7 @@ impl<D: Driver> JoinAccept<D> {
             overhead: c.overhead,
             received: self.hello.len(),
         });
-        let plan = session.join_plan(c.kind, "reply");
+        let plan = session.join_plan((c.kind, c.variant.clone()), "reply");
         if plan.delay.is_zero() {
             self.claim(&plan)
         } else {
@@ -685,7 +686,8 @@ pub(crate) struct JoinDial<D: Driver> {
     shared: Arc<Shared<D>>,
     id: PipeId,
     framing: Framing,
-    kind: Option<crate::CarrierKind>,
+    /// The carrier's kind and its variant.
+    carrier: (Option<crate::CarrierKind>, Option<Arc<str>>),
     overhead: u16,
     state: Dialing,
     outcome: Arc<super::attachment::PipeOutcome>,
@@ -699,7 +701,7 @@ impl<D: Driver> JoinDial<D> {
         shared: Arc<Shared<D>>,
         id: PipeId,
         framing: Framing,
-        kind: Option<crate::CarrierKind>,
+        carrier: (Option<crate::CarrierKind>, Option<Arc<str>>),
         overhead: u16,
     ) -> Self {
         let (work, outcome) = {
@@ -710,7 +712,7 @@ impl<D: Driver> JoinDial<D> {
             shared,
             id,
             framing,
-            kind,
+            carrier,
             overhead,
             state: Dialing::Prepare,
             outcome,
@@ -730,7 +732,7 @@ impl<D: Driver> JoinDial<D> {
         };
         match r {
             Ok(Some(message)) => {
-                let plan = self.shared.join_plan(self.kind, message);
+                let plan = self.shared.join_plan(self.carrier.clone(), message);
                 if plan.delay.is_zero() {
                     self.hello(&plan)
                 } else {
@@ -898,7 +900,7 @@ impl<D: Driver> JoinDial<D> {
                 if mode == RecordMode::Bound {
                     return self.confirm(consumed, &crate::shaping::UnitPlan::default());
                 }
-                let plan = self.shared.join_plan(self.kind, "confirm");
+                let plan = self.shared.join_plan(self.carrier.clone(), "confirm");
                 if plan.delay.is_zero() {
                     self.confirm(consumed, &plan)
                 } else {
@@ -1001,6 +1003,7 @@ mod tests {
                 overhead: 0,
                 max_record: None,
                 kind: None,
+                variant: None,
                 reports_failure: false,
                 payment: crate::proto::session::CarrierPayment::default(),
             },

@@ -81,7 +81,7 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
         "split" => {
             let address = addr.to_owned();
             let pipe = zmux_http::dial_http1_split_with(
-                move || {
+                move |_| {
                     let address = address.clone();
                     async move {
                         let conn = tls_conn(&address, b"http/1.1").await?;
@@ -146,7 +146,7 @@ async fn client(kind: &str, addr: &str, key: &[u8]) {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("REFUSED {e}"),
     }
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
 }
 
 async fn mp_server(addr: &str, tls: bool) {
@@ -308,7 +308,7 @@ async fn mp_client(kind: &str, addr: &str) {
         Ok(got) => println!("OK {got}"),
         Err(e) => println!("ERROR {e}"),
     }
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// Joins `io` in `mode`; `None` when a refused join holds joins back.
@@ -327,7 +327,7 @@ async fn join(
         Err(e) => return Some(Err(e.to_string())),
     };
 
-    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.snapshot().capacity, Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: vec![AttachmentSpec::new(
@@ -359,8 +359,7 @@ async fn join(
         .pipes
         .first()
         .and_then(|&id| session.pipe(id))
-        .and_then(|p| p.stats())
-        .and_then(|s| s.record_mode);
+        .and_then(|p| p.stats().record_mode);
     Some(Ok(mode_name(mode)))
 }
 
@@ -399,7 +398,7 @@ pub async fn echo_all(session: Session) {
             let _ = send.finish();
         }
         println!("SESSION {}", String::from_utf8_lossy(&data));
-        for s in session.observation().pipe_stats() {
+        for s in session.snapshot().pipes {
             if s.pipe != zmux::PipeId::new(0) {
                 println!("MODE {}", mode_name(s.record_mode));
             }

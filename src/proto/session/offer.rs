@@ -444,7 +444,15 @@ mod tests {
         assert_eq!(paid(&core, "other"), (0, wire - 100));
         core.shape_activate(0);
         assert_eq!(core.shaping_meters().wire_out, wire);
-        assert_eq!(core.pipe_info(P0).unwrap().bytes_sent, wire);
+        assert_eq!(
+            core.pipe_stats(P0)
+                .unwrap()
+                .send
+                .as_ref()
+                .unwrap()
+                .bytes_sent,
+            wire
+        );
 
         // Without those accounts, or without padding, there is no session.
         let mut none = padded(&Budget::new(Duration::ZERO));
@@ -510,7 +518,15 @@ mod tests {
         let now = Instant::now();
         let mut core = take_over_after(&mut offer, config, messages, now).unwrap();
         offer.transfer(&mut core);
-        assert_eq!(core.pipe_info(P0).unwrap().bytes_sent, wire);
+        assert_eq!(
+            core.pipe_stats(P0)
+                .unwrap()
+                .send
+                .as_ref()
+                .unwrap()
+                .bytes_sent,
+            wire
+        );
         assert_eq!(paid(&core, "handshake"), (40, 500));
         assert_eq!(paid(&core, "ongoing"), (0, 500));
         core.shape_activate(0);
@@ -587,7 +603,16 @@ mod tests {
         let mut server = take_over(&mut offer, config.clone(), now).unwrap();
         offer.transfer(&mut server);
         assert_eq!(server.local_parameters(), offered);
-        assert_eq!(server.pipe_info(P0).unwrap().bytes_sent, wire.len() as u64);
+        assert_eq!(
+            server
+                .pipe_stats(P0)
+                .unwrap()
+                .send
+                .as_ref()
+                .unwrap()
+                .bytes_sent,
+            wire.len() as u64
+        );
 
         let mut client = SessionCore::new(config, Role::Client, None, now).unwrap();
         client.attach_pipe(P0, Framing::ByteStream, now);

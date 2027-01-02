@@ -82,16 +82,22 @@ pub(super) trait OpenerAdmission: Send + Sync {
     /// the attempt's deadline has passed.
     fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission>;
     fn suppress(&self, reason: crate::control::ControllerBlock);
-    fn host_returned(&self);
     fn replied(&self, at: Instant);
 }
 
-pub(super) struct OpenerLifetime<'a>(pub(super) &'a dyn OpenerAdmission);
-
-impl Drop for OpenerLifetime<'_> {
-    fn drop(&mut self) {
-        self.0.host_returned();
-    }
+/// Runs a host's opener until it returns or, unless it goes on
+/// [until then](CarrierOpenerFor::until_return), nobody waits for its result.
+pub(super) async fn run_opener<T: Send>(
+    mut result: tokio::sync::oneshot::Sender<T>,
+    until_return: bool,
+    open: impl Future<Output = T> + Send,
+) {
+    let opened = tokio::select! {
+        biased;
+        opened = open => opened,
+        () = result.closed(), if !until_return => return,
+    };
+    let _ = result.send(opened);
 }
 
 /// One attachment in a member's intended layout.
@@ -148,7 +154,10 @@ pub struct ChangeRequest {
     pub policy_revision: u64,
     /// Capacity watermark from the observation used to plan the batch.
     pub observed: u64,
-    /// Time allowed to make the change. Zero uses the session Join timeout.
+    /// Time allowed to make the change, its openers included. Zero uses the
+    /// session Join timeout. A join ends
+    /// [`MAX_JOIN_TIMEOUT`](crate::MAX_JOIN_TIMEOUT) after it began even if
+    /// the change has longer.
     pub timeout: Duration,
     /// New members to prepare.
     pub add: Vec<MemberSpec>,
@@ -301,11 +310,20 @@ type OpenFuture<C> = Pin<Box<dyn Future<Output = OpenedCarriersFor<C>> + Send>>;
 type OpenFn<C> = dyn Fn(OpenRequest) -> OpenFuture<C> + Send + Sync;
 
 /// Opens the actual carriers and hands them to the session executor.
-pub struct CarrierOpenerFor<C>(Arc<OpenFn<C>>);
+///
+/// Its future is dropped once its attempt is no longer needed, and a
+/// candidate may be opened again while an earlier attempt still waits.
+pub struct CarrierOpenerFor<C> {
+    open: Arc<OpenFn<C>>,
+    until_return: bool,
+}
 
 impl<C> Clone for CarrierOpenerFor<C> {
     fn clone(&self) -> Self {
-        Self(self.0.clone())
+        Self {
+            open: self.open.clone(),
+            until_return: self.until_return,
+        }
     }
 }
 
@@ -317,10 +335,32 @@ impl<C: Send + 'static> CarrierOpenerFor<C> {
         Fut: Future<Output = O> + Send + 'static,
         O: Into<OpenedCarriersFor<C>> + 'static,
     {
-        Self(Arc::new(move |request| {
-            let result = open(request);
-            Box::pin(async move { result.await.into() })
-        }))
+        Self {
+            open: Arc::new(move |request| {
+                let result = open(request);
+                Box::pin(async move { result.await.into() })
+            }),
+            until_return: false,
+        }
+    }
+
+    /// Keeps the opener's future until it returns, for work that dropping it
+    /// does not stop, such as a dial on another thread: it counts against the
+    /// controller's limits until then, and what it returns late is closed.
+    #[must_use]
+    pub fn until_return(mut self) -> Self {
+        self.until_return = true;
+        self
+    }
+
+    /// Runs as long as one of the openers it wraps does.
+    pub(super) fn wrapping(mut self, until_return: bool) -> Self {
+        self.until_return = until_return;
+        self
+    }
+
+    pub(super) fn runs_until_return(&self) -> bool {
+        self.until_return
     }
 
     /// Opens a single attachment using a request-aware dial function.
@@ -349,8 +389,7 @@ impl<C: Send + 'static> CarrierOpenerFor<C> {
 
     /// Opens the requested carriers and transfers even partial results.
     pub async fn open(&self, request: OpenRequest) -> OpenedCarriersFor<C> {
-        let Self(open) = self;
-        open(request).await
+        (self.open)(request).await
     }
 }
 
@@ -569,8 +608,8 @@ pub enum ChangeError {
     NotNegotiated,
     /// The submitted policy or controller revision is stale.
     Stale,
-    /// A measurement used to authorize retirement expired or was withdrawn.
-    StaleDecision,
+    /// A measurement that a retirement relies on no longer stands.
+    StaleReference(Box<super::controller::StaleReference>),
     /// The absolute deadline has arrived.
     Deadline,
     /// Protocol or physical capacity is occupied, including a member that
@@ -614,6 +653,7 @@ impl std::error::Error for ChangeError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Closed(e) => Some(e),
+            Self::StaleReference(e) => Some(&**e),
             Self::Drain(e) | Self::Attempt { error: Some(e), .. } => Some(e),
             _ => None,
         }
@@ -706,7 +746,7 @@ impl Queued {
 
 /// The capacity a batch is admitted against.
 #[derive(Clone, Copy)]
-enum Room<'a> {
+pub(super) enum Room<'a> {
     /// New members within the steady target.
     Ordinary,
     /// A batch supplying a missing direction: the unretired cap alone.
@@ -727,7 +767,7 @@ impl<'a> Room<'a> {
     }
 }
 
-fn join_room<D: Driver>(
+pub(super) fn join_room<D: Driver>(
     state: &State<D>,
     snapshot: crate::CapacitySnapshot<()>,
     room: Room<'_>,
@@ -926,7 +966,7 @@ impl Batch {
                     .any(|pipe| {
                         state.core.pipe_health(pipe).is_none_or(|health| {
                             use crate::PipeHealthState::Ended;
-                            health.failure.is_some()
+                            state.core.pipe_failure(pipe).is_some()
                                 || health.send.state == Ended
                                 || health.receive.state == Ended
                         })
@@ -972,6 +1012,9 @@ fn check_request<D: Driver>(
 
 struct AttemptWork {
     spec: MemberSpec,
+    // Its own time: the alternatives of a recovery batch each have all of
+    // it, and the batch lasts as long as the last of them.
+    deadline: watch::Sender<Instant>,
     remaining: usize,
     stop: watch::Sender<bool>,
     id: Option<MemberId>,
@@ -1017,10 +1060,11 @@ impl ManagedAttempt {
 }
 
 impl AttemptWork {
-    fn new(spec: MemberSpec) -> Self {
+    fn new(spec: MemberSpec, deadline: Instant) -> Self {
         let remaining = spec.attachments.len();
         Self {
             spec,
+            deadline: watch::Sender::new(deadline),
             remaining,
             stop: watch::channel(false).0,
             id: None,
@@ -1057,6 +1101,15 @@ impl Submission {
         {
             work.ended = Some((reason, None, open_error));
         }
+    }
+
+    /// Whether the batch restores a missing direction.
+    pub(super) fn recovers<D: Driver>(self, state: &State<D>) -> bool {
+        state
+            .control
+            .as_ref()
+            .and_then(|pool| pool.changes.batches.get(&self.batch))
+            .is_some_and(|batch| batch.recovery)
     }
 
     /// The batch's and member's gates; with `at`, the deadline as well.
@@ -1240,12 +1293,7 @@ impl Submission {
             .pipes
             .iter()
             .copied()
-            .filter(|&pipe| {
-                !state
-                    .core
-                    .pipe_health(pipe)
-                    .is_some_and(|health| health.peer_attached)
-            })
+            .filter(|&pipe| !state.core.pipe_serves(pipe))
             .collect();
         if pipes.is_empty() && work.remaining == 0 {
             return;
@@ -1640,6 +1688,7 @@ impl<D: Driver> Session<D> {
     }
 
     /// Waits for a newer capacity observation without losing intervening commits.
+    #[cfg(feature = "blocking")]
     pub(super) async fn capacity_changed_op(&self, observed: u64) -> crate::CapacitySnapshot {
         let mut released = self.shared().lock().observe_carrier_release();
         tokio::select! {
@@ -1656,7 +1705,7 @@ impl<D: Driver> Session<D> {
     ) -> Result<CapacityChangeFor<D>, ChangeError> {
         let total = layout_size(&request)?;
         let start = self.command(|state| state.now());
-        let timeout = self.change_timeout(request.timeout)?;
+        let timeout = self.change_timeout(request.timeout);
         let deadline = crate::util::saturating_deadline(start, timeout);
         self.admit(
             request,
@@ -1669,14 +1718,11 @@ impl<D: Driver> Session<D> {
         .map(|(change, _)| change.expect("new change"))
     }
 
-    fn change_timeout(&self, timeout: Duration) -> Result<Duration, ChangeError> {
-        if timeout > crate::proto::session::MAX_JOIN_TIMEOUT {
-            return Err(ChangeError::Invalid);
-        }
+    fn change_timeout(&self, timeout: Duration) -> Duration {
         if timeout.is_zero() {
-            return Ok(self.shared().lock().core.config().join_wait());
+            return self.shared().lock().core.config().join_wait();
         }
-        Ok(timeout)
+        timeout
     }
 
     pub(super) fn queue_target_change(
@@ -1685,7 +1731,7 @@ impl<D: Driver> Session<D> {
         revision: Option<(u64, u64)>,
     ) -> Result<ChangeAdmissionFor<D>, ChangeError> {
         let total = layout_size(&request)?;
-        let timeout = self.change_timeout(request.timeout)?;
+        let timeout = self.change_timeout(request.timeout);
         let deadline = if revision.is_some() {
             None
         } else {
@@ -1771,8 +1817,8 @@ impl<D: Driver> Session<D> {
                     .and_then(|batches| batches.get(&id))
                     .filter(|batch| batch.recovery)
                     .ok_or(ChangeError::Cancelled)?;
-                batch.check(state, start)?;
-                Some((id, batch.next_slot, batch.deadline()))
+                batch.check_committable(state)?;
+                Some((id, batch.next_slot))
             } else {
                 None
             };
@@ -1785,9 +1831,7 @@ impl<D: Driver> Session<D> {
                 }
             }
             let requested_deadline = || crate::util::saturating_deadline(start, request.timeout);
-            let cutoff = if let Some((_, _, cutoff)) = continuation {
-                cutoff
-            } else if revision.is_some() && total != 0 {
+            let cutoff = if revision.is_some() && total != 0 {
                 super::deadline::earlier(deadline, state.core.attempt_grace_cutoff(start))
                     .map_or_else(requested_deadline, |at| at.min(requested_deadline()))
             } else {
@@ -1826,22 +1870,23 @@ impl<D: Driver> Session<D> {
                 }
             }
             changes.reserved += total;
-            let reserved = if let Some((id, slot, _)) = continuation {
+            let reserved = if let Some((id, slot)) = continuation {
                 let batch = changes
                     .batches
                     .get_mut(&id)
                     .expect("checked recovery batch");
                 batch.next_slot += 1;
-                batch.work.insert(
-                    slot,
-                    AttemptWork::new(request.add.pop().expect("one layout")),
-                );
+                if cutoff > batch.deadline() {
+                    batch.deadline.send_replace(cutoff);
+                }
+                let layout = request.add.pop().expect("one layout");
+                batch.work.insert(slot, AttemptWork::new(layout, cutoff));
                 (None, slot)
             } else {
                 let id = changes.next_sequence()?;
                 let work: BTreeMap<_, _> = std::mem::take(&mut request.add)
                     .into_iter()
-                    .map(AttemptWork::new)
+                    .map(|layout| AttemptWork::new(layout, cutoff))
                     .enumerate()
                     .collect();
                 let (deadline, expires) = watch::channel(cutoff);
@@ -2096,8 +2141,8 @@ impl<D: Driver> CapacityChangeFor<D> {
                 let state_member = state.core.allocate_member();
                 let changes = &mut state.control.as_mut().unwrap().changes;
                 let batch = changes.batches.get_mut(&self.id).unwrap();
-                let deadline = batch.deadline();
                 let work = batch.work.get_mut(&index).expect("checked work");
+                let deadline = *work.deadline.borrow();
                 work.id = Some(state_member);
                 work.need = need;
                 let spec = &work.spec;
@@ -2135,7 +2180,7 @@ impl<D: Driver> CapacityChangeFor<D> {
                     progress,
                     observe,
                     batch.finished.subscribe(),
-                    batch.deadline.subscribe(),
+                    work.deadline.subscribe(),
                     work.stop.subscribe(),
                 ))
             })?;
@@ -2438,11 +2483,7 @@ impl<D: Driver> Drop for CapacityChangeFor<D> {
 
 fn discard_additions<D: Driver>(state: &mut State<D>, pipes: &[PipeId], at: Instant) -> bool {
     for &pipe in pipes {
-        if state
-            .core
-            .pipe_health(pipe)
-            .is_some_and(|health| !health.peer_attached)
-        {
+        if state.core.pipe_health(pipe).is_some() && !state.core.pipe_serves(pipe) {
             let _ = state.core.remove_pipe(pipe, false, at);
         }
     }
@@ -2534,8 +2575,16 @@ pub(super) fn tighten_suspended_attempts<D: Driver>(state: &mut State<D>) {
     };
     if let Some(control) = &mut state.control {
         for batch in control.changes.batches.values_mut() {
-            if batch.revision.is_some() && !batch.work.is_empty() && cutoff < batch.deadline() {
-                batch.deadline.send_replace(cutoff);
+            if batch.revision.is_none() || batch.work.is_empty() {
+                continue;
+            }
+            let attempts = batch.work.values().map(|work| &work.deadline);
+            for deadline in attempts.chain([&batch.deadline]) {
+                deadline.send_if_modified(|end| {
+                    let tighter = cutoff < *end;
+                    *end = cutoff.min(*end);
+                    tighter
+                });
             }
         }
     }
@@ -2667,7 +2716,8 @@ async fn run_attempt<D: Driver>(
         return;
     };
     let clock = shared.lock().core.config().runtime.clock_domain.clone();
-    let reason = 'attempt: {
+    let supervised = supervise(admission.clone(), &shared, deadline_at.clone());
+    let attempt = async {
         // The attempt's deadline verdict: its own timer, judged after input
         // already read (a confirmation that arrived first wins).
         let mut expires = std::pin::pin!(async {
@@ -2682,6 +2732,7 @@ async fn run_attempt<D: Driver>(
         let batch_ended = batch_finished.clone();
         let host_progress = progress.clone();
         let (handoff, mut host) = tokio::sync::oneshot::channel();
+        let until_return = opener.runs_until_return();
         D::spawn_join(&shared, async move {
             let run = async move {
                 #[cfg(all(test, zmux_dev_checkout, feature = "test-hooks", feature = "tokio"))]
@@ -2694,7 +2745,6 @@ async fn run_attempt<D: Driver>(
                 let admission = admission
                     .as_ref()
                     .map(|start| start as &dyn OpenerAdmission);
-                let _host = admission.map(OpenerLifetime);
                 let (opener, reservation) = owner
                     .command(|state| {
                         request.deadline = *host_deadline.borrow();
@@ -2729,7 +2779,7 @@ async fn run_attempt<D: Driver>(
                 owner.command(|state| submission.opener_ended(state, ending.clone()));
                 Err(ending)
             };
-            let _ = handoff.send(run.await);
+            run_opener(handoff, until_return, run).await;
         });
         let open = tokio::select! {
             biased;
@@ -2740,11 +2790,11 @@ async fn run_attempt<D: Driver>(
             // verdict waited for input already read.
             () = expires.as_mut() => match host.try_recv() {
                 Ok(open) => Ok(open),
-                Err(_) => break 'attempt AttemptReason::Deadline,
+                Err(_) => return AttemptReason::Deadline,
             },
-            () = session_ended_wait(&shared) => break 'attempt AttemptReason::SessionClosed,
-            Ok(_) = cancelled.wait_for(|&stop| stop) => break 'attempt AttemptReason::Cancelled,
-            _ = batch_finished.wait_for(|&stop| stop) => break 'attempt AttemptReason::NoLongerNeeded,
+            () = session_ended_wait(&shared) => return AttemptReason::SessionClosed,
+            Ok(_) = cancelled.wait_for(|&stop| stop) => return AttemptReason::Cancelled,
+            _ = batch_finished.wait_for(|&stop| stop) => return AttemptReason::NoLongerNeeded,
         };
         #[cfg(all(test, feature = "blocking"))]
         {
@@ -2755,21 +2805,21 @@ async fn run_attempt<D: Driver>(
             Ok(Ok(handoff)) => handoff,
             Ok(Err((reason, failure))) => {
                 open_error = failure;
-                break 'attempt reason;
+                return reason;
             }
-            Err(_) => break 'attempt AttemptReason::HookFailed,
+            Err(_) => return AttemptReason::HookFailed,
         };
         for (carrier, spec) in carriers.into_iter().zip(layout) {
             tokio::select! {
                 biased;
-                () = expires.as_mut() => break 'attempt AttemptReason::Deadline,
-                () = session_ended_wait(&shared) => break 'attempt AttemptReason::SessionClosed,
-                Ok(_) = cancelled.wait_for(|&stop| stop) => break 'attempt AttemptReason::Cancelled,
-                _ = batch_finished.wait_for(|&stop| stop) => break 'attempt AttemptReason::NoLongerNeeded,
+                () = expires.as_mut() => return AttemptReason::Deadline,
+                () = session_ended_wait(&shared) => return AttemptReason::SessionClosed,
+                Ok(_) = cancelled.wait_for(|&stop| stop) => return AttemptReason::Cancelled,
+                _ = batch_finished.wait_for(|&stop| stop) => return AttemptReason::NoLongerNeeded,
                 () = D::resolve_join_exporter(&carrier) => {}
             }
             let Some(session) = weak.upgrade() else {
-                break 'attempt AttemptReason::SessionClosed;
+                return AttemptReason::SessionClosed;
             };
             let options = spec.join_options();
             let deadline = *deadline_at.borrow();
@@ -2788,7 +2838,7 @@ async fn run_attempt<D: Driver>(
                 Err(failure) => {
                     let reason = join_failure(&failure);
                     error = Some(failure);
-                    break 'attempt reason;
+                    return reason;
                 }
             }
         }
@@ -2809,6 +2859,11 @@ async fn run_attempt<D: Driver>(
                 reason
             }
         }
+    };
+    let reason = tokio::select! {
+        biased;
+        reason = attempt => reason,
+        () = supervised => AttemptReason::NoLongerNeeded,
     };
     let pending = shared.command(|state| {
         submission.settle(
@@ -2862,6 +2917,44 @@ async fn run_attempt<D: Driver>(
             let sample = sample.or(Some(1.0));
             submission.settle(state, reason, error, open_error, sample, state.now());
         });
+    }
+}
+
+/// Lets others have the attempt's key once its answer is overdue, and later
+/// its permits. Returns when the cache ends the attempt for another one.
+async fn supervise<D: Driver>(
+    admission: Option<super::cache::AttemptStart>,
+    shared: &Shared<D>,
+    deadline: watch::Receiver<Instant>,
+) {
+    let Some(start) = admission else {
+        return std::future::pending().await;
+    };
+    let overdue = async {
+        start.until_overdue::<D>(&mut deadline.clone()).await;
+        let sample = if start.paces() {
+            let sampler = start.clone();
+            let call = move || crate::Decision::Now(sampler.sample());
+            match D::join_callback(call).await {
+                Some(crate::Decision::Now(sample)) => sample,
+                // A failed sampler draws the full nominal wait.
+                _ => 1.0,
+            }
+        } else {
+            0.0
+        };
+        shared.command(|state| {
+            state.refresh_controller_demand();
+            let outage = state.outage_log();
+            start.overdue(state.now(), sample, outage.as_ref());
+        });
+        start.offer_permits::<D>(&deadline).await;
+        std::future::pending::<()>().await;
+    };
+    tokio::select! {
+        biased;
+        () = start.stopped() => {}
+        () = overdue => {}
     }
 }
 
@@ -3183,7 +3276,7 @@ use zmux::{AttachmentSpec, AttemptReason, CarrierOpener, ChangeRequest,
 
 async fn attach(session: &Session, second: PipeIo) -> Result<(), Box<dyn std::error::Error>> {
     let membership = session.membership();
-    let mut request = ChangeRequest::new(&membership.capacity(), Duration::from_secs(10));
+    let mut request = ChangeRequest::new(&session.snapshot().capacity, Duration::from_secs(10));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: vec![AttachmentSpec::new(

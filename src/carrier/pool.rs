@@ -13,11 +13,13 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use tokio::sync::oneshot;
 
 use crate::{LogLevel, Logger, PipeIo, PipeLiveness, VarInt};
 
-const MAINTENANCE: Duration = Duration::from_millis(100);
+const DEFAULT_RECHECK: Duration = Duration::from_millis(100);
+/// Keeps a policy from spinning.
 const MIN_RECHECK: Duration = Duration::from_millis(10);
 
 static NEXT_FATE_GROUP: AtomicU64 = AtomicU64::new(1);
@@ -41,6 +43,15 @@ impl Default for PoolLimits {
             lifetime_pipes: None,
             connection_age: None,
         }
+    }
+}
+
+impl PoolLimits {
+    fn room(self, active: usize, total: usize) -> usize {
+        let concurrent = self.concurrent_pipes.get() - active;
+        self.lifetime_pipes.map_or(concurrent, |limit| {
+            concurrent.min(limit.get().saturating_sub(total))
+        })
     }
 }
 
@@ -82,7 +93,8 @@ pub struct ConnectionDecision {
     pub dial_after: Duration,
     /// Connections to retire by fate group, whether or not count changes.
     pub retire_connections: Vec<NonZeroU64>,
-    /// Maximum delay before the next look. The effective minimum is 10 ms.
+    /// Time to the next look when nothing else causes one, 100 ms when unset.
+    /// A time below 10 ms is 10 ms.
     pub recheck: Option<Duration>,
     /// Liveness defaults for new leases.
     pub liveness: PipeLiveness,
@@ -90,9 +102,6 @@ pub struct ConnectionDecision {
 
 impl ConnectionDecision {
     fn validate(&self) -> io::Result<()> {
-        if self.recheck == Some(Duration::ZERO) {
-            return Err(io::Error::new(io::ErrorKind::InvalidInput, "zero recheck"));
-        }
         self.liveness.validate().map_err(io::Error::other)
     }
 }
@@ -103,6 +112,16 @@ pub type DecisionRejected = Box<dyn Fn(&io::Error) + Send + 'static>;
 type DialFuture<C> = Pin<Box<dyn Future<Output = io::Result<C>> + Send>>;
 type Open<C> = Box<dyn Fn() -> DialFuture<C> + Send + Sync>;
 type Close<C> = Box<dyn Fn(&C) + Send + Sync>;
+
+/// Terminal state of a physical connection shared by pooled pipes.
+pub trait PoolConnection: Send + Sync + 'static {
+    /// Whether the connection has ended. Must return promptly without blocking.
+    fn is_closed(&self) -> bool;
+
+    /// Completes when the connection ends or stops accepting new pipes.
+    /// Must also work when termination preceded the first poll.
+    fn unavailable(&self) -> impl Future<Output = ()> + Send;
+}
 
 /// A Tokio pool of physical carrier connections shared by independent sessions.
 ///
@@ -119,29 +138,29 @@ type Close<C> = Box<dyn Fn(&C) + Send + Sync>;
 /// pool lock and must return promptly. A retired connection supplies no further leases
 /// and closes after its last lease ends. Clones share one pool. Dropping the last pool
 /// handle shuts it down, and outstanding pipe leases can drain afterwards.
-pub struct CarrierPool<C: Send + Sync + 'static>(Arc<Owner<C>>);
+pub struct CarrierPool<C: PoolConnection>(Arc<Owner<C>>);
 
-impl<C: Send + Sync> Clone for CarrierPool<C> {
+impl<C: PoolConnection> Clone for CarrierPool<C> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
     }
 }
 
-impl<C: Send + Sync> fmt::Debug for CarrierPool<C> {
+impl<C: PoolConnection> fmt::Debug for CarrierPool<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CarrierPool").finish_non_exhaustive()
     }
 }
 
 /// One pipe's use of a pooled connection. Dropping the lease releases it.
-pub struct CarrierLease<C: Send + Sync + 'static> {
+pub struct CarrierLease<C: PoolConnection> {
     pool: Arc<Pool<C>>,
     connection: Arc<C>,
     fate_group: NonZeroU64,
     liveness: PipeLiveness,
 }
 
-impl<C: Send + Sync> fmt::Debug for CarrierLease<C> {
+impl<C: PoolConnection> fmt::Debug for CarrierLease<C> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CarrierLease")
             .field("fate_group", &self.fate_group)
@@ -149,7 +168,7 @@ impl<C: Send + Sync> fmt::Debug for CarrierLease<C> {
     }
 }
 
-impl<C: Send + Sync> CarrierLease<C> {
+impl<C: PoolConnection> CarrierLease<C> {
     /// The connection on which to open the pipe.
     #[must_use]
     pub fn connection(&self) -> &C {
@@ -183,31 +202,40 @@ impl<C: Send + Sync> CarrierLease<C> {
     }
 }
 
-impl<C: Send + Sync> Drop for CarrierLease<C> {
+impl<C: PoolConnection> Drop for CarrierLease<C> {
     fn drop(&mut self) {
         self.pool.release(self.fate_group);
     }
 }
 
-struct Owner<C: Send + Sync + 'static> {
+struct Owner<C: PoolConnection> {
     pool: Arc<Pool<C>>,
     dial: Open<C>,
 }
 
-impl<C: Send + Sync> Drop for Owner<C> {
+impl<C: PoolConnection> Drop for Owner<C> {
     fn drop(&mut self) {
         self.pool.shutdown();
     }
 }
 
-struct Pool<C> {
+struct Pool<C: PoolConnection> {
     state: Mutex<State<C>>,
     changed: Condvar,
     limits: PoolLimits,
     close: Close<C>,
 }
 
+struct Monitor(tokio::task::AbortHandle);
+
+impl Drop for Monitor {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
 struct Member<C> {
+    _monitor: Monitor,
     key: NonZeroU64,
     connection: Arc<C>,
     born: Instant,
@@ -217,19 +245,21 @@ struct Member<C> {
     retired: bool,
 }
 
-impl<C> Member<C> {
+impl<C: PoolConnection> Member<C> {
+    fn live(&self) -> bool {
+        !self.retired && !self.connection.is_closed()
+    }
+
     fn room(&self, limits: PoolLimits) -> usize {
-        if self.retired {
+        if !self.live() {
             return 0;
         }
-        let concurrent = limits.concurrent_pipes.get() - self.pipes;
-        limits.lifetime_pipes.map_or(concurrent, |limit| {
-            concurrent.min(limit.get().saturating_sub(self.total))
-        })
+        limits.room(self.pipes, self.total)
     }
 
     fn retire_if_expired(&mut self, limits: PoolLimits, now: Instant) {
-        self.retired |= limits.lifetime_pipes.is_some_and(|n| self.total >= n.get())
+        self.retired |= self.connection.is_closed()
+            || limits.lifetime_pipes.is_some_and(|n| self.total >= n.get())
             || limits
                 .connection_age
                 .is_some_and(|age| now.duration_since(self.born) >= age);
@@ -251,22 +281,25 @@ impl<C> Member<C> {
     }
 }
 
-struct Dial {
+type Waiter<C> = oneshot::Sender<io::Result<CarrierLease<C>>>;
+
+struct Dial<C: PoolConnection> {
     growth: bool,
-    stop: oneshot::Sender<()>,
+    work: Shared<BoxFuture<'static, ()>>,
+    waiters: BTreeMap<u64, Waiter<C>>,
 }
 
-struct State<C> {
+struct State<C: PoolConnection> {
     closed: bool,
     look: bool,
     decision: ConnectionDecision,
     members: Vec<Member<C>>,
-    dials: BTreeMap<u64, Dial>,
-    next_dial: u64,
+    dials: BTreeMap<u64, Dial<C>>,
+    next_request: u64,
     last_dial: Option<Instant>,
 }
 
-impl<C> State<C> {
+impl<C: PoolConnection> State<C> {
     fn new() -> Self {
         Self {
             closed: false,
@@ -274,7 +307,7 @@ impl<C> State<C> {
             decision: ConnectionDecision::default(),
             members: Vec::new(),
             dials: BTreeMap::new(),
-            next_dial: 0,
+            next_request: 0,
             last_dial: None,
         }
     }
@@ -288,6 +321,7 @@ impl<C> State<C> {
             members: self
                 .members
                 .iter()
+                .filter(|member| !member.connection.is_closed())
                 .map(|member| member.view(now, limits))
                 .collect(),
             since_last_dial: self.last_dial.map(|at| now.duration_since(at)),
@@ -297,7 +331,7 @@ impl<C> State<C> {
 
     fn grow(&self, now: Instant) -> bool {
         self.decision.count.is_some_and(|count| {
-            self.members.iter().filter(|member| !member.retired).count() + self.growth_dials()
+            self.members.iter().filter(|member| member.live()).count() + self.dials.len()
                 < count.get()
                 && self
                     .last_dial
@@ -312,6 +346,13 @@ impl<C> State<C> {
         self.collect_closed()
     }
 
+    /// When the next connection reaches its age.
+    fn next_expiry(&self, limits: PoolLimits) -> Option<Instant> {
+        let age = limits.connection_age?;
+        let members = self.members.iter().filter(|member| !member.retired);
+        members.filter_map(|m| m.born.checked_add(age)).min()
+    }
+
     fn collect_closed(&mut self) -> Vec<Arc<C>> {
         self.members
             .extract_if(.., |member| member.retired && member.pipes == 0)
@@ -324,16 +365,20 @@ impl<C> State<C> {
         answer: ConnectionDecision,
         now: Instant,
         limits: PoolLimits,
-    ) -> (Vec<Dial>, Vec<Arc<C>>) {
+    ) -> (Vec<Dial<C>>, Vec<Arc<C>>) {
+        self.decision = answer;
+        self.trim(now, limits)
+    }
+
+    fn trim(&mut self, now: Instant, limits: PoolLimits) -> (Vec<Dial<C>>, Vec<Arc<C>>) {
         let plan = ShrinkPlan::new(
             self.members
                 .iter()
-                .filter(|member| !member.retired)
+                .filter(|member| member.live())
                 .map(|member| member.view(now, limits)),
             &self.dials,
-            &answer,
+            &self.decision,
         );
-        self.decision = answer;
         let cancelled = plan
             .cancel
             .into_iter()
@@ -363,9 +408,9 @@ struct ShrinkPlan {
 }
 
 impl ShrinkPlan {
-    fn new(
+    fn new<C: PoolConnection>(
         members: impl IntoIterator<Item = ConnectionMember>,
-        dials: &BTreeMap<u64, Dial>,
+        dials: &BTreeMap<u64, Dial<C>>,
         answer: &ConnectionDecision,
     ) -> Self {
         let mut plan = Self::default();
@@ -408,21 +453,31 @@ impl ShrinkPlan {
     }
 }
 
-struct DialTicket<'a, C: Send + Sync> {
+struct DialTicket<'a, C: PoolConnection> {
     pool: &'a Pool<C>,
     id: u64,
+    request: u64,
 }
 
-impl<C: Send + Sync> Drop for DialTicket<'_, C> {
+impl<C: PoolConnection> Drop for DialTicket<'_, C> {
     fn drop(&mut self) {
         let mut state = self.pool.lock();
-        if state.dials.remove(&self.id).is_some() {
+        let Some(dial) = state.dials.get_mut(&self.id) else {
+            return;
+        };
+        let waiter = dial.waiters.remove(&self.request);
+        let cancelled = if dial.waiters.is_empty() {
             self.pool.changed(&mut state);
-        }
+            state.dials.remove(&self.id)
+        } else {
+            None
+        };
+        drop(state);
+        drop((waiter, cancelled));
     }
 }
 
-impl<C: Send + Sync> Pool<C> {
+impl<C: PoolConnection> Pool<C> {
     fn lock(&self) -> MutexGuard<'_, State<C>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -544,9 +599,7 @@ impl<C: Send + Sync> Pool<C> {
                     Ok(answer) => (answer, None),
                     Err(error) => (ConnectionDecision::default(), Some(error)),
                 };
-            delay = answer
-                .recheck
-                .map_or(MAINTENANCE, |delay| delay.clamp(MIN_RECHECK, MAINTENANCE));
+            delay = answer.recheck.unwrap_or(DEFAULT_RECHECK);
             let (cancelled, closing) = {
                 let mut state = self.lock();
                 if state.closed {
@@ -556,11 +609,13 @@ impl<C: Send + Sync> Pool<C> {
                 let mut expired = state.expire(self.limits, now);
                 let (cancelled, retired) = state.apply(answer, now, self.limits);
                 expired.extend(retired);
+                if let Some(expiry) = state.next_expiry(self.limits) {
+                    delay = delay.min(expiry.saturating_duration_since(now));
+                }
+                delay = delay.max(MIN_RECHECK);
                 (cancelled, expired)
             };
-            for dial in cancelled {
-                let _ = dial.stop.send(());
-            }
+            drop(cancelled);
             self.close_all(closing);
             if let Some(error) = failure {
                 let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -595,7 +650,7 @@ fn closed() -> io::Error {
     io::Error::new(io::ErrorKind::BrokenPipe, "carrier pool closed")
 }
 
-impl<C: Send + Sync> CarrierPool<C> {
+impl<C: PoolConnection> CarrierPool<C> {
     /// Creates a demand-driven pool with the supplied transport dial and close.
     pub fn new<F, Fut>(
         limits: PoolLimits,
@@ -665,8 +720,10 @@ impl<C: Send + Sync> CarrierPool<C> {
         self.0.pool.shutdown();
     }
 
-    /// Takes a lease. A growth dial cancelled by shrinking falls back to
-    /// existing room or an on-demand dial. A demand dial survives shrinking.
+    /// Takes a lease. Concurrent requests share a demand dial up to the
+    /// connection's limits. Dropping the last request cancels the dial.
+    /// Shrinking cancels only growth dials, whose callers can fall back
+    /// to existing room or an on-demand dial.
     ///
     /// # Errors
     /// Returns a dial error when no connection can serve the request, or
@@ -675,7 +732,7 @@ impl<C: Send + Sync> CarrierPool<C> {
         let pool = &self.0.pool;
         let mut growth_allowed = true;
         loop {
-            let (ticket, stop, expired) = {
+            let (_ticket, work, mut answer, expired) = {
                 let mut state = pool.lock();
                 if state.closed {
                     return Err(closed());
@@ -683,86 +740,145 @@ impl<C: Send + Sync> CarrierPool<C> {
                 let now = Instant::now();
                 let expired = state.expire(pool.limits, now);
                 let room = pool.room(&state);
+                let grow = growth_allowed && state.grow(now);
                 if let Some(index) = room
-                    && !(growth_allowed && state.grow(now))
+                    && !grow
                 {
                     let lease = pool.lease(&mut state, index, now);
                     drop(state);
                     pool.close_all(expired);
-                    return Ok(lease);
-                }
-                let id = state.next_dial;
-                state.next_dial += 1;
-                state.last_dial = Some(now);
-                let (send, stop) = oneshot::channel();
-                state.dials.insert(
-                    id,
-                    Dial {
-                        stop: send,
-                        growth: room.is_some(),
-                    },
-                );
-                (DialTicket { pool, id }, stop, expired)
-            };
-            pool.close_all(expired);
-
-            let opened = tokio::select! {
-                biased;
-                _ = stop => {
-                    if pool.lock().closed {
-                        return Err(closed());
+                    if !lease.connection().is_closed() {
+                        return Ok(lease);
                     }
-                    growth_allowed = false;
                     continue;
                 }
-                conn = (self.0.dial)() => conn,
+                let request = state.next_request;
+                state.next_request += 1;
+                let capacity = pool.limits.room(0, 0);
+                let id = if !grow
+                    && let Some((&id, _)) = state
+                        .dials
+                        .iter()
+                        .find(|(_, dial)| dial.waiters.len() < capacity)
+                {
+                    id
+                } else {
+                    state.last_dial = Some(now);
+                    pool.changed(&mut state);
+                    request
+                };
+                let dial = state.dials.entry(id).or_insert_with(|| {
+                    let owner = Arc::downgrade(&self.0);
+                    // Each waiter drives the same future, without a detached task.
+                    let work = async move {
+                        let Some(owner) = owner.upgrade() else { return };
+                        let opened = (owner.dial)().await;
+                        owner.pool.complete(id, opened);
+                    }
+                    .boxed()
+                    .shared();
+                    Dial {
+                        growth: room.is_some(),
+                        work,
+                        waiters: BTreeMap::new(),
+                    }
+                });
+                let (send, answer) = oneshot::channel();
+                dial.waiters.insert(request, send);
+                (
+                    DialTicket { pool, id, request },
+                    dial.work.clone(),
+                    answer,
+                    expired,
+                )
             };
-            let mut state = pool.lock();
-            let current = state.dials.remove(&ticket.id).is_some();
-            pool.changed(&mut state);
-            // Release the guard before the ticket or any connection is dropped.
-            if !current {
-                let stopped = state.closed;
-                drop(state);
-                if let Ok(connection) = opened {
-                    (pool.close)(&connection);
-                }
-                if stopped {
-                    return Err(closed());
-                }
-                growth_allowed = false;
-                continue;
-            }
-
-            let now = Instant::now();
-            let expired = state.expire(pool.limits, now);
-            let answer = match opened {
-                Ok(connection) => {
-                    let Some(key) = next_fate_group() else {
-                        drop(state);
-                        pool.close_all(expired);
-                        (pool.close)(&connection);
-                        return Err(io::Error::other("carrier fate groups exhausted"));
-                    };
-                    state.members.push(Member {
-                        key,
-                        connection: Arc::new(connection),
-                        born: now,
-                        idle_since: now,
-                        pipes: 0,
-                        total: 0,
-                        retired: false,
-                    });
-                    let index = state.members.len() - 1;
-                    Ok(pool.lease(&mut state, index, now))
-                }
-                Err(error) => pool
-                    .room(&state)
-                    .map_or(Err(error), |index| Ok(pool.lease(&mut state, index, now))),
-            };
-            drop(state);
             pool.close_all(expired);
-            return answer;
+            let result = tokio::select! {
+                biased;
+                result = &mut answer => result,
+                () = work => answer.await,
+            };
+            if let Ok(result) = result {
+                let lease = result?;
+                if lease.connection().is_closed() {
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                return Ok(lease);
+            }
+            // Shrink cancelled a growth dial, or shutdown closed the pool.
+            growth_allowed = false;
+        }
+    }
+}
+
+impl<C: PoolConnection> Pool<C> {
+    fn complete(self: &Arc<Self>, id: u64, opened: io::Result<C>) {
+        let mut state = self.lock();
+        let Some(dial) = state.dials.remove(&id) else {
+            drop(state);
+            if let Ok(connection) = opened {
+                (self.close)(&connection);
+            }
+            return;
+        };
+        let now = Instant::now();
+        let mut closing = state.expire(self.limits, now);
+        self.changed(&mut state);
+        let opened = opened
+            .and_then(|connection| {
+                let connection = Arc::new(connection);
+                if connection.is_closed() {
+                    closing.push(connection);
+                    return Err(io::ErrorKind::NotConnected.into());
+                }
+                let Some(key) = next_fate_group() else {
+                    closing.push(connection);
+                    return Err(io::Error::other("carrier fate groups exhausted"));
+                };
+                let pool = Arc::downgrade(self);
+                let watched = connection.clone();
+                let monitor = tokio::spawn(async move {
+                    watched.unavailable().await;
+                    if let Some(pool) = pool.upgrade() {
+                        pool.retire(key);
+                    }
+                });
+                state.members.push(Member {
+                    _monitor: Monitor(monitor.abort_handle()),
+                    key,
+                    connection,
+                    born: now,
+                    idle_since: now,
+                    pipes: 0,
+                    total: 0,
+                    retired: false,
+                });
+                Ok(state.members.len() - 1)
+            })
+            .map_err(Arc::new);
+        // Commit the reservations together. Delivery can wake or release a lease.
+        let mut results = Vec::with_capacity(dial.waiters.len());
+        for waiter in dial.waiters.into_values() {
+            let result = match &opened {
+                Ok(index) => Ok(self.lease(&mut state, *index, now)),
+                Err(error) => match self.room(&state) {
+                    Some(index) => Ok(self.lease(&mut state, index, now)),
+                    None => Err(io::Error::new(error.kind(), error.clone())),
+                },
+            };
+            results.push((waiter, result));
+        }
+        let mut cancelled = Vec::new();
+        if opened.is_ok() && state.decision.count.is_some() {
+            let (excess, retired) = state.trim(now, self.limits);
+            cancelled = excess;
+            closing.extend(retired);
+        }
+        drop(state);
+        drop(cancelled);
+        self.close_all(closing);
+        for (waiter, result) in results {
+            let _ = waiter.send(result);
         }
     }
 }

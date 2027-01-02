@@ -158,7 +158,7 @@ async fn a_join_without_a_reply_writer_releases_its_carrier() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(server.observation().pipe_stats().len(), 1);
+    assert_eq!(server.snapshot().pipes.len(), 1);
 }
 
 /// A relay that passes the Hello and the Reply and keeps the Confirm back: `far` stays
@@ -225,7 +225,7 @@ async fn acceptor_join_deadline_expires_while_confirm_is_held() {
         replied.notified().await;
         clock.advance(wait);
         assert_eq!(handled.await.unwrap(), Err(HandleError::TimedOut));
-        assert_eq!(server.observation().pipe_stats().len(), 1);
+        assert_eq!(server.snapshot().pipes.len(), 1);
         assert_eq!(listener.stats().timed_out, 1);
     })
     .await
@@ -253,7 +253,7 @@ async fn an_unconfirmed_carrier_ends_with_session_and_listener() {
             .await
             .unwrap();
         if session_ends {
-            server.close(zmux::VarInt::ZERO, b"").await;
+            let _ = server.close(zmux::VarInt::ZERO, b"").await;
         } else {
             listener.close();
         }
@@ -276,7 +276,7 @@ async fn an_evicted_unconfirmed_carrier_counts_as_refused() {
     let (a, b) = duplex(1 << 20);
     let limits = ListenerConfig::default();
     let mut cfg = config();
-    cfg.multipath.pending_peer_joins = std::num::NonZeroUsize::MIN;
+    cfg.multipath.pending_peer_joins = Some(std::num::NonZeroUsize::MIN);
     let listener = Listener::new(cfg, limits).expect("valid listener configuration");
     let l = listener.clone();
     tokio::spawn(async move {
@@ -421,7 +421,7 @@ async fn no_pipe_starts_after_its_end_during_the_confirm() {
         if abort {
             pipe.abort().unwrap();
         } else {
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
         gate.release();
         assert!(
@@ -527,22 +527,13 @@ async fn authenticated_refusal_returns_before_reply_flush() {
     let before = tokio::time::Instant::now();
     assert_eq!(setup.await.unwrap(), Err(HandleError::Refused));
     assert_eq!(tokio::time::Instant::now(), before);
-    let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
-    assert!(observer.adapter().enter(peer, None).is_none());
-    let mut limits = observer.limits();
-    limits.max_pending = Some(4);
-    limits.max_pending_per_source = 2;
-    observer.set_limits(limits).unwrap();
-    let source = (std::net::Ipv4Addr::UNSPECIFIED, 0).into();
-    let _second = observer.adapter().enter(source, None).unwrap();
-    assert!(observer.adapter().enter(source, None).is_none());
-    assert!(observer.adapter().enter(peer, None).is_some());
+    assert_eq!(zmux::__private::test_hooks::listener_slots(&observer), 1);
     release.send(()).unwrap();
     assert!(matches!(
         refused.wait_joined().await,
         Err(zmux::PipeError::Failed(zmux::PipeFailure::JoinRefused))
     ));
-    assert!(observer.adapter().enter(source, None).is_some());
+    assert_eq!(zmux::__private::test_hooks::listener_slots(&observer), 0);
 }
 
 /// A carrier whose shutdown never completes; it says when it is first asked to.
@@ -604,7 +595,7 @@ async fn one_way_join_returns_with_unused_shutdown_pending() {
         .await
         .expect("the handler reached the end of the unused half")
         .unwrap();
-    let stats = server.observation().pipe_stats();
+    let stats = server.snapshot().pipes;
     assert_eq!(stats.len(), 2, "the join attached its pipe");
     assert!(stats.iter().all(|p| p.failure.is_none()));
     let before = tokio::time::Instant::now();
@@ -617,13 +608,7 @@ async fn one_way_join_returns_with_unused_shutdown_pending() {
     tokio::time::advance(zmux::adapter::DRAIN_LIMIT).await;
     assert!(released.await.is_err());
     assert_eq!(before.elapsed(), zmux::adapter::DRAIN_LIMIT);
-    assert!(
-        server
-            .observation()
-            .pipe_stats()
-            .iter()
-            .all(|p| p.failure.is_none())
-    );
+    assert!(server.snapshot().pipes.iter().all(|p| p.failure.is_none()));
     listener.close();
 }
 
@@ -801,7 +786,7 @@ async fn an_expired_join_cannot_be_revived_by_a_late_confirm() {
         gate.release();
         assert!(handler.await.unwrap().is_err());
         check_timeout(pipe.wait_attached().await);
-        assert_eq!(server.observation().pipe_stats().len(), 1);
+        assert_eq!(server.snapshot().pipes.len(), 1);
     }
 }
 
@@ -833,7 +818,7 @@ async fn cancellation_after_handoff_delivers_the_sessions_close() {
     let server = listener.accept().await.unwrap();
     client.observation().ping().await.unwrap();
     let code = zmux::VarInt::from_u32(23);
-    server.close(code, b"handed off").await;
+    let _ = server.close(code, b"handed off").await;
     assert!(
         matches!(client.closing().await, zmux::SessionError::ApplicationClosed {remote:true, code:c, reason,..} if c==code && reason.as_ref()==b"handed off")
     );
@@ -1013,7 +998,7 @@ async fn g4_cancelled_join_settles_only_a_submitted_adapters_late_prefix() {
             };
             assert_eq!(budgets::consumed(&stats, "handshake"), proved);
             assert!(stats.baseline_bytes - before.baseline_bytes >= accepted - proved);
-            assert_eq!(server.observation().pipe_stats().len(), 1);
+            assert_eq!(server.snapshot().pipes.len(), 1);
         }
     })
     .await

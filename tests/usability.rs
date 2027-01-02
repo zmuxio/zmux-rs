@@ -236,7 +236,7 @@ async fn a_suspension_without_a_redial_source_is_reported() {
             .filter(|(l, m)| *l == LogLevel::Warn && m.contains("redial"))
             .count();
         assert_eq!(warns, usize::from(!hooked));
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
         if let Some(control) = controller {
             control.done().await;
         }

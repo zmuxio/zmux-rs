@@ -210,13 +210,13 @@ fn prefetched_lane_records_attach_and_replay_their_suffix() {
                 watchdog(3, "lane reader resumed after its suffix", processed)
                     .await
                     .unwrap();
-                let stats = pipe.stats().unwrap();
-                let lane = stats
-                    .lanes
+                let lanes = pipe.lanes();
+                let lane = lanes
+                    .receive
                     .iter()
                     .find(|l| l.lane.get() == u64::from(number))
                     .unwrap();
-                assert_eq!(lane.position_received, Some(record.len() as u64));
+                assert_eq!(lane.bytes_received, record.len() as u64);
             }
         }
         // A fresh lane can retire before its second record without
@@ -384,7 +384,7 @@ fn pipe_closed_waits_for_lane_worker_exit() {
         // the sender alive: dropping an unfinished stream resets its queue
         // even if write_all already accepted the entire burst.
         send.write_all(b"lane zero").await.unwrap();
-        watchdog(5, "lane zero acknowledged", pipe.wait_first_rtt())
+        watchdog(5, "lane zero acknowledged", pipe.ping())
             .await
             .unwrap();
         let writer = tokio::spawn(async move {

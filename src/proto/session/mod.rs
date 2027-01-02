@@ -68,12 +68,14 @@ mod estimator;
 pub(crate) use estimator::INITIAL_RTT;
 mod event;
 mod filter;
-pub use estimator::{RATE_ROUNDS, RATE_WINDOW};
+pub use estimator::RATE_WINDOW;
 pub use filter::MIN_RTT_WINDOW;
+pub use rate::RATE_ROUNDS;
 mod health;
 mod input;
 mod lanes;
 mod limiter;
+mod measure;
 mod memory;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 mod offer;
@@ -89,8 +91,13 @@ mod output;
 mod pacing;
 mod packet_send;
 mod path;
+mod path_change;
+mod path_state;
 pub use hold::HoldSource;
-use path::{ack, binding, epoch, hold, join, ledger, mpath, opp, redundancy, resume, sched, tier};
+use path::{
+    ack, binding, epoch, hold, join, ledger, mpath, opp, outage, redundancy, resume, route, sched,
+    tier, trial,
+};
 pub use tier::PipeUpdate;
 mod accounts;
 pub(crate) mod peer_quality;
@@ -105,6 +112,8 @@ mod policy;
 mod preamble;
 mod quality;
 mod ranges;
+mod rate;
+mod reading;
 mod reasm;
 mod recv_buf;
 mod recv_store;
@@ -122,9 +131,13 @@ pub mod shape_accounts;
 mod shape_accounts;
 mod shape_gate;
 pub mod shaping;
+#[cfg(all(test, zmux_dev_checkout))]
+mod shaping_fixture;
 mod share;
+mod snapshot;
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) mod splice_handoff;
+mod stats;
 mod stream;
 mod streams;
 mod tp;
@@ -180,11 +193,11 @@ pub use config::{
 };
 pub use config::{
     Cap, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES, DEFAULT_DATAGRAM_STREAM_BYTES,
-    DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
-    DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
-    DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
-    DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramConfig,
-    DeadTimeout, EarlyData, HooksConfig, Inherit, JoinSecret, Liveness, LogFn, LogLevel, Logger,
+    DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD,
+    DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF, DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MAX_PREAMBLE,
+    DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY, DEFAULT_PROBE_JITTER,
+    DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramConfig, DeadTimeout, EarlyData,
+    HooksConfig, Inherit, JoinSecret, Liveness, LogFn, LogLevel, Logger, MAX_PREAMBLE,
     MAX_STREAM_CREDIT, MultipathConfig, PipeAuth, Redial, RedialAttempt, RedialCause,
     RedialOutcome, RedialResult, Redundancy, RuntimeConfig, STREAM_WINDOW_FLOOR, SchedulingConfig,
     SecurityConfig, ShapingConfig, TimeoutsConfig, UniCredit, WindowIncrease, WindowsConfig,
@@ -193,8 +206,7 @@ pub(crate) use config::{Period, STAGED_UNI_STREAMS};
 pub(crate) use datagram::PacketRepresentation;
 pub use datagram::{
     DatagramCarrier, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats, DatagramDrop,
-    DatagramDrops, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions, DatagramStats,
-    SendPolicy,
+    DatagramDrops, DatagramPath, DatagramReplicaDegradation, DatagramSendOptions, SendPolicy,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use datagram::{PacketSettings, ResolvedDatagramOptions};
@@ -210,10 +222,7 @@ pub(crate) use datagram::{datagram_replica_credit, datagram_send_state};
     not(loom)
 ))]
 pub(crate) use datagram_feedback::deliver_datagram_ack;
-pub use datagram_feedback::{
-    DatagramArrivals, DatagramEvidenceSource, DatagramFeedback, DatagramLossSample,
-    DatagramLossSourceExpired,
-};
+pub use datagram_feedback::{DatagramLossSample, DatagramLossSourceExpired};
 pub use early::EarlyDataState;
 pub use epoch::{
     DEFAULT_EPOCH_JOINS, DEFAULT_EPOCH_PERIOD, EPOCH_RETENTION, EpochPolicy, MAX_JOIN_TIMEOUT,
@@ -221,14 +230,13 @@ pub use epoch::{
 pub use error::PacketError;
 pub(crate) use error::io_cause;
 pub use error::{
-    CarrierError, DatagramError, InvalidConfig, JoinMissing, OpenError, PipeError, PipeFailure,
-    SessionError, StreamError,
+    CarrierError, DatagramError, DrainError, InvalidConfig, JoinMissing, OpenError, PipeError,
+    PipeFailure, SessionError, StreamError,
 };
 pub use event::CoreEvent;
 pub use health::{
-    CarrierFailureEvent, CarrierFailureReport, DirectionEvidence, DirectionExclusion,
-    DirectionHealth, PipeHealth, PipeHealthChange, PipeHealthReason, PipeHealthState,
-    PipeProofKind, StabilityPolicy,
+    CarrierFailureEvent, CarrierFailureReport, DirectionExclusion, DirectionHealth, PipeHealth,
+    PipeHealthChange, PipeHealthReason, PipeHealthState, PipeProofKind, StabilityPolicy,
 };
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub(crate) use join::ReplyVerifier;
@@ -237,25 +245,34 @@ pub use join::{
     PeerCarrier, PeerJoin,
 };
 pub use lanes::LaneAccept;
-pub(crate) use mpath::CapacityObserver;
+pub(crate) use mpath::{AckDelivery, CapacityObserver, CounterSample, DeliveryLoad};
 pub use mpath::{
-    AckDelivery, CarrierConnId, CarrierCounts, CarrierLoss, CarrierLossUnit, CarrierSample,
-    CarrierSource, DeliveryLoad, LaneStats, Multipath, PipeDirection, PipeFinal, PipeLiveness,
-    PipeOptions, PipeStats, PipeWrite, RttSource,
+    CarrierConnId, CarrierRoute, CarrierSource, Multipath, PipeDirection, PipeFinal, PipeLiveness,
+    PipeOptions, PipeWrite,
 };
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use mpath::{CarrierLoss, PipeLast};
 #[cfg(all(feature = "tokio", not(loom)))]
 pub(crate) use packet_send::{CapsuleOutcome, PacketSendCounts, PacketSendError, PacketSent};
-pub use peer_quality::{
-    PeerDelivery, PeerPhysicalLoss, PeerQualityStats, QualityObservation, QualitySource,
-    ReceiveQuality, ReceiveQueueDelay,
-};
-pub use pipes::{DirectionState, InboundState, OutboundState, PipeHalf, PrioritySource};
+pub use pipes::{DirectionState, InboundState, OutboundState, PipeHalf};
 pub use policy::{FrameInfo, Pick, PickAnswer, PickRequest, PipeSnapshot, Scheduler};
 pub use preamble::Preamble;
 pub use quality::{CapacityFloor, QualityBand};
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use reading::{EvidenceBinding, after, flow_life};
+pub use reading::{QualityReference, Reading};
 pub(crate) use recv_buf::Backing;
 pub(crate) use recv_buf::Segment;
 pub(crate) use rtt::WRITE_CALL_MIN;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub(crate) use snapshot::PipeLinks;
+pub use stats::{
+    CapsuleDetails, CarrierCounters, CarrierSample, DatagramDetails, DatagramFeedback, JoinDetails,
+    LaneState, Loss, LossUnit, PeerRequest, PipeDiagnostics, PipeLanes, PipeReceive, PipeRtt,
+    PipeSend, PipeShapingStats, PipeStats, ReceiveLane, RttSource, SendLane, SendLimit,
+    SessionDatagrams, SessionDiagnostics, SessionPipes, SessionReceive, SessionSend, SessionStats,
+    SessionStreams, SettingSource, StreamReceive, StreamSend, StreamStats,
+};
 pub use stream::StreamKey;
 pub(crate) use transmit::DEFAULT_BATCH;
 pub use transmit::{Piece, PieceCursor, TransmitBuf};
@@ -272,6 +289,17 @@ pub(crate) enum JoinDeadline {
 }
 
 impl JoinDeadline {
+    /// This deadline, no later than the longest a join that begins at `now`
+    /// may take.
+    pub(crate) fn within_join(self, now: Instant) -> Self {
+        let latest = crate::util::saturating_deadline(now, MAX_JOIN_TIMEOUT);
+        if self.at() > latest {
+            Self::Protocol(latest)
+        } else {
+            self
+        }
+    }
+
     pub(crate) fn at(self) -> Instant {
         match self {
             Self::Protocol(t) => t,
@@ -463,182 +491,6 @@ pub enum DrainOutcome {
     Unknown,
 }
 
-/// Session statistics: transport bytes and other counts, a snapshot taken under
-/// the core lock. `bytes_sent` and
-/// `bytes_received` count every byte of the records passed to or received
-/// from the carriers (Size fields, frames of every kind, copies and
-/// acknowledgements), and nothing a carrier adds. The application bytes
-/// are the session's [`Meter`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct SessionStats {
-    /// Effective local carrier quota, including the resolved automatic limit.
-    pub local_carrier_limit: usize,
-    /// Local drain result.
-    pub drain_outcome: DrainOutcome,
-    /// Memory commitment and payload at the same session cut.
-    pub memory: crate::SessionMemory,
-    /// Cover requests committed.
-    pub injection_accepted_requests: u64,
-    /// Optional record boundaries admitted by shaping.
-    pub record_splits: u64,
-    /// Optional boundaries refused by the ongoing overhead allowance.
-    pub record_split_rejected_overhead_limit: u64,
-    /// Cover requests refused for one of the five counted reasons.
-    pub injection_rejected_requests: u64,
-    /// Volume targets met by proved output without a cover submission.
-    pub injection_target_met_requests: u64,
-    /// Cover requests refused because cover was disabled.
-    pub injection_rejected_disabled: u64,
-    /// Cover requests refused because of the rate limit.
-    pub injection_rejected_rate_limit: u64,
-    /// Cover requests refused because the available room was insufficient.
-    pub injection_rejected_clipped_room: u64,
-    /// Cover requests refused because their charge had too little credit.
-    pub injection_rejected_insufficient_credit: u64,
-    /// Cover requests refused because of the overhead limit.
-    pub injection_rejected_overhead_limit: u64,
-    /// The carrier kind a carrier mode chose, the
-    /// latest after a switch; `None` for a session not dialed in a mode.
-    pub carrier: Option<CarrierKind>,
-    /// The tries of the mode's candidates, in order (the latest 64).
-    pub carrier_candidates: Vec<CandidateResult>,
-    /// Bytes passed to the carrier.
-    pub bytes_sent: u64,
-    /// Bytes received from the carrier.
-    pub bytes_received: u64,
-    /// Records sent.
-    pub records_sent: u64,
-    /// Records received.
-    pub records_received: u64,
-    /// Peer receive-quality report reception counters.
-    pub peer_quality: PeerQualityStats,
-    /// Payload bytes the application wrote to the session's streams: the
-    /// session [`Meter`]'s counter, not a second count.
-    pub bytes_written: u64,
-    /// Payload bytes returned to the application from the session's
-    /// streams (the [`Meter`]'s).
-    pub bytes_read: u64,
-    /// Payload bytes of session and stream datagrams handed to a carrier
-    /// (the [`Meter`]'s).
-    pub datagram_bytes_sent: u64,
-    /// Payload bytes of session and stream datagrams returned to the
-    /// application (the [`Meter`]'s).
-    pub datagram_bytes_received: u64,
-    /// Streams opened locally.
-    pub streams_opened_local: u64,
-    /// Streams opened by the peer.
-    pub streams_opened_remote: u64,
-    /// Streams currently held.
-    pub streams_active: u64,
-    /// Datagrams sent.
-    pub datagrams_sent: u64,
-    /// Datagrams received.
-    pub datagrams_received: u64,
-    /// Outgoing original datagrams dropped locally, excluding the application limiter.
-    pub datagrams_dropped_send: u64,
-    /// Received datagrams dropped from full queues or for closed streams.
-    pub datagrams_dropped_recv: u64,
-    /// Send attempts rejected for insufficient physical funding.
-    pub packet_resource_refusals: u64,
-    /// Subset of receive losses denied backing or descriptor capacity.
-    pub datagrams_dropped_resource: u64,
-    /// Datagrams dropped by a datagram limiter, sent or received.
-    pub datagrams_dropped_limit: u64,
-    /// Requested extra datagram copies not dispatched for the shared copy
-    /// budget or the `datagram_send_bytes` bound, one per copy (a copy
-    /// never requested, before the OPEN fence, is not counted).
-    pub datagram_copy_budget_dropped: u64,
-    /// Requested extra copies not delivered for want of a usable path: no
-    /// eligible pipe, its size, its deadline or writability, or a carrier
-    /// that refused, cancelled or let expire a dispatched copy; one per copy.
-    pub datagram_copy_path_dropped: u64,
-    /// Requested extra copies not dispatched because the required
-    /// independence (fate evidence) could not be shown; one per copy.
-    pub datagram_copy_independence_dropped: u64,
-    /// The datagrams of `datagrams_sent` that went on a carrier's datagram
-    /// channel rather than in a record.
-    pub datagrams_sent_channel: u64,
-    /// The datagrams of `datagrams_received` that arrived on a carrier's
-    /// datagram channel.
-    pub datagrams_received_channel: u64,
-    /// Current no-effect budget in tokens.
-    pub no_effect_budget: u64,
-    /// Smoothed RTT, when sampled: pipe 0's outside multipath (its
-    /// acknowledgements, the carrier's estimate, or `QX_PING` samples), the primary pipe's in a multipath
-    /// session.
-    pub smoothed_rtt: Option<Duration>,
-    /// Minimum RTT, when sampled (outside multipath, the minimum auto-tuning
-    /// uses).
-    pub min_rtt: Option<Duration>,
-    /// The latest RTT sample.
-    pub latest_rtt: Option<Duration>,
-    /// RTT variation, when the source measures one.
-    pub mean_deviation: Option<Duration>,
-    /// Stream bytes sent again after a pipe failed or became suspect, or
-    /// opportunistically.
-    pub bytes_reinjected: u64,
-    /// Stream bytes sent again opportunistically, and the penalties that
-    /// came with it.
-    pub bytes_opportunistic: u64,
-    /// Stream bytes sent as redundant copies.
-    pub bytes_redundant: u64,
-    /// Pipes penalized for slowing down.
-    pub penalties: u64,
-    /// Stream bytes received that had been received already (multipath).
-    pub bytes_duplicate_received: u64,
-    /// Reinjection episodes (a pipe's information reinjected).
-    pub reinjections: u64,
-    /// Opens that waited for stream credit.
-    pub stream_credit_waits: u64,
-    /// Written stream bytes not yet sent.
-    pub send_buffered: u64,
-    /// Received stream bytes not yet read.
-    pub recv_buffered: u64,
-    /// Sent stream bytes not yet acknowledged (multipath), each counted
-    /// once: what the retransmit budget bounds.
-    pub retained: u64,
-    /// Outbound pipes that are ACTIVE.
-    pub pipes_active: u64,
-    /// Attachments added (joined either way), the bootstrap pair included.
-    pub pipes_added: u64,
-    /// Attachments that failed.
-    pub pipe_failures: u64,
-    /// Hellos that did not verify.
-    pub join_auth_failures: u64,
-    /// Log lines not delivered to a subscription because the session's
-    /// queue of 256 lines was full ([`Config::events`]);
-    /// 0 for a logger called directly.
-    pub log_lines_dropped: u64,
-    /// Peer joins held while join pending, per offer.
-    pub join_pending: u64,
-    /// Frames of a first batch or of return frames dropped in error.
-    pub join_batch_dropped: u64,
-    /// Gauge: own consecutive failed joins, reset by a Proven join.
-    pub join_failures: u64,
-    /// Joins closed as replays or too late.
-    pub join_replays: u64,
-    /// Our joins refused by a decision in the Reply, or abandoned with
-    /// `ZMUX_PIPE_RESOURCE_LIMIT`.
-    pub join_refusals: u64,
-    /// Times the session entered SUSPENDED.
-    pub suspensions: u64,
-    /// Frames that arrived on a held attachment although a held direction
-    /// does not carry them: sent before the hold took effect at the peer;
-    /// processed normally, diagnostic only.
-    pub held_arrivals: u64,
-    /// Custom scheduler answers that fell back to `affinity` (stale,
-    /// invalid, or a panic).
-    pub scheduler_fallbacks: u64,
-    /// Custom scheduler answers applied.
-    pub scheduler_answers: u64,
-    /// 1 when [`EarlyData::hold_first_flight`] was released by the handshake
-    /// timeout rather than [`SessionCore::release_first_flight`].
-    pub first_flight_timeouts: u64,
-    /// Time spent suspended.
-    pub suspended_time: Duration,
-}
-
 /// Cumulative core counters. Gauges, driver-owned fields and derived
 /// statistics are projected into a snapshot only when requested.
 #[derive(Debug, Default)]
@@ -734,73 +586,34 @@ impl StreamView {
     pub(crate) fn final_meter(&self) -> Arc<Meter> {
         let m = Meter::new();
         if let Some(last) = self.last.get() {
-            let s = &last.stats;
-            m.add(Count::Written, s.bytes_written);
-            m.add(Count::Read, s.bytes_read);
-            m.add(Count::DatagramSent, s.datagram_bytes_sent);
-            m.add(Count::DatagramReceived, s.datagram_bytes_received);
+            last.stats.count_in(&m);
         }
         Arc::new(m)
     }
 }
 
+impl StreamStats {
+    /// Adds the application bytes to the counters of a [`Meter`].
+    fn count_in(&self, m: &Meter) {
+        if let Some(s) = &self.send {
+            m.add(Count::Written, s.bytes_written);
+            m.add(Count::DatagramSent, s.datagram_bytes_sent);
+        }
+        if let Some(r) = &self.receive {
+            m.add(Count::Read, r.bytes_read);
+            m.add(Count::DatagramReceived, r.datagram_bytes_read);
+        }
+    }
+}
+
 /// What a stream held when the session discarded it, for the handles that
 /// outlive it: its statistics and its settings.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone)]
 pub struct StreamFinal {
     /// The statistics ([`SessionCore::stream_stats`]).
     pub stats: StreamStats,
     /// The settings ([`SessionCore::stream_settings`]).
     pub settings: StreamSettings,
-}
-
-/// Stream statistics, in payload bytes (the preamble
-/// excluded): the application bytes as the stream's
-/// [`Meter`] counts them, and the transport counts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct StreamStats {
-    /// Bytes the application wrote (accepted by its write calls).
-    pub bytes_written: u64,
-    /// Bytes put into STREAM frames, each copy (reinjection, redundancy,
-    /// opportunistic) again.
-    pub bytes_sent: u64,
-    /// Distinct bytes acknowledged: passed to the carrier on a single
-    /// pipe, covered by `PIPE_ACK` in a multipath session.
-    pub bytes_acknowledged: u64,
-    /// Distinct application bytes received, read or not; never
-    /// decreases. None count before a peer stream's preamble, and once
-    /// the application stopped reading, every byte below the highest
-    /// offset received counts.
-    pub bytes_received: u64,
-    /// Bytes returned to the application; bytes discarded unread never
-    /// count.
-    pub bytes_read: u64,
-    /// The stream's datagrams handed to a carrier.
-    pub datagrams_sent: u64,
-    /// The stream's datagrams received (queued for the application).
-    pub datagrams_received: u64,
-    /// The stream's datagrams dropped from its full queue.
-    pub datagrams_dropped_recv: u64,
-    /// Datagrams whose local receive lifetime expired while queued.
-    pub datagrams_expired_recv: u64,
-    /// Payload bytes of the stream's datagrams handed to a carrier.
-    pub datagram_bytes_sent: u64,
-    /// Payload bytes of the stream's datagrams returned to the
-    /// application.
-    pub datagram_bytes_received: u64,
-    /// Distinct payload bytes awaiting acknowledgement, excluding the preamble.
-    pub retained: u64,
-    /// Acknowledged payload pinned by an earlier gap.
-    pub pinned: u64,
-    /// Unsent application bytes.
-    pub send_buffered: u64,
-    /// Received bytes not yet read.
-    pub recv_buffered: u64,
-    /// The current (auto-tuned) receive window.
-    pub recv_window: u64,
-    /// The pipe the sending direction is bound to (`affinity`).
-    pub pipe: Option<PipeId>,
 }
 
 /// `QX_PING` state.
@@ -810,6 +623,8 @@ struct PingState {
     next_seq: u64,
     /// Outstanding request: sequence and send time.
     outstanding: Option<(u64, Instant)>,
+    /// The pipe that took the outstanding request.
+    pipe: u64,
     /// A request to send (sequence assigned at emission).
     request_pending: bool,
     /// Largest request sequence received.
@@ -818,8 +633,6 @@ struct PingState {
     response_pending: Option<u64>,
     /// Largest response sequence received (NE-8).
     peer_response: Option<u64>,
-    /// Largest request sent.
-    largest_sent: Option<u64>,
     /// Requests answered with an RTT sample, the latest sample and the
     /// variation of the samples (RFC 6298 smoothing).
     answered: u64,
@@ -840,6 +653,9 @@ struct GoAwayState {
     shutdown: Option<u64>,
     /// The reason phrase of the final `CONNECTION_CLOSE`.
     reason: Bytes,
+    /// The end of the session lost stream output: the payload no carrier
+    /// took, 0 when only a stream's end was lost.
+    discarded: Option<u64>,
     /// Streams with unfinished directions or stream controls to send.
     /// Only populated during a local drain, independently of the handles.
     draining: BTreeSet<StreamKey>,
@@ -864,6 +680,7 @@ struct GoAwayState {
 static NO_GOAWAY: GoAwayState = GoAwayState {
     shutdown: None,
     reason: Bytes::new(),
+    discarded: None,
     draining: BTreeSet::new(),
     pending: None,
     sent: None,
@@ -1048,8 +865,10 @@ pub(super) struct DatagramState {
     next_sequence: u64,
     window: Option<datagram::ReceiveWindow>,
     feedback: Option<Box<datagram_feedback::Feedback>>,
+    /// When memory pressure trims the evidence again.
+    trim_at: Option<Instant>,
     copies: Option<Box<datagram::PendingCopies>>,
-    stats: DatagramStats,
+    stats: datagram::DatagramStats,
     counters: DatagramCounters,
 }
 
@@ -1137,6 +956,9 @@ struct OutDatagram {
     at: Instant,
     deadline: Option<Instant>,
     require_native: bool,
+    /// The Sequence it got on a channel that refused its size: only a record
+    /// carries it now ([`SessionCore::return_datagram`]).
+    sequence: Option<u64>,
     copy_policy: DatagramCopyPolicy,
     urgent: Option<bool>,
     independent_fate: bool,
@@ -1157,6 +979,7 @@ pub(crate) struct SpliceChunk {
 pub(crate) enum SpliceDatagram {
     Data {
         context: u64,
+        order: u64,
         data: Chunk,
         remaining: Option<Duration>,
         copied: bool,
@@ -1253,8 +1076,9 @@ static NO_DGRAM: DatagramState = DatagramState {
     next_sequence: 0,
     window: None,
     feedback: None,
+    trim_at: None,
     copies: None,
-    stats: DatagramStats::EMPTY,
+    stats: datagram::DatagramStats::EMPTY,
     counters: DatagramCounters {
         sent: 0,
         received: 0,
@@ -1316,7 +1140,7 @@ impl ReceivedDatagram {
 
     /// Records the limiter's grant (`try_acquire(n, n)`); a datagram
     /// without one (`None`, the default) is dropped and counted
-    /// (`datagrams_dropped_limit`). A grant whose datagram the queue then
+    /// (`dropped_by_receive_limiter`). A grant whose datagram the queue then
     /// refuses is returned by `admit_datagrams`, to be refunded.
     pub fn set_granted(&mut self, granted: Option<u64>) {
         self.granted = granted;
@@ -1626,30 +1450,30 @@ pub struct SessionCore {
     /// Quality bands and the capacity floor, boxed
     /// once the application sets one: a session without holds none.
     quality: Option<Box<quality::Quality>>,
+    /// When a pipe with traffic samples its carrier next.
+    sampling: Option<Instant>,
     peer_quality: Option<Box<peer_quality::PeerQuality>>,
     budget: NoEffectBudget,
     events: VecDeque<CoreEvent>,
     /// Boxed: an open session has neither.
     error: Option<Box<SessionError>>,
     close: Option<Box<ClosingFrame>>,
-    /// Whether the GREASE TLV was used in a preamble already.
-    grease_tlv_used: bool,
+    /// Type index and value length of the first preamble's GREASE TLV.
+    /// Its size must be stable between a scheduling grant and encoding.
+    first_grease: Option<u16>,
     srtt: Option<Duration>,
     /// The carrier's RTT estimate, from the driver.
-    carrier_rtt: Option<Duration>,
+    carrier_rtt: Option<Box<rtt::CarrierMin>>,
     /// The minimum RTT of independent ping and acknowledgement samples.
     independent_min: Option<(Instant, Duration)>,
-    tuning_path: u64,
     pressure_sequence: u64,
     /// `allow_connection_window_increase` proposals.
     window_increase: Option<Box<credit::IncreaseState>>,
     /// The rate bytes are handed to the carrier (single pipe).
     send_rate: filter::IntervalRate,
-    /// The limit of probe requests (at most
-    /// 16 `QX_PING` requests and `PIPE_PING` frames in any one second).
+    /// The limit of `QX_PING` requests (at most 16 in any one second)
+    /// outside multipath, which has its own for every probe.
     requests: pipes::TokenBucket<16>,
-    /// When auto-tuning last asked for a `QX_PING` sample.
-    last_rtt_probe: Option<Instant>,
     /// The latest time an input carried; commands without a clock (stream
     /// operations) act at this time.
     now: Instant,
@@ -1703,6 +1527,7 @@ pub struct SessionCore {
     established: bool,
     /// When the input that established the session was applied.
     established_at: Option<Instant>,
+    ended_at: Option<Box<Instant>>,
     /// Streams awaiting acceptance, a read or both during the read drain.
     peer_close_unread: usize,
     /// The linger was restarted when the carriers took `CONNECTION_CLOSE`.
@@ -1714,8 +1539,8 @@ pub struct SessionCore {
     streams: Streams,
     /// Shaping, once a shaper is set (`shape.rs`).
     shape: Option<Box<shape::Shaping>>,
-    /// Stream events for the shapers while a batch holds their state.
-    shape_pending: Option<Vec<(shaping::EventKind, u64, bool)>>,
+    /// What stands in for `shape` while a batch holds it.
+    shape_lent: Option<Box<shape::Lent>>,
     /// What Joins counted of their handshake plans.
     join_shaping: JoinShaping,
     /// Time 0 of the session clock shapers see.
@@ -1783,7 +1608,7 @@ impl SessionCore {
     /// bootstrap carrier holds; with `offer`, for parameters sent before the
     /// carrier is known to start the session.
     pub(crate) fn new_in(
-        mut config: Arc<Config>,
+        config: Arc<Config>,
         role: Role,
         transport_role: Option<Role>,
         now: Instant,
@@ -1791,7 +1616,7 @@ impl SessionCore {
         carrier_memory: u64,
         offer: Option<&mut OfferShare>,
     ) -> Result<Self, crate::ConnectError> {
-        Self::prepare(&mut config)?;
+        config.validate()?;
         let opening = opening::Opening::new(&config, role, ledger, carrier_memory, offer)?;
         Self::open_with_credit(config, opening, (role, transport_role), now)
     }
@@ -1801,21 +1626,13 @@ impl SessionCore {
     /// end the carrier with when this fails.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn resume_offer(
-        mut config: Arc<Config>,
+        config: Arc<Config>,
         offer: &mut Offer,
         now: Instant,
     ) -> Result<Self, crate::ConnectError> {
-        Self::prepare(&mut config)?;
+        config.validate()?;
         let opening = offer.opening(&config)?;
         Self::open_with_credit(config, opening, (Role::Server, Some(Role::Server)), now)
-    }
-
-    /// Brings `config` to the form a session runs with and validates it.
-    fn prepare(config: &mut Arc<Config>) -> Result<(), InvalidConfig> {
-        if config.initial_capacity.is_some() {
-            Arc::make_mut(config).initial_capacity = None;
-        }
-        config.validate()
     }
 
     fn open_with_credit(
@@ -1830,10 +1647,9 @@ impl SessionCore {
             ledger,
             local,
             grease,
-            credit: mut receive_credit,
+            credit: receive_credit,
             requested: requested_streams,
         } = opening;
-        receive_credit.set_descriptor_capacity(Self::descriptor_capacity(&config));
         let staged = config.max_incoming_uni_streams == UniCredit::Staged;
         let stream_limits = receive_credit.initial_stream_limits();
         let window = receive_credit.positions();
@@ -1916,21 +1732,20 @@ impl SessionCore {
             goaway: None,
             dgram: None,
             quality: None,
+            sampling: None,
             peer_quality: None,
             budget: NoEffectBudget::new(),
             events: VecDeque::new(),
             error: None,
             close: None,
-            grease_tlv_used: false,
+            first_grease: Some(u16::try_from(random_u64() % (1024 * 9)).unwrap()),
             srtt,
             carrier_rtt: None,
             independent_min: None,
-            tuning_path: 0,
             pressure_sequence: 0,
             window_increase: None,
             send_rate: filter::IntervalRate::default(),
             requests: pipes::TokenBucket::default(),
-            last_rtt_probe: None,
             now,
             idle_deadline: None,
             keep_alive_deadline: None,
@@ -1950,12 +1765,13 @@ impl SessionCore {
             peer_close_processed: false,
             established: false,
             established_at: None,
+            ended_at: None,
             peer_close_unread: 0,
             linger_from_delivery: false,
             meter: Arc::new(Meter::new()),
             streams,
             shape: None,
-            shape_pending: None,
+            shape_lent: None,
             join_shaping: JoinShaping::default(),
             started: now,
             shape_budget: Some(shape_accounts::Storage::Shared(&shape_accounts::BUILTIN)),
@@ -2001,6 +1817,35 @@ impl SessionCore {
         } else {
             Features::default()
         }
+    }
+
+    /// When a `QX_PING` request may be sent.
+    fn request_at(&self) -> Option<Instant> {
+        match self.mp.as_deref() {
+            Some(mp) => mp.probes().slots_at(pipes::Probe::Session, self.now, 1),
+            None => self.requests.slots_at(self.now, 1),
+        }
+    }
+
+    /// How many probe requests the common limit lets go at `now`.
+    fn requests_free(&self, now: Instant) -> usize {
+        match self.mp.as_deref() {
+            Some(mp) => mp.probes().available(pipes::Probe::Session, now),
+            None => self.requests.available(now),
+        }
+    }
+
+    /// A `QX_PING` request is sent at `now`.
+    fn request_sent(&mut self, now: Instant) {
+        match self.mp.as_deref_mut() {
+            Some(mp) => mp.probes_mut().record(pipes::Probe::Session, now),
+            None => self.requests.record(now),
+        }
+    }
+
+    /// Whether this session offered multipath, whatever its limits are now.
+    fn multipath_offered(&self) -> bool {
+        self.local.multipath.is_some()
     }
 
     /// The local transport parameter values in use: the shared
@@ -2127,21 +1972,6 @@ impl SessionCore {
         self.srtt
     }
 
-    /// The variation of the `QX_PING` samples.
-    pub(super) fn ping_rttvar(&self) -> Option<Duration> {
-        self.ping.rttvar
-    }
-
-    /// The latest `QX_PING` sample.
-    pub(super) fn ping_latest(&self) -> Option<Duration> {
-        self.ping.latest
-    }
-
-    /// When the latest `QX_PING` sample was measured.
-    pub(super) fn ping_latest_at(&self) -> Option<Instant> {
-        self.ping.latest_at
-    }
-
     /// The initial smoothed RTT of a pipe: a test hook, or 333 ms.
     #[cfg_attr(
         not(feature = "test-hooks"),
@@ -2173,7 +2003,6 @@ impl SessionCore {
         if self.pressure_sequence != sequence {
             self.pressure_sequence = sequence;
             self.cancel_growth();
-            self.streams.reset_trials();
         }
         let pressure = sequence & 1 != 0;
         if self.streams.memory_pressure() == pressure {
@@ -2188,11 +2017,12 @@ impl SessionCore {
         if !self.streams.set_memory_pressure(on) {
             return;
         }
+        self.trim_datagram_state();
         if on {
             let floor = self.streams.recv_flow().initial_window;
             self.streams.set_session_window(floor);
             self.settle_receive();
-            self.release_idle();
+            self.release_idle(self.now);
         } else {
             // Held bytes are released at once below the cap.
             self.credit_consumed(0);
@@ -2202,58 +2032,6 @@ impl SessionCore {
     /// Whether memory pressure is set.
     pub fn memory_pressure(&self) -> bool {
         self.write_domain().is_some_and(|d| d.pressure())
-    }
-
-    /// A snapshot of a stream's statistics; `None` once
-    /// the core no longer holds the stream.
-    pub fn stream_stats(&self, key: StreamKey) -> Option<StreamStats> {
-        if let Some(e) = self.streams.ended(key) {
-            return Some(e.stats());
-        }
-
-        let s = self.streams.get(key)?;
-        let mp = self.retains();
-        let d = s.datagram_counts();
-        let mut st = StreamStats {
-            datagrams_sent: d.sent,
-            datagrams_received: d.received,
-            datagrams_dropped_recv: d.dropped_recv,
-            datagrams_expired_recv: d.expired_recv,
-            datagram_bytes_sent: d.bytes_sent,
-            datagram_bytes_received: d.bytes_received,
-            ..StreamStats::default()
-        };
-        if let Some(send) = &s.send {
-            let first = send.offset.saturating_sub(send.base);
-            st.bytes_written = send.written;
-            st.bytes_sent = first + send.mp().resent;
-            st.bytes_acknowledged = if mp {
-                let m = send.mp();
-                let floor = m.buf_floor.max(send.base);
-                floor - send.base + m.acked.covered(floor, u64::MAX)
-            } else {
-                first
-            };
-            st.send_buffered = send.buf.len();
-            st.retained = send.unacked_payload();
-            if mp {
-                let m = send.mp();
-                st.pinned = m.acked.covered(m.buf_floor, m.buf_floor + send.buf.kept());
-            }
-            st.pipe = send.mp().bound.map(PipeId);
-        }
-        if let Some(r) = &s.recv {
-            // Application bytes: none before a peer stream's preamble.
-            st.bytes_received = match r.preamble_size() {
-                Some(base) => r.arrived_from(base),
-                None if self.features.preamble && !s.local => 0,
-                None => r.arrived_from(0),
-            };
-            st.bytes_read = r.app_read;
-            st.recv_buffered = r.buf.len() as u64;
-            st.recv_window = r.window;
-        }
-        Some(st)
     }
 
     /// The session's application byte counters: a
@@ -2273,10 +2051,7 @@ impl SessionCore {
                 e.meter
                     .get_or_insert_with(|| {
                         let m = Meter::new();
-                        m.add(Count::Written, s.bytes_written);
-                        m.add(Count::Read, s.bytes_read);
-                        m.add(Count::DatagramSent, s.datagram_bytes_sent);
-                        m.add(Count::DatagramReceived, s.datagram_bytes_received);
+                        s.count_in(&m);
                         Arc::new(m)
                     })
                     .clone(),
@@ -2405,9 +2180,7 @@ impl SessionCore {
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn set_pipe_connection(&mut self, id: PipeId, connection: &CarrierConnId) {
-        if (self.config.offers_multipath() || self.config.scheduling.peer_quality)
-            && let Some(attachment) = self.att_mut(id.0)
-        {
+        if let Some(attachment) = self.att_mut(id.0) {
             let known = attachment.physical_connection();
             let identified = known.is_none();
             let replaced = known.is_some_and(|old| old != connection);
@@ -2416,17 +2189,7 @@ impl SessionCore {
                 self.peer_quality_identified(id.0, connection);
             }
             if replaced {
-                if let Some(attachment) = self.att_mut(id.0) {
-                    attachment.set_replica_domain(None);
-                }
-                self.reset_datagram_outbound((
-                    id.0,
-                    crate::proto::frame::DatagramChannelKind::Record,
-                ));
-                self.reset_datagram_outbound((
-                    id.0,
-                    crate::proto::frame::DatagramChannelKind::Native,
-                ));
+                self.carrier_replaced(id.0);
             }
         }
     }
@@ -2464,6 +2227,23 @@ impl SessionCore {
         Ok(())
     }
 
+    #[cfg(all(feature = "tokio", not(loom)))]
+    fn terminal_failure(
+        &mut self,
+        pipe: PipeId,
+        error: Option<&CarrierError>,
+        now: Instant,
+    ) -> bool {
+        let Some(report) = self
+            .att(pipe.0)
+            .and_then(Attachment::physical_connection)
+            .and_then(|id| id.failure_report(error))
+        else {
+            return false;
+        };
+        self.report_carrier_failure(pipe, report, now).is_ok()
+    }
+
     /// The inbound side of a pipe ended, or of one of its lanes. Complete
     /// records already received were processed; an end inside a record is
     /// a pipe failure. A pipe with lanes ends gracefully once every lane
@@ -2475,6 +2255,17 @@ impl SessionCore {
         let pipe = at.pipe.0;
         if let Some(ledger) = self.att(pipe).and_then(|a| a.accounting()) {
             ledger.finish_read(at.lane.0);
+        }
+        #[cfg(all(feature = "tokio", not(loom)))]
+        if self.terminal_failure(
+            at.pipe,
+            match &end {
+                PipeEnd::Eof => None,
+                PipeEnd::Error(error) => Some(error),
+            },
+            now,
+        ) {
+            return;
         }
         let Some(p) = self.inp_mut(pipe) else {
             return;
@@ -2569,11 +2360,16 @@ impl SessionCore {
         if let Some(ledger) = self.att(at.pipe.0).and_then(|a| a.accounting()) {
             ledger.write_imprecise();
         }
-        if at.lane.0 != 0 {
-            self.outbound_lane_failed(at.pipe.0, at.lane.0, error.into(), now);
+        let error = error.into();
+        #[cfg(all(feature = "tokio", not(loom)))]
+        if self.terminal_failure(at.pipe, Some(&error), now) {
             return;
         }
-        self.outbound_failed(at, PipeFailure::Carrier(error.into()), now);
+        if at.lane.0 != 0 {
+            self.outbound_lane_failed(at.pipe.0, at.lane.0, error, now);
+            return;
+        }
+        self.outbound_failed(at, PipeFailure::Carrier(error), now);
     }
 
     /// Reports completion of the sending half's carrier shutdown.
@@ -2608,7 +2404,7 @@ impl SessionCore {
 
     /// Frees unused event and batch queue storage once the session has
     /// been idle for a second. Active queues keep their storage.
-    pub(crate) fn release_idle(&mut self) {
+    pub(crate) fn release_idle(&mut self, now: Instant) {
         if self.events.is_empty() {
             self.events = VecDeque::new();
         }
@@ -2616,12 +2412,13 @@ impl SessionCore {
         if let Some(domain) = self.write_domain() {
             domain.release_idle_index();
         }
-        if self.shape_pending.is_none() {
+        if self.shape_lent.is_none() {
             self.accounts_mut().release_idle();
         }
         self.streams.release_idle_write_roots();
         for o in self.atts.outs_mut() {
             o.release_idle();
+            o.release_estimates(now);
         }
     }
 
@@ -2677,7 +2474,7 @@ impl SessionCore {
                 // An owed request waits for the rate limit.
                 self.ping
                     .request_pending
-                    .then(|| self.requests.slots_at(self.now, 1))
+                    .then(|| self.request_at())
                     .flatten()
                     .filter(|&t| t > self.now)
             });
@@ -2700,6 +2497,7 @@ impl SessionCore {
             self.goaway().phase_two_at,
             self.pacing_deadline(),
             self.quality_deadline(),
+            self.sampling_deadline(),
             self.timing_deadline(),
             self.shape_deadline(),
             self.native_shape_deadline(),
@@ -2738,6 +2536,22 @@ impl SessionCore {
             || self.mp_input_due(now)
     }
 
+    #[cfg(test)]
+    #[track_caller]
+    fn assert_future_timeout(&self, now: Instant) {
+        let next = self.poll_timeout();
+        assert!(
+            next.is_none_or(|t| t > now),
+            "now={now:?} next={next:?} state={:?} mp={:?} epoch={:?} look={:?}",
+            self.state,
+            self.mp_deadline(),
+            self.epoch_deadline(),
+            self.look_deadline()
+        );
+        #[cfg(all(any(feature = "blocking", feature = "tokio"), not(loom)))]
+        assert!(!self.mp_input_due(now));
+    }
+
     /// Fires every timer due at `now`.
     pub fn handle_timeout(&mut self, now: Instant) {
         self.fire_timers(now);
@@ -2746,6 +2560,8 @@ impl SessionCore {
         // Last: the quality reports read the estimates and pipe views as
         // the other timers left them.
         self.expire_timing(now);
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        self.sampling_timeout(now);
         self.quality_timeout(now);
         self.health_timeouts();
     }
@@ -2896,9 +2712,23 @@ impl SessionCore {
                 return;
             }
         }
+        // A timer that runs late finds the keep-alive due as well: it goes out
+        // first, and its answer has the time it would have had.
+        if let Some((idle, probe)) = self.idle_deadline.zip(self.keep_alive_deadline)
+            && now >= idle
+            && probe < idle
+            && self.is_established()
+            && self.ping.outstanding.is_none()
+        {
+            self.idle_deadline = now.checked_add(idle - probe);
+        }
         if self.idle_deadline.is_some_and(|d| now >= d) {
             self.idle_deadline = None;
-            if self.is_established() {
+            if self.is_established() && self.idle_suspends() {
+                // A pipe that stalls may still recover within its dead
+                // timeout.
+                self.suspend(now);
+            } else if self.is_established() {
                 self.set_error(SessionError::IdleTimeout { remote: false });
                 // Toward a plain QMux peer: shut down without frames; in a
                 // session with acknowledgement CONNECTION_CLOSE
@@ -2917,13 +2747,7 @@ impl SessionCore {
                 .checked_add(self.ping_timeout())
                 .is_some_and(|t| now >= t)
         {
-            // The request stops being outstanding.
-            self.ping_lost();
-            if self.goaway().fence.is_some() {
-                self.goaway_mut().fence = None;
-                self.goaway_mut().fence_pending = true;
-                self.ping.request_pending = true;
-            }
+            self.ping_expired();
         }
         if self.keep_alive_deadline.is_some_and(|d| now >= d) {
             if self.is_established() && self.ping.outstanding.is_none() {
@@ -2932,6 +2756,9 @@ impl SessionCore {
                 self.keep_alive_deadline = None;
                 self.keep_alive_sent = true;
                 self.ping.request_pending = true;
+                if let Some(mp) = self.mp.as_deref_mut() {
+                    mp.keep_alive = outage::KeepAlive::Requested;
+                }
             } else {
                 // A request is outstanding already: it probes in place of
                 // this one.
@@ -2949,6 +2776,16 @@ impl SessionCore {
     pub(super) fn ping_lost(&mut self) {
         self.ping.outstanding = None;
         if self.ping.wanted > self.ping.answered {
+            self.ping.request_pending = true;
+        }
+    }
+
+    /// The outstanding request is given up; a GOAWAY fence asks again.
+    pub(super) fn ping_expired(&mut self) {
+        self.ping_lost();
+        if self.goaway().fence.is_some() {
+            self.goaway_mut().fence = None;
+            self.goaway_mut().fence_pending = true;
             self.ping.request_pending = true;
         }
     }
@@ -3173,9 +3010,12 @@ impl SessionCore {
         }
         let caller = self.close_flush.take().and_then(|f| f.caller_deadline);
         self.state = State::Closing;
+        self.push_event(CoreEvent::CapacityChanged);
         if !self.peer_close_processed {
             self.discard_offers();
         }
+        // No datagram leaves from here on.
+        self.discard_unsendable_datagrams(DatagramDrop::FlowClosed);
         self.clear_timing();
         self.sync_all_pipe_health();
         self.write_failure = None;
@@ -3283,6 +3123,7 @@ impl SessionCore {
         {
             return;
         }
+        self.settle_stalls();
         let report = self.inp_mut(pipe).is_some_and(InPipe::end_gracefully);
         if report {
             self.push_event(CoreEvent::ClosePipe {
@@ -3389,7 +3230,10 @@ impl SessionCore {
             self.begin_output_drain();
         }
         self.settle_drain(DrainOutcome::Unknown);
+        self.discard_unsendable_datagrams(DatagramDrop::FlowClosed);
+        self.settle_stalls();
         self.state = State::Closed;
+        self.ended_at = Some(Box::new(self.now));
         self.peer_close_unread = 0;
         self.discard_offers();
         self.clear_timing();
@@ -3630,6 +3474,7 @@ impl SessionCore {
     }
 
     fn begin_output_drain(&mut self) {
+        self.note_discarded();
         let unfinished = self.stream_output_pending(true);
         if unfinished || self.reliable_records_held() {
             self.settle_drain(DrainOutcome::Incomplete);
@@ -3638,6 +3483,32 @@ impl SessionCore {
             if self.close_aborted {
                 self.settle_drain(DrainOutcome::Unknown);
             }
+        }
+    }
+
+    /// Counts what the streams wrote and no carrier took.
+    fn note_discarded(&mut self) {
+        let (mut bytes, mut lost) = (0u64, self.reliable_records_held());
+        for key in self.streams.keys() {
+            if let Some(send) = self.streams.send(key) {
+                bytes += send.owed_payload();
+                lost |= send.cold().reset.is_none() && send.has_pending();
+            }
+        }
+        if lost || bytes > 0 {
+            self.goaway_mut().discarded = Some(bytes);
+        }
+    }
+
+    /// What the end of the session lost of the streams' output: `Ok` when
+    /// the carriers took all of it, or nothing was lost yet.
+    pub fn drained(&self) -> Result<(), DrainError> {
+        match self.goaway().discarded {
+            Some(unsent_bytes) => Err(DrainError { unsent_bytes }),
+            None if self.drain_outcome == DrainOutcome::Unknown => {
+                Err(DrainError { unsent_bytes: 0 })
+            }
+            None => Ok(()),
         }
     }
 
@@ -3893,19 +3764,30 @@ impl SessionCore {
         }
         self.last_activity = now;
         self.keep_alive_sent = false;
+        if let Some(mp) = self.mp.as_deref_mut() {
+            mp.keep_alive = outage::KeepAlive::Idle;
+        }
         if let Some(wait) = self.keep_alive_wait() {
             self.keep_alive_deadline = now.checked_add(wait);
         }
     }
 
-    /// The next keep-alive wait, drawn when the timer restarts: the period k, capped at half the
-    /// effective idle timeout, reduced by a uniform fraction of up to the probe jitter
+    /// The keep-alive period in force, `None` when off: the configured one,
+    /// but at most half the effective idle timeout, since a longer one could
+    /// not keep the session open.
+    pub fn keep_alive_period(&self) -> Option<Duration> {
+        let period = self.config.keep_alive()?;
+        Some(
+            self.idle_timeout()
+                .map_or(period, |idle| period.min(idle / 2)),
+        )
+    }
+
+    /// The next keep-alive wait, drawn when the timer restarts: the period k
+    /// ([`Self::keep_alive_period`]) reduced by a uniform fraction of up to the probe jitter
     /// j, from \[k (1 - j), k\]; `None` with keep-alive off.
     fn keep_alive_wait(&mut self) -> Option<Duration> {
-        let mut k = self.config.keep_alive()?;
-        if let Some(idle) = self.idle_timeout() {
-            k = k.min(idle / 2);
-        }
+        let k = self.keep_alive_period()?;
         let j = self.config.scheduling.liveness.probe_jitter;
         if j <= 0.0 {
             return Some(k);

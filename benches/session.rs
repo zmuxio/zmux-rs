@@ -198,13 +198,13 @@ fn core_bulk(zero_copy: bool) {
     };
     run(256 << 20, &mut p);
     let allocs = ALLOCS.load(Relaxed);
-    let records = p.a.stats().records_sent;
+    let records = p.a.diagnostics().records_sent;
     let (back, back_batches, back_bytes) = (p.back, p.back_batches, p.back_bytes);
     let t = Instant::now();
     let total = run(8 << 30, &mut p);
     let d = t.elapsed();
     let allocs = ALLOCS.load(Relaxed) - allocs;
-    let records = p.a.stats().records_sent - records;
+    let records = p.a.diagnostics().records_sent - records;
     let back = p.back.checked_sub(back).unwrap();
     let back_batches = p.back_batches - back_batches;
     let gb = total as f64 / 1e9;
@@ -252,6 +252,28 @@ fn shared_config() -> Arc<Config> {
     CONFIG.clone()
 }
 
+/// Starts both ends over the carriers; the accepting end of a session that
+/// offers multipath needs a [`Listener`].
+async fn start_pair(client: PipeIo, server: PipeIo) -> (Session, Session) {
+    let config = shared_config();
+    let accepted = tokio::spawn(async move {
+        if config.multipath.steady_attachments < 2 {
+            return Session::start(server, Role::Server, config).await.unwrap();
+        }
+        let listener = Listener::new(config, ListenerConfig::default()).unwrap();
+        let (handled, accepted) = tokio::join!(
+            listener.handle_pipe(server, PipeHint::default()),
+            listener.accept()
+        );
+        handled.unwrap();
+        accepted.unwrap()
+    });
+    let client = Session::start(client, Role::Client, shared_config())
+        .await
+        .unwrap();
+    (client, accepted.await.unwrap())
+}
+
 async fn session_pair(tcp: bool) -> (Session, Session) {
     let (pa, pb) = if tcp {
         let (a, b) = tcp_pair().await;
@@ -260,11 +282,7 @@ async fn session_pair(tcp: bool) -> (Session, Session) {
         let (a, b) = tokio::io::duplex(1 << 20);
         (PipeIo::new(a), PipeIo::new(b))
     };
-    let server = tokio::spawn(Session::start(pb, Role::Server, shared_config()));
-    let client = Session::start(pa, Role::Client, shared_config())
-        .await
-        .unwrap();
-    (client, server.await.unwrap().unwrap())
+    start_pair(pa, pb).await
 }
 
 /// TLS 1.3 over loopback TCP with a self-signed certificate: a carrier
@@ -401,15 +419,11 @@ async fn carrier_pair(carrier: &str) -> (Session, Session) {
         }
         other => panic!("unknown carrier {other}"),
     };
-    let server = tokio::spawn(Session::start(pb, Role::Server, shared_config()));
-    let client = Session::start(pa, Role::Client, shared_config())
-        .await
-        .unwrap();
-    (client, server.await.unwrap().unwrap())
+    start_pair(pa, pb).await
 }
 
-/// The default configuration; `ZMUX_BENCH_B=<us>` overrides the auto-tuning
-/// latency budget for experiments, and `ZMUX_BENCH_MP=1` makes the session
+/// The default configuration; `ZMUX_BENCH_B=<us>` overrides the latency
+/// budget for experiments, and `ZMUX_BENCH_MP=1` makes the session
 /// a multipath one on its single pipe, whose carrier queue limiter paces
 /// carriers without a low-water mark.
 fn bench_config() -> Config {
@@ -468,7 +482,7 @@ async fn driver_bulk(zero_copy: bool) {
             t = Instant::now();
             cpu0 = cpu_secs();
             allocs = ALLOCS.load(Relaxed);
-            records = client.stats().records_sent;
+            records = client.diagnostics().records_sent;
         }
         if zero_copy {
             s.write_chunk(chunk.clone()).await.unwrap();
@@ -484,7 +498,7 @@ async fn driver_bulk(zero_copy: bool) {
         .zip(cpu_secs())
         .map(|(a, b)| (b - a) / (total as f64 / 1e9));
     let allocs = ALLOCS.load(Relaxed) - allocs;
-    let records = client.stats().records_sent - records;
+    let records = client.diagnostics().records_sent - records;
     assert_eq!(n, total + warm);
     println!(
         "RESULT scen=bulk carrier=tcp path={} GBps={:.2} Gbps={:.1} cpu_s_per_GB={} allocs_per_frame={:.4}",
@@ -540,16 +554,21 @@ async fn wan_bulk() {
         per_sec.push((now - prev) as f64 * 8.0 / 1e9);
         prev = now;
         if std::env::var("ZMUX_BENCH_TRACE").is_ok()
-            && let Some(i) = client.observation().pipe_stats().first()
+            && let Some(i) = client.snapshot().pipes.first()
         {
             println!(
                 "TRACE t={} rate_Mbps={:?} srtt={:?} min_rtt={:?} in_flight={:?} writable={}",
                 per_sec.len(),
-                i.delivery_rate.map(|r| r * 8 / 1_000_000),
-                i.smoothed_rtt,
-                i.min_rtt,
-                i.bytes_in_flight,
-                i.writable
+                i.send
+                    .as_ref()
+                    .unwrap()
+                    .capacity
+                    .get()
+                    .map(|r| r * 8 / 1_000_000),
+                i.rtt.smoothed.get(),
+                i.rtt.base.get(),
+                i.send.as_ref().unwrap().bytes_in_flight.get(),
+                i.send.as_ref().unwrap().writable
             );
         }
     }
@@ -573,7 +592,7 @@ async fn wan_bulk() {
         cpu.map_or("-".into(), |c| format!("{c:.3}")),
         receiver.adapter().window_growth() as f64 / 1e6,
     );
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let _ = writer.await;
     let _ = reader.await;
 }
@@ -674,10 +693,14 @@ async fn scale(multipath: bool) {
         let deadline = Instant::now() + Duration::from_secs(60);
         for (c, s) in &pairs {
             let active = |x: &Session| {
-                x.observation()
-                    .pipe_stats()
+                x.snapshot()
+                    .pipes
                     .iter()
-                    .filter(|i| i.outbound == Some(OutboundState::Active))
+                    .filter(|i| {
+                        i.send
+                            .as_ref()
+                            .is_some_and(|s| s.state == OutboundState::Active)
+                    })
                     .count()
             };
             while active(c) < 2 || active(s) < 2 {
@@ -695,7 +718,7 @@ async fn scale(multipath: bool) {
     let heap = (live() - before) as f64 / n as f64;
     let records = |p: &[(Session, Session)]| -> u64 {
         p.iter()
-            .map(|(c, s)| c.stats().records_sent + s.stats().records_sent)
+            .map(|(c, s)| c.diagnostics().records_sent + s.diagnostics().records_sent)
             .sum()
     };
     let r0 = records(&pairs);
@@ -716,7 +739,7 @@ async fn scale(multipath: bool) {
         keep_alive,
     );
     for (c, _) in &pairs {
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
     drop(pairs);
     // The next measurement starts once these sessions are gone: closing
@@ -1479,9 +1502,9 @@ async fn soak_slot(
         for s in [&client, &server] {
             soak.open.lock().unwrap().remove(&s.id());
         }
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::time::timeout(Duration::from_secs(5), client.closing()).await;
-        server.close(zmux::VarInt::ZERO, b"").await;
+        let _ = server.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::time::timeout(Duration::from_secs(5), serving).await;
     }
     if let Some(l) = listener {
@@ -1798,10 +1821,14 @@ impl Pair {
         }
         self.pipes += n;
         let active = |s: &Session| {
-            s.observation()
-                .pipe_stats()
+            s.snapshot()
+                .pipes
                 .iter()
-                .filter(|i| i.outbound == Some(OutboundState::Active))
+                .filter(|i| {
+                    i.send
+                        .as_ref()
+                        .is_some_and(|s| s.state == OutboundState::Active)
+                })
                 .count()
         };
         let deadline = Instant::now() + Duration::from_secs(5);
@@ -1826,10 +1853,10 @@ impl Pair {
     /// Bytes each client pipe sent so far.
     fn pipe_bytes(&self) -> Vec<u64> {
         self.client
-            .observation()
-            .pipe_stats()
+            .snapshot()
+            .pipes
             .iter()
-            .map(|i| i.bytes_sent)
+            .map(|i| i.send.as_ref().unwrap().bytes_sent)
             .collect()
     }
 
@@ -2011,9 +2038,9 @@ async fn mp_bulk(pipes: usize, policy: Option<&Scheduler>, streams: usize, secs:
         row.live_max / 1024,
         row.peak / 1024,
         row.after_drain / 1024,
-        row.client.retained / 1024,
-        row.client.send_buffered / 1024,
-        row.server.recv_buffered / 1024,
+        row.client.send.bytes_retained / 1024,
+        row.client.send.bytes_unsent / 1024,
+        row.server.receive.bytes_unread / 1024,
     );
     row
 }
@@ -2086,20 +2113,20 @@ async fn multipath() {
                 kb(r.live_max),
                 kb(r.peak),
                 kb(r.after_drain),
-                r.client.retained / 1024,
-                r.server.recv_buffered / 1024,
+                r.client.send.bytes_retained / 1024,
+                r.server.receive.bytes_unread / 1024,
             );
         }
     }
 }
 
-fn carrier_stats() {
+/// What one look at a session costs with the same buffer used again.
+fn snapshot() {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .unwrap()
         .block_on(async {
-            tokio::time::pause();
             let (a, b) = tcp_pair().await;
             let (client, server) = tokio::join!(
                 Session::start(PipeIo::from_tcp(a), Role::Client, Config::default()),
@@ -2107,62 +2134,16 @@ fn carrier_stats() {
             );
             let client = client.unwrap();
             let _server = server.unwrap();
-            let pipe = client.pipes().remove(0);
-            let stats = || std::hint::black_box(pipe.stats().unwrap().carrier_sample.unwrap());
-            let first = stats();
-            for _ in 0..32 {
-                let _ = stats();
-            }
-            let hits = 100_000_u32;
+            let mut seen = client.snapshot();
+            let rounds = 100_000_u32;
             let before = ALLOCS.load(Relaxed);
             let start = Instant::now();
-            for _ in 0..hits {
-                assert_eq!(stats().sampled_at, first.sampled_at);
+            for _ in 0..rounds {
+                client.snapshot_into(std::hint::black_box(&mut seen));
             }
-            let hit_ns = start.elapsed().as_nanos() / u128::from(hits);
-            let hit_allocs = ALLOCS.load(Relaxed) - before;
-
-            if matches!(
-                first.source,
-                zmux::CarrierSource::Unknown | zmux::CarrierSource::WindowsSioTcpInfo
-            ) {
-                tokio::time::advance(Duration::from_secs(2)).await;
-                assert_eq!(stats(), first);
-                println!(
-                    "RESULT scen=carrier-stats source={:?} hit_ns={hit_ns} hit_allocations={hit_allocs}",
-                    first.source,
-                );
-                return;
-            }
-
-            let refreshes = 1_000_u32;
-            let mut elapsed = Duration::ZERO;
-            let source = first.source;
-            let mut previous = first;
-            for _ in 0..refreshes {
-                let due = previous.sampled_at + Duration::from_secs(1);
-                let step = due.saturating_duration_since(tokio::time::Instant::now().into_std());
-                tokio::time::advance(step).await;
-                let start = Instant::now();
-                let cached = stats();
-                elapsed += start.elapsed();
-                assert_eq!(cached, previous);
-                let limit = Instant::now() + Duration::from_secs(2);
-                loop {
-                    let refreshed = stats();
-                    if refreshed.sampled_at > previous.sampled_at {
-                        previous = refreshed;
-                        break;
-                    }
-                    assert!(Instant::now() < limit, "statistics refresh did not finish");
-                    tokio::task::yield_now().await;
-                }
-            }
-            println!(
-                "RESULT scen=carrier-stats source={:?} hit_ns={hit_ns} hit_allocations={hit_allocs} trigger_ns={}",
-                source,
-                elapsed.as_nanos() / u128::from(refreshes),
-            );
+            let ns = start.elapsed().as_nanos() / u128::from(rounds);
+            let allocations = ALLOCS.load(Relaxed) - before;
+            println!("RESULT scen=snapshot ns={ns} allocations={allocations}");
         });
 }
 
@@ -2181,7 +2162,7 @@ fn idle_carrier_stats() {
                 let calls = calls.clone();
                 PipeIo::new(io).with_carrier_conn(zmux::CarrierConnId::new(owner)).with_carrier_counters(zmux::CarrierSource::Quinn, move || {
                     calls.fetch_add(1, Relaxed);
-                    Some(zmux::CarrierCounts::Quic { packets_sent: 0, packets_lost: 0 })
+                    Some(zmux::CarrierCounters::new(zmux::LossUnit::QuicPackets, 0, 0))
                 })
             };
             let mut pairs = Vec::with_capacity(500);
@@ -2231,8 +2212,8 @@ fn main() {
         .enable_all()
         .build()
         .unwrap();
-    if want("carrier-stats") && !filter.is_empty() {
-        carrier_stats();
+    if want("snapshot") && !filter.is_empty() {
+        snapshot();
     }
     if want("idle-carrier-stats") && !filter.is_empty() {
         idle_carrier_stats();

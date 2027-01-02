@@ -1,12 +1,9 @@
 //! Minimum RTT inputs for receive-window tuning and carrier scheduling.
 
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::SessionCore;
 use crate::util::{f64_of, u64_sat};
-
-/// How often auto-tuning asks for a `QX_PING` sample, at most.
-pub(super) const RTT_PROBE_GAP: Duration = Duration::from_secs(1);
 
 /// The smallest limit of one write call (and the limit before the first
 /// rate measurement).
@@ -15,30 +12,84 @@ pub(crate) const WRITE_CALL_MIN: usize = 16 * 1024;
 pub(super) const WRITE_CALL_MAX: u64 = 64 * 1024;
 /// The floor of a batch taken while input is pending.
 const BATCH_UNDER_INPUT_MIN: u64 = 64 * 1024;
-/// The floor of a multipath write call.
-pub(super) const MP_WRITE_CALL_MIN: u64 = 4 * 1024;
-/// The time a multipath write call is bounded by at the pipe's rate.
-pub(super) const MP_WRITE_CALL_SPAN: Duration = Duration::from_millis(50);
+/// The most a batch with stream data holds before its pipe has shown a rate: a
+/// third of a second at 0.1 Mbit/s.
+pub(super) const UNMEASURED_BATCH: usize = 4 * 1024;
+
+/// The minimum RTT a carrier reports. It keeps one for the connection,
+/// whatever paths that took: after a change of path the former value counts
+/// again only once it changed.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CarrierMin {
+    value: Option<Duration>,
+    former: Option<Duration>,
+    /// When it was reported.
+    #[cfg_attr(
+        not(all(any(feature = "tokio", feature = "blocking"), not(loom))),
+        allow(dead_code)
+    )]
+    at: Option<Instant>,
+}
+
+impl CarrierMin {
+    pub(crate) fn get(self) -> Option<Duration> {
+        self.value
+    }
+
+    /// The value with its time, as the operating system saw it.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(super) fn reading(self, now: Instant) -> super::reading::Reading<Duration> {
+        self.value
+            .zip(self.at)
+            .map(|(rtt, at)| {
+                let until = super::reading::after(at, super::MIN_RTT_WINDOW);
+                super::reading::Reading::new(rtt, at, until, Duration::ZERO, now)
+            })
+            .unwrap_or_default()
+    }
+
+    /// Keeps what a carrier reports: nothing for one that never had a value.
+    pub(crate) fn report(kept: &mut Option<Box<Self>>, rtt: Option<Duration>, now: Instant) {
+        if rtt.is_none() && kept.is_none() {
+            return;
+        }
+        let kept = kept.get_or_insert_default();
+        if rtt.is_some() && rtt == kept.former {
+            return;
+        }
+        **kept = Self {
+            value: rtt,
+            former: None,
+            at: Some(now),
+        };
+    }
+
+    pub(super) fn path_changed(&mut self) {
+        self.former = self.value.take().or(self.former);
+    }
+}
 
 impl SessionCore {
     /// Gives the core the carrier's own RTT estimate (for example the
-    /// kernel's from `TCP_INFO`), which receive-window auto-tuning prefers to
-    /// `QX_PING` samples; `None` when unknown. A reported zero is a sample:
+    /// kernel's from `TCP_INFO`), whose minimum receive-window auto-tuning
+    /// prefers to `QX_PING` samples; `None` when unknown. A reported zero is a sample:
     /// the adapter maps a platform's no-sample value to `None`.
     pub fn set_carrier_rtt(&mut self, rtt: Option<Duration>) {
-        if self.mp.is_none() && self.carrier_rtt.is_some() && self.carrier_rtt != rtt {
-            self.tuning_path_changed();
-        }
-        self.carrier_rtt = rtt;
+        CarrierMin::report(&mut self.carrier_rtt, rtt, self.now);
         self.session_rtt_sampled(self.now);
+    }
+
+    pub(crate) fn carrier_rtt(&self) -> Option<Duration> {
+        self.carrier_rtt.as_deref()?.get()
     }
 
     /// Gives the core a pipe's carrier RTT estimate (for example the
     /// kernel's from `TCP_INFO`); in a multipath session auto-tuning prefers
     /// it to the pipe's own samples. `None` when unknown.
     pub fn set_pipe_carrier_rtt(&mut self, pipe: super::PipeId, rtt: Option<Duration>) {
+        let now = self.now;
         if let Some(o) = self.out_mut(pipe.0) {
-            o.set_carrier_rtt(rtt);
+            o.set_carrier_rtt(rtt, now);
             self.quality_sample(pipe.0, self.now);
         }
     }
@@ -60,50 +111,13 @@ impl SessionCore {
             .max()
     }
 
-    /// A first arrival on any available member activates its inbound class.
-    pub(super) fn class_rtt(&self, id: u64) -> Option<Duration> {
-        let a = self.att(id)?;
-        a.inp().filter(|i| i.is_live())?;
-        let available = |a: &super::pipes::Attachment| {
-            a.tier().requested_status() == super::pipes::RequestStatus::Available
-                && !a.tier().receive_standby()
-        };
-        let own = self.pipe_min_rtt(id);
-        if !available(a) {
-            return own;
-        }
-        let tier = a.tier().receive_priority();
-        self.atts
-            .iter()
-            .filter(|b| {
-                b.id() != id
-                    && b.inp().is_some_and(super::pipes::InPipe::is_live)
-                    && available(b)
-                    && b.tier().receive_priority() == tier
-            })
-            .filter_map(|b| self.pipe_min_rtt(b.id()))
-            .max()
-            .max(own)
-    }
-
-    pub(super) fn independent_sample(&mut self, now: std::time::Instant, sample: Duration) {
+    pub(super) fn independent_sample(&mut self, now: Instant, sample: Duration) {
         let previous = self.independent_min;
         if previous.is_none_or(|(at, best)| {
             sample <= best || now.saturating_duration_since(at) > super::MIN_RTT_WINDOW
         }) {
             self.independent_min = Some((now, sample));
-            if self.mp.is_none()
-                && self.carrier_rtt.is_none()
-                && previous.is_some_and(|(_, r)| r != sample)
-            {
-                self.tuning_path_changed();
-            }
         }
-    }
-
-    pub(super) fn tuning_path_changed(&mut self) {
-        self.tuning_path = self.tuning_path.wrapping_add(1);
-        self.cancel_growth();
     }
 }
 
@@ -151,6 +165,22 @@ mod tests {
         assert_eq!(session.rtt_or_default(), Duration::ZERO);
     }
 
+    /// Zero is a minimum; only `None` means that the carrier reports none.
+    #[test]
+    fn a_carrier_minimum_rtt_of_zero_is_a_sample() {
+        let mut session = SessionCore::new(
+            super::super::Config::default(),
+            super::super::Role::Client,
+            None,
+            Instant::now(),
+        )
+        .unwrap();
+        for rtt in [Some(Duration::ZERO), Some(Duration::from_millis(7)), None] {
+            session.set_carrier_rtt(rtt);
+            assert_eq!(session.carrier_rtt(), rtt);
+        }
+    }
+
     #[test]
     fn write_calls_are_bounded_only_while_latency_sensitive_work_waits() {
         let now = Instant::now();
@@ -160,27 +190,21 @@ mod tests {
         let pipe = super::super::PipeId(0);
         let batch = 256 * 1024;
         // Bulk alone: the whole batch in one call.
-        assert_eq!(s.write_call_limit(pipe, batch, false, false, now), batch);
+        assert_eq!(s.write_call_limit(pipe, batch, false, now), batch);
         // Input waiting for the core: the 16 KiB floor until a rate is known.
-        assert_eq!(
-            s.write_call_limit(pipe, batch, false, true, now),
-            WRITE_CALL_MIN
-        );
+        assert_eq!(s.write_call_limit(pipe, batch, true, now), WRITE_CALL_MIN);
         // An exchange just happened: bounded for max(10 x B, RTT_min).
         s.exchange_at = Some(now);
         let soon = now + Duration::from_micros(900);
-        assert_eq!(
-            s.write_call_limit(pipe, batch, false, false, soon),
-            WRITE_CALL_MIN
-        );
+        assert_eq!(s.write_call_limit(pipe, batch, false, soon), WRITE_CALL_MIN);
         let later = now + Duration::from_millis(1);
-        assert_eq!(s.write_call_limit(pipe, batch, false, false, later), batch);
+        assert_eq!(s.write_call_limit(pipe, batch, false, later), batch);
         // A queued credit update goes ahead of bulk data.
         let window = s.streams.recv_flow().window;
         s.streams.set_session_window(window * 2);
         assert!(s.streams.recv_flow().update_pending);
         assert_eq!(
-            s.write_call_limit(pipe, batch, false, false, later),
+            s.write_call_limit(pipe, batch, false, later),
             WRITE_CALL_MIN
         );
     }

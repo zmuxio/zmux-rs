@@ -21,7 +21,7 @@ mod amounts;
 use amounts::Amounts;
 
 use crate::proto::session::stream::{SendPart, StreamKey};
-use crate::proto::session::{Redundancy, Scheduler};
+use crate::proto::session::{LaneId, PipeId, Redundancy, Scheduler};
 
 /// Tags kept in the ledger, empty ones included, before the empty ones are
 /// dropped: the fixed tags (Lost, eight Chunk levels, `SessionAffinity`,
@@ -38,10 +38,9 @@ pub(in crate::proto::session) struct Share {
     /// The direction is incremental: the round robin of its level serves
     /// it in turns.
     incremental: bool,
+    restricted: bool,
     /// Reinjected bytes pending.
     lost: u64,
-    /// Reinjected information pending (bytes or a FIN).
-    losing: bool,
     /// New data is ready and the direction holds at most 64 KiB unsent: a
     /// small direction whose data is latency-sensitive.
     small: bool,
@@ -54,6 +53,8 @@ pub(in crate::proto::session) struct Share {
     load: Option<(u64, u64)>,
     /// How a decision for a pipe treats it.
     pub(in crate::proto::session) tag: Tag,
+    /// The writer shared by directions whose placement can be judged together.
+    lane: Option<LaneId>,
 }
 
 /// How a scheduling decision for a pipe treats a direction with new data
@@ -95,10 +96,9 @@ impl Share {
         let m = send.mp();
         let tag = match m.scheduler.as_ref().unwrap_or(policy) {
             _ if losing => Tag::Lost,
+            _ if m.leaving.is_some() => Tag::Each,
             // Either pipe of its pair may take it, whatever the policy.
-            _ if crate::proto::session::redundancy::redundant(send, redundancy, policy) => {
-                Tag::Each
-            }
+            _ if crate::proto::session::redundancy::redundant(send, redundancy) => Tag::Each,
             Scheduler::Affinity => match m.bound {
                 Some(pipe) => Tag::Bound(pipe),
                 None => Tag::Each,
@@ -107,24 +107,24 @@ impl Share {
                 Tag::Chunk(send.priority.urgency())
             }
             Scheduler::SessionAffinity => Tag::SessionAffinity,
-            Scheduler::SpreadRoundRobin | Scheduler::SpreadRateWeighted
-                if m.scheduler.is_none() =>
-            {
-                Tag::RoundRobin
-            }
+            Scheduler::SpreadRoundRobin if m.scheduler.is_none() => Tag::RoundRobin,
             _ => Tag::Each,
         };
         Some(Self {
             level,
             ready,
+            restricted: matches!(
+                m.scheduler.as_ref().unwrap_or(policy),
+                Scheduler::SessionAffinity
+            ),
             incremental: send.priority.incremental(),
             lost: m.lost.iter().map(|(a, b)| b - a).sum(),
-            losing,
             small: ready > 0 && raw <= crate::proto::session::streams::SHARE_FLOOR,
             mark,
             wait,
             load: m.bound.map(|pipe| (pipe, send.demand())),
             tag,
+            lane: None,
         })
     }
 }
@@ -191,6 +191,7 @@ pub(crate) struct Ledger {
     /// The contributions counted for each slab slot.
     entries: Vec<Option<Entry>>,
     ready: [u64; 8],
+    restricted: u64,
     /// Per level, the ready data of each incremental direction that has
     /// some, in order, and how many they are; and the ready data of the
     /// non-incremental ones, which the round robin serves in full (`N_u`).
@@ -206,7 +207,7 @@ pub(crate) struct Ledger {
     waits: BTreeMap<Instant, u64>,
     loads: Vec<PipeLoad>,
     /// The directions with new data, by how a decision treats them.
-    tags: BTreeMap<Tag, BTreeSet<StreamKey>>,
+    tags: BTreeMap<(Tag, Option<LaneId>), BTreeSet<StreamKey>>,
     /// The entries of the waiting writers whose room depends only on the
     /// bytes they hold, by those bytes, and of the others, with their
     /// streams (while entries are renumbered, two streams may name one for
@@ -284,8 +285,8 @@ impl Ledger {
         }
         self.count_tag(
             key,
-            old.and_then(|e| e.share).map(|s| s.tag),
-            p.share.map(|s| s.tag),
+            old.and_then(|e| e.share).map(|s| (s.tag, s.lane)),
+            p.share.map(|s| (s.tag, s.lane)),
         );
         self.count(old.and_then(|e| e.share), p.share);
         let (a, b) = (old.and_then(|e| e.waiter), p.waiter);
@@ -347,14 +348,20 @@ impl Ledger {
         }
         if let Some(s) = old {
             self.ready[usize::from(s.level)] -= s.ready;
+            if s.restricted {
+                self.restricted -= s.ready;
+            }
             self.lost -= s.lost;
-            self.losing -= u64::from(s.losing);
+            self.losing -= u64::from(matches!(s.tag, Tag::Lost));
             self.small -= u64::from(s.small);
         }
         if let Some(s) = new {
             self.ready[usize::from(s.level)] += s.ready;
+            if s.restricted {
+                self.restricted += s.ready;
+            }
             self.lost += s.lost;
-            self.losing += u64::from(s.losing);
+            self.losing += u64::from(matches!(s.tag, Tag::Lost));
             self.small += u64::from(s.small);
         }
         let ready =
@@ -399,7 +406,12 @@ impl Ledger {
         }
     }
 
-    fn count_tag(&mut self, key: StreamKey, old: Option<Tag>, new: Option<Tag>) {
+    fn count_tag(
+        &mut self,
+        key: StreamKey,
+        old: Option<(Tag, Option<LaneId>)>,
+        new: Option<(Tag, Option<LaneId>)>,
+    ) {
         if old == new {
             return;
         }
@@ -485,6 +497,31 @@ impl Ledger {
         self.sharers.get(usize::from(level)).copied().unwrap_or(0)
     }
 
+    /// Count only the scheduled prefix covered by session credit. The
+    /// aggregate suffices unless credit cuts through a mix of policies.
+    pub(super) fn restricted_within(
+        &self,
+        mut room: u64,
+        ready: u64,
+        queue: impl Iterator<Item = StreamKey>,
+    ) -> u64 {
+        if room >= ready || self.restricted == 0 || self.restricted == ready {
+            return self.restricted.min(room);
+        }
+        let mut restricted = 0;
+        for s in queue.filter_map(|key| self.share(key)) {
+            let n = room.min(s.ready);
+            if s.restricted {
+                restricted += n;
+            }
+            room -= n;
+            if room == 0 {
+                break;
+            }
+        }
+        restricted
+    }
+
     /// Reinjected bytes pending.
     pub(in crate::proto::session) fn lost(&self) -> u64 {
         self.lost
@@ -498,7 +535,7 @@ impl Ledger {
     /// The directions with new data, by how a decision treats them.
     pub(in crate::proto::session) fn tags(
         &self,
-    ) -> impl Iterator<Item = (Tag, &BTreeSet<StreamKey>)> {
+    ) -> impl Iterator<Item = ((Tag, Option<LaneId>), &BTreeSet<StreamKey>)> {
         self.tags
             .iter()
             .filter(|(_, s)| !s.is_empty())
@@ -543,6 +580,7 @@ impl Ledger {
         let entries = |l: &Self| -> Vec<Entry> { l.entries.iter().flatten().copied().collect() };
         debug_assert_eq!(entries(self), entries(fresh), "ledger: stale contributions");
         debug_assert_eq!(self.ready, fresh.ready, "ledger: ready data");
+        debug_assert_eq!(self.restricted, fresh.restricted, "ledger: restricted data");
         debug_assert!(
             self.amounts()
                 .iter()
@@ -592,7 +630,7 @@ impl crate::proto::session::SessionCore {
             self.streams.take_touched(|key, s| {
                 let parts = s
                     .and_then(|s| s.send.as_ref())
-                    .map_or_else(Parts::default, |send| self.parts_of(send));
+                    .map_or_else(Parts::default, |send| self.parts_of(key, send));
                 l.update(key, parts);
             });
         }
@@ -605,14 +643,31 @@ impl crate::proto::session::SessionCore {
     }
 
     /// What a stream contributes to the ledger.
-    fn parts_of(&self, send: &SendPart) -> Parts {
+    fn parts_of(&self, key: StreamKey, send: &SendPart) -> Parts {
+        let mut share = Share::of(
+            send,
+            &self.config.scheduling.scheduler,
+            self.config.scheduling.spread_chunk as u64,
+            self.config.scheduling.redundancy,
+        );
+        if let Some(s) = &mut share {
+            // Read the lane index when the direction changes, not on every
+            // readiness probe. The open batch binds its directions already.
+            let mut lanes = self.atts.iter().filter_map(|a| {
+                let l = a.out()?.lanes()?;
+                let n = l
+                    .bound(key)
+                    .or_else(|| l.in_batch(key).then_some(self.tx_lane))?;
+                Some(PipeId(a.id()).lane(n))
+            });
+            s.lane = lanes.next();
+            // One lane cannot describe the choices on several pipes.
+            if s.tag != Tag::Lost && lanes.next().is_some() {
+                s.tag = Tag::Each;
+            }
+        }
         Parts {
-            share: Share::of(
-                send,
-                &self.config.scheduling.scheduler,
-                self.config.scheduling.spread_chunk as u64,
-                self.config.scheduling.redundancy,
-            ),
+            share,
             waiter: Waiter::of(send),
             copies: send.copies_outstanding(),
         }
@@ -646,7 +701,7 @@ impl crate::proto::session::SessionCore {
         keys.dedup();
         for key in keys {
             if let Some(send) = self.streams.send(key) {
-                fresh.update(key, self.parts_of(send));
+                fresh.update(key, self.parts_of(key, send));
             }
         }
         fresh

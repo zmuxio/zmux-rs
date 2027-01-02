@@ -50,11 +50,11 @@ async fn silent_carriers_leave_room() {
     let budget = MemoryBudget::default();
     let mut limits = ListenerConfig::default();
     limits.memory_budget = Some(budget.clone());
-    limits.limits.first_record_timeout = Duration::from_hours(1);
+    limits.limits.first_record_timeout = Duration::from_secs(3600);
     limits.limits.handshake_timeout = None;
     let most = limits.limits.max_pending.unwrap();
     let mut inbound = config();
-    inbound.multipath.resume_timeout = Some(Duration::from_mins(30));
+    inbound.multipath.resume_timeout = Some(Duration::from_secs(30 * 60));
     let listener = Listener::new(inbound.clone(), limits).unwrap();
 
     let (near, handled) = carrier(&listener, 0);
@@ -108,9 +108,9 @@ async fn silent_carriers_leave_room() {
     handled.await.unwrap().unwrap();
     echo(&new, &accepted).await;
 
-    new.close(0u32.into(), b"").await;
+    let _ = new.close(0u32.into(), b"").await;
     accepted.closed().await;
-    client.close(0u32.into(), b"").await;
+    let _ = client.close(0u32.into(), b"").await;
     server.closed().await;
     drop((new, accepted, client, server, pipe));
     for (near, handled) in silent {

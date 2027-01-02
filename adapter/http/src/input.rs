@@ -8,6 +8,69 @@ use std::task::{Context, Poll, Waker};
 use atomic_waker::AtomicWaker;
 use zmux_http_head::InputCheck;
 
+/// Observe the socket before Hyper wakes the independent stream tasks.
+/// Resetting one request never ends the underlying byte stream.
+pub(crate) struct Transport<I>(pub I, pub zmux::CarrierConnId);
+
+impl<I> Transport<I> {
+    fn observe<T>(&self, result: Poll<std::io::Result<T>>) -> Poll<std::io::Result<T>> {
+        result.map_err(|error| {
+            let cause = zmux::CarrierError::from(error);
+            self.1.connection_failed(cause.clone());
+            cause.into()
+        })
+    }
+}
+
+impl<I: tokio::io::AsyncRead + Unpin> tokio::io::AsyncRead for Transport<I> {
+    fn poll_read(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> Poll<std::io::Result<()>> {
+        let room = buf.remaining();
+        let result = Pin::new(&mut self.0).poll_read(cx, buf);
+        if matches!(result, Poll::Ready(Ok(()))) && room != 0 && buf.remaining() == room {
+            self.1.connection_failed(std::io::ErrorKind::UnexpectedEof);
+        }
+        self.observe(result)
+    }
+}
+
+impl<I: tokio::io::AsyncWrite + Unpin> tokio::io::AsyncWrite for Transport<I> {
+    fn poll_write(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[u8],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write(cx, data);
+        self.observe(result)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.0).poll_flush(cx);
+        self.observe(result)
+    }
+
+    fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<std::io::Result<()>> {
+        let result = Pin::new(&mut self.0).poll_shutdown(cx);
+        self.observe(result)
+    }
+
+    fn poll_write_vectored(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        data: &[std::io::IoSlice<'_>],
+    ) -> Poll<std::io::Result<usize>> {
+        let result = Pin::new(&mut self.0).poll_write_vectored(cx, data);
+        self.observe(result)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.0.is_write_vectored()
+    }
+}
+
 struct Driver<F> {
     task: Option<Pin<Box<F>>>,
     owner: Option<Waker>,
@@ -198,4 +261,20 @@ async fn timer_polls_only_the_http2_socket() {
         Err(oneshot::error::TryRecvError::Empty)
     ));
     assert!(!stream.await.unwrap());
+}
+
+#[tokio::test]
+async fn transport_eof_reaches_every_http2_request_before_hyper() {
+    use tokio::io::AsyncReadExt as _;
+    let id = zmux::CarrierConnId::multiplexed();
+    let other = id.clone();
+    let (io, peer) = tokio::io::duplex(32);
+    let mut socket = Transport(io, id.clone());
+    assert!(id.failure_report(None).is_none());
+    drop(peer);
+    assert_eq!(socket.read(&mut [0; 1]).await.unwrap(), 0);
+    let failure = other.failure_report(None).unwrap();
+    assert_eq!(failure.connection, id);
+    assert_eq!(failure.round.get(), 1);
+    assert_eq!(failure.error.kind(), std::io::ErrorKind::UnexpectedEof);
 }

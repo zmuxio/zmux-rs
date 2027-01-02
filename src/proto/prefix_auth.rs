@@ -27,7 +27,7 @@ pub const PREFIX_AUTH_BINDING_LEN: usize = 32;
 /// Default verifier ceiling on slot tolerance.
 pub const DEFAULT_MAX_SKEW: u32 = 2;
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 const HEADER_VALUE_LEN: usize = oob::encoded_len(PREFIX_TOKEN_LEN);
 
 /// Invalid prefix authentication configuration.
@@ -344,10 +344,10 @@ fn binding_length(binding: &[u8]) -> [u8; 1] {
     [if binding.is_empty() { 0 } else { 32 }]
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 struct CancelAttempt(PrefixDeadline);
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl Drop for CancelAttempt {
     fn drop(&mut self) {
         self.0.cancel();
@@ -361,7 +361,7 @@ impl Drop for CancelAttempt {
 /// independent one-second deadline. A single-use ticket may already be
 /// spent even when the carrier was not admitted. Issue a fresh ticket ID
 /// when replacing it.
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub struct PrefixAuthVerifier {
     store: Arc<dyn PrefixStore>,
     window: PrefixWindow,
@@ -370,7 +370,7 @@ pub struct PrefixAuthVerifier {
     clock: Arc<dyn Fn() -> Option<u64> + Send + Sync>,
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl fmt::Debug for PrefixAuthVerifier {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PrefixAuthVerifier")
@@ -380,7 +380,7 @@ impl fmt::Debug for PrefixAuthVerifier {
     }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl PrefixAuthVerifier {
     /// Configures a verifier with the domain's immutable slot parameters.
     ///
@@ -463,7 +463,7 @@ impl PrefixAuthVerifier {
         if repeated { None } else { field.flatten() }
     }
 
-    pub(crate) async fn redeem(
+    pub(crate) async fn redeem<D: crate::driver::handle::Driver>(
         &self,
         info: &CarrierInfo,
         prefix: &[u8],
@@ -519,14 +519,14 @@ impl PrefixAuthVerifier {
         if attempt.ended() {
             return None;
         }
-        let committed = self.commit(attempt, claim, worker).await;
+        let committed = self.commit::<D>(attempt, claim, worker).await;
         committed.then_some((
             if info.is_head() { 0 } else { PREFIX_TOKEN_LEN },
             (self.binding == PrefixBinding::Bound).then_some(id),
         ))
     }
 
-    async fn commit(
+    async fn commit<D: crate::driver::handle::Driver>(
         &self,
         attempt: PrefixDeadline,
         mut claim: PrefixClaim,
@@ -538,7 +538,7 @@ impl PrefixAuthVerifier {
         let utc = self.clock.clone();
         let slot_seconds = self.window.slot_seconds();
         let (result, wait) = tokio::sync::oneshot::channel();
-        tokio::spawn(async move {
+        D::spawn_controller(async move {
             let _worker = worker;
             if attempt.ended() {
                 return;
@@ -550,7 +550,7 @@ impl PrefixAuthVerifier {
             let mut result = result;
             let received = tokio::select! {
                 result = super::decision::host_future(|| store.claim(attempt.clone(), claim)) => result,
-                () = attempt.clock.sleep_until(attempt.at) => {
+                () = crate::driver::deadline::sleep::<D>(&attempt.clock, attempt.at) => {
                     attempt.cancel();
                     None
                 },
@@ -574,7 +574,7 @@ impl PrefixAuthVerifier {
                     result = super::decision::host_future(|| store.resolve(resolve.clone(), claim)) => {
                         result.is_some_and(|answer| matches!(answer, Ok(true))) && !resolve.ended()
                     },
-                    () = resolve.clock.sleep_until(Some(at)) => false,
+                    () = crate::driver::deadline::sleep::<D>(&resolve.clock, Some(at)) => false,
                 }
             };
             let _ = result.send(accepted && !attempt.ended());
@@ -583,7 +583,7 @@ impl PrefixAuthVerifier {
     }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 fn outer_match<'a>(
     generations: &'a [PrefixGeneration],
     token: &[u8; PREFIX_TOKEN_LEN],
@@ -600,7 +600,7 @@ fn outer_match<'a>(
     if unique { selected } else { None }
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 fn match_slot(
     ticket: &PrefixTicket,
     token: &[u8; PREFIX_TOKEN_LEN],
@@ -619,7 +619,7 @@ fn match_slot(
     })
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 fn slot_trials(
     current: u64,
     skew: u32,

@@ -115,6 +115,16 @@ fn allocations<R>(f: impl FnOnce() -> R) -> (R, u64) {
     (r, ALLOCATIONS.with(Cell::get) - before)
 }
 
+/// The default windows without growth. The logs of what is in flight take
+/// more pages as a window grows, which is no allocation per frame.
+fn fixed_windows() -> zmux::Config {
+    let mut config = zmux::Config::default();
+    let w = &mut config.windows;
+    w.max_connection_receive_window = zmux::Cap::Fixed(w.initial_connection_receive_window);
+    w.max_stream_receive_window = zmux::Cap::Fixed(w.initial_stream_receive_window);
+    config
+}
+
 const ACK_ENTRIES: [PipeAckEntry; 3] = [
     PipeAckEntry {
         pipe_id: 0,
@@ -416,7 +426,7 @@ mod core_bulk {
 
     /// A pair whose B takes four unidirectional streams at once.
     fn pair() -> Pair {
-        let mut b = Config::default();
+        let mut b = super::fixed_windows();
         b.max_incoming_uni_streams = zmux::UniCredit::Limit(4);
         Pair::new(Config::default(), b)
     }
@@ -434,7 +444,7 @@ mod core_bulk {
         let mut sink = [0u8; 16 * 1024];
         let mut written = 0;
         let mut read = 0;
-        let records_before = p.a.stats().records_sent;
+        let records_before = p.a.diagnostics().records_sent;
         while read < total {
             while written < total {
                 let n = match shared {
@@ -462,7 +472,7 @@ mod core_bulk {
             }
             p.pump();
         }
-        (read, p.a.stats().records_sent - records_before)
+        (read, p.a.diagnostics().records_sent - records_before)
     }
 
     /// Requests and responses on new bidirectional streams, both ends;
@@ -615,8 +625,8 @@ mod core_bulk {
         ticking_transfer(&mut p, send, &mut recv, 64 << 20, &shared);
         let ((), n) =
             super::allocations(|| ticking_transfer(&mut p, send, &mut recv, 256 << 20, &shared));
-        let stats = p.a.stats();
-        assert!(stats.min_rtt.is_some(), "no RTT sample from PIPE_ACK");
+        let base = p.a.pipe_stats(P0).unwrap().rtt.base;
+        assert!(base.at().is_some(), "no RTT sample from PIPE_ACK");
         assert_eq!(n, 0, "{n} allocations with acknowledgements flowing");
     }
 }
@@ -639,6 +649,9 @@ mod core_multipath {
     const BS: Framing = Framing::ByteStream;
     const MIB: usize = 1 << 20;
     const IDLE_RECEIVE_LIMIT: usize = 8 * MIB;
+    /// What a pipe without a current rate is given at a time. It arrives in
+    /// pieces that are copied: each can take a block and its shared handle.
+    const SMALL_BATCH: usize = 4096;
 
     #[derive(Clone, Copy)]
     enum Load {
@@ -670,6 +683,8 @@ mod core_multipath {
         out: TransmitBuf,
         wire: Vec<u8>,
         now: Instant,
+        /// The batches of the sender of at most [`SMALL_BATCH`] so far.
+        small: u64,
     }
 
     fn config(policy: &Scheduler) -> Config {
@@ -710,6 +725,7 @@ mod core_multipath {
                 out: TransmitBuf::default(),
                 wire: Vec::with_capacity(512 * 1024),
                 now,
+                small: 0,
             };
             p.pump();
             assert!(p.a.is_multipath() && p.b.is_multipath());
@@ -743,7 +759,8 @@ mod core_multipath {
             p
         }
 
-        /// Moves everything both sides have to send on every pipe.
+        /// Moves everything both sides have to send on every pipe. Each batch
+        /// takes its time, so that the pipes show a rate.
         fn pump(&mut self) {
             loop {
                 let mut progress = false;
@@ -762,6 +779,8 @@ mod core_multipath {
                             }
                             self.wire.clear();
                             self.out.copy_to_vec(&mut self.wire);
+                            self.small += u64::from(dir && self.wire.len() <= SMALL_BATCH);
+                            self.now += Duration::from_micros(10);
                             let used = to.receive_in_place(pipe, &self.wire, self.now);
                             assert_eq!(used, self.wire.len());
                             let len = self.out.stream_len();
@@ -835,7 +854,7 @@ mod core_multipath {
         let before: Vec<u64> = p
             .pipes
             .iter()
-            .map(|&q| p.a.pipe_info(q).unwrap().bytes_sent)
+            .map(|&q| p.a.pipe_stats(q).unwrap().send.as_ref().unwrap().bytes_sent)
             .collect();
         let (read, n) = super::allocations(|| transfer(&mut p, send, &mut recv, 128 * MIB, load));
         assert_eq!(read, 128 * MIB);
@@ -843,20 +862,30 @@ mod core_multipath {
             .pipes
             .iter()
             .zip(&before)
-            .map(|(&q, b)| p.a.pipe_info(q).unwrap().bytes_sent - b)
+            .map(|(&q, b)| p.a.pipe_stats(q).unwrap().send.as_ref().unwrap().bytes_sent - b)
             .collect();
         // The round robin alternates; `spread-eta` picks the pipe with the
-        // earliest arrival, which here (no delay) may stay one.
-        if !matches!(policy, Scheduler::SpreadEta) {
+        // earliest arrival, which here (no delay) may stay one. By the rate, a
+        // pipe that was never measured gets nothing while another has room.
+        if matches!(policy, Scheduler::SpreadRoundRobin) {
             assert!(
                 sent.iter().all(|&s| s > MIB as u64),
                 "{policy:?}: not spread: {sent:?}"
             );
         }
+        let small = p.small;
         let (read, steady) =
             super::allocations(|| transfer(&mut p, send, &mut recv, 128 * MIB, load));
         assert_eq!(read, 128 * MIB);
-        assert!(p.a.stats().min_rtt.is_some(), "no PIPE_ACK RTT sample");
+        assert!(
+            p.a.pipe_stats(PipeId::new(0))
+                .unwrap()
+                .rtt
+                .base
+                .at()
+                .is_some(),
+            "no PIPE_ACK RTT sample"
+        );
 
         match load {
             Load::Clocked => {
@@ -868,10 +897,11 @@ mod core_multipath {
                 );
             }
             Load::Saturated => {
-                assert_eq!(p.b.stats().recv_buffered, 0);
-                eprintln!("{policy:?}: {n}/{steady} allocations");
+                assert_eq!(p.b.stats().receive.bytes_unread, 0);
+                let small = p.small - small;
+                eprintln!("{policy:?}: {n}/{steady} allocations, {small} small batches");
                 assert!(
-                    steady <= 4,
+                    steady <= 4 + 2 * small,
                     "{policy:?}: {steady} allocations for the next saturated 128 MiB"
                 );
                 drop(p);
@@ -981,7 +1011,7 @@ mod driver {
                     }
                 }
             }
-            client.close(VarInt::ZERO, b"").await;
+            let _ = client.close(VarInt::ZERO, b"").await;
             let _ = tokio::join!(client.closed(), server.closed());
             echo.await.unwrap();
         });
@@ -1010,11 +1040,12 @@ mod driver {
                 let server = tokio::spawn(Session::start(
                     PipeIo::new(b),
                     zmux::Role::Server,
-                    Config::default(),
+                    crate::fixed_windows(),
                 ));
-                let client = Session::start(PipeIo::new(a), zmux::Role::Client, Config::default())
-                    .await
-                    .unwrap();
+                let client =
+                    Session::start(PipeIo::new(a), zmux::Role::Client, crate::fixed_windows())
+                        .await
+                        .unwrap();
                 (client, server.await.unwrap().unwrap())
             }
             let (a, ra) = pair().await;
@@ -1042,13 +1073,13 @@ mod driver {
                     Session::start(
                         zmux::stream_pipe(s, r),
                         zmux::Role::Server,
-                        Config::default(),
+                        crate::fixed_windows(),
                     )
                     .await
                     .unwrap()
                 });
                 let pipe = a.open_pipe_stream(&zmux::Preamble::new()).await.unwrap();
-                let x = Session::start(pipe, zmux::Role::Client, Config::default())
+                let x = Session::start(pipe, zmux::Role::Client, crate::fixed_windows())
                     .await
                     .unwrap();
                 (x, accept.await.unwrap())
@@ -1328,6 +1359,32 @@ mod steady_state {
             }
             assert!(total <= 2, "{total} allocations for 512 writes");
             drop((send, recv, client, server));
+        });
+    }
+
+    /// Snapshots taken over and over in the memory of one allocate nothing.
+    #[test]
+    fn a_reused_snapshot_does_not_allocate() {
+        let _serial = serial();
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let (a, b) = tokio::io::duplex(256 * 1024);
+            let (client, server) = tokio::join!(
+                Session::start(PipeIo::new(a), zmux::Role::Client, Config::default()),
+                Session::start(PipeIo::new(b), zmux::Role::Server, Config::default()),
+            );
+            let (client, server) = (client.unwrap(), server.unwrap());
+            let mut snapshot = client.snapshot();
+            let ((), n) = allocations(|| {
+                for _ in 0..1000 {
+                    client.snapshot_into(&mut snapshot);
+                }
+            });
+            assert_eq!((snapshot.pipes.len(), n), (1, 0));
+            drop((client, server));
         });
     }
 

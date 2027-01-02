@@ -145,7 +145,7 @@ async fn carriers_go_with_the_session_task() {
     s2.write_all(b"pong").await.unwrap();
     recv.read_exact(&mut buf).await.unwrap();
     // Every handle is kept; the sessions close.
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closing().await;
     server.closing().await;
     let start = Instant::now();
@@ -198,7 +198,7 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
         .await
         .unwrap();
     client.pipe(PipeId::new(0)).unwrap().abort().unwrap();
-    let active = |s: &Session| s.stats().streams_active;
+    let active = |s: &Session| s.stats().streams.active;
     for round in 0..4 {
         let (mut w, r) = client.open_bi(None).await.unwrap();
         w.write_all(b"unfinished").await.unwrap();
@@ -231,6 +231,6 @@ async fn dropped_streams_are_released_after_pipe_0_went() {
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
     }
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
 }

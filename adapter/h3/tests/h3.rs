@@ -100,7 +100,8 @@ async fn connect_and_serve() {
     let opts = Options::default();
     let h3 = H3::new(Config::default(), &opts);
     let client = async {
-        let pipe = zmux_h3::dial(&h3.client, h3.addr, h3.uri.clone(), &opts)
+        let addresses = [SocketAddr::from(([0; 8], 443)), h3.addr];
+        let pipe = zmux_h3::dial(&h3.client, &addresses[..], h3.uri.clone(), &opts)
             .await
             .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
         Session::start(pipe, zmux::Role::Client, Config::default()).await
@@ -111,7 +112,7 @@ async fn connect_and_serve() {
     assert_kind([&client, &server], zmux::CarrierKind::Http3);
     transfer(&client, &server, 2, 256 << 10).await;
     transfer(&server, &client, 2, 256 << 10).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closing())
         .await
         .expect("closed");
@@ -146,16 +147,13 @@ async fn client_lanes_and_a_second_pipe_on_further_requests() {
     let ss = h3.listener.accept().await.unwrap();
     assert_eq!(cs.info().multipath, zmux::Multipath::InUse);
     transfer(&cs, &ss, 8, 1 << 20).await;
+    assert!(cs.pipes()[0].lanes().send.len() > 1, "no lane was opened");
     assert!(
-        cs.observation().pipe_stats()[0].lanes_out > 1,
-        "no lane was opened"
-    );
-    assert!(
-        ss.observation().pipe_stats()[0].lanes_in > 1,
+        ss.pipes()[0].lanes().receive.len() > 1,
         "no lane was accepted"
     );
     assert_eq!(
-        ss.observation().pipe_stats()[0].lanes_out,
+        ss.pipes()[0].lanes().send.len(),
         1,
         "a server opens no lanes"
     );
@@ -170,7 +168,7 @@ async fn client_lanes_and_a_second_pipe_on_further_requests() {
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     h3.stop().await;
 }
 
@@ -209,7 +207,7 @@ async fn a_bound_join_on_a_further_request() {
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     h3.stop().await;
 }
 
@@ -254,7 +252,7 @@ async fn the_exporter_does_not_keep_the_connection() {
             .unwrap()
     );
     drop(client);
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     exporter_goes_away(&cs).await;
     exporter_goes_away(&ss).await;
     h3.stop().await;
@@ -379,11 +377,50 @@ async fn admitted_requests_with_tokens_on_pipes_and_lanes() {
         .unwrap();
     transfer(&cs, &ss, 8, 1 << 20).await;
     assert!(
-        ss.observation().pipe_stats()[0].lanes_in > 1,
+        ss.pipes()[0].lanes().receive.len() > 1,
         "no lane was accepted"
     );
     transfer(&ss, &cs, 2, 64 << 10).await;
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
+    h3.stop().await;
+}
+
+/// The client's further header fields reach the server on a pipe's request;
+/// one that frames the message is refused.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn requests_carry_the_clients_headers() {
+    let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let fields = seen.clone();
+    let admission = Admission::new(0, move |info, _| {
+        info.for_each_header(|n, v| fields.lock().unwrap().push((n.to_owned(), v.to_vec())));
+        AdmissionVerdict::accept(0)
+    });
+    let h3 = H3::admitted(Config::default(), admission, &Options::default());
+    let headers = |name| {
+        let value = http::HeaderValue::from_static("key");
+        http::HeaderMap::from_iter([(http::HeaderName::from_static(name), value)])
+    };
+    let client = h3
+        .h3_client(&Options::default().with_headers(headers("x-gateway")))
+        .await;
+    let pipe = client.open_pipe(&zmux::DialRequest::bidi()).await.unwrap();
+    let (client, server) = tokio::join!(
+        Session::start(pipe, zmux::Role::Client, Config::default()),
+        h3.listener.accept()
+    );
+    let (client, _server) = (client.unwrap(), server.unwrap());
+    let field = ("x-gateway".to_owned(), b"key".to_vec());
+    assert!(seen.lock().unwrap().contains(&field));
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
+
+    let refused = h3
+        .h3_client(&Options::default().with_headers(headers("content-length")))
+        .await;
+    let e = refused
+        .open_pipe(&zmux::DialRequest::bidi())
+        .await
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput);
     h3.stop().await;
 }
 
@@ -806,6 +843,8 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
         endpoint.rebind(socket).unwrap();
         transfer(&first, &first_remote, 1, 128).await;
         assert_eq!(peer.remote_address(), migrated);
+        // Another port of the same host is no other network.
+        assert_eq!(generations(&[&first, &first_remote]), [0, 0]);
         assert_eq!(one.connection().stable_id(), host.stable_id());
         assert_eq!(
             carrier_sample(&first).await.carrier_id,
@@ -816,13 +855,35 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
             remote_sample.carrier_id
         );
 
-        first.close(zmux::VarInt::ZERO, b"").await;
+        // The whole of 127/8 is local on Linux only.
+        #[cfg(target_os = "linux")]
+        {
+            let socket = std::net::UdpSocket::bind("127.0.0.2:0").unwrap();
+            let migrated = socket.local_addr().unwrap();
+            endpoint.rebind(socket).unwrap();
+            let moved = [&first_remote, &second_remote, &third_remote];
+            while generations(&moved) != [1, 1, 1] {
+                transfer(&first, &first_remote, 1, 128).await;
+                transfer(&second, &second_remote, 1, 128).await;
+                transfer(&third, &third_remote, 1, 128).await;
+            }
+            assert_eq!(peer.remote_address(), migrated);
+            transfer(&first, &first_remote, 1, 128).await;
+            assert_eq!(generations(&moved), [1, 1, 1]);
+            // Quinn does not show a client that its own address changed.
+            assert_eq!(generations(&[&first]), [0]);
+            first.network_changed();
+            assert_eq!(generations(&[&first, &second]), [1, 0]);
+            transfer(&first, &first_remote, 1, 128).await;
+        }
+
+        let _ = first.close(zmux::VarInt::ZERO, b"").await;
         let _ = first.closed().await;
         drop(one);
         assert!(host.close_reason().is_none());
         transfer(&second, &second_remote, 1, 128).await;
-        second.close(zmux::VarInt::ZERO, b"").await;
-        third.close(zmux::VarInt::ZERO, b"").await;
+        let _ = second.close(zmux::VarInt::ZERO, b"").await;
+        let _ = third.close(zmux::VarInt::ZERO, b"").await;
         let _ = tokio::join!(second.closed(), third.closed());
         drop((two, other));
         assert!(host.close_reason().is_none());
@@ -835,17 +896,26 @@ async fn host_connections_bind_request_identity_across_reuse_and_migration() {
     .unwrap();
 }
 
+/// The path generation of each session's pipe.
+fn generations(sessions: &[&Session]) -> Vec<u64> {
+    let of = |session: &&Session| session.snapshot().pipes[0].generation;
+    sessions.iter().map(of).collect()
+}
+
 async fn carrier_sample(session: &Session) -> zmux::CarrierSample {
     loop {
-        if let Some(sample) = session
-            .observation()
-            .pipe_stats()
-            .into_iter()
-            .find_map(|stats| stats.carrier_sample)
-            && matches!(sample.counts, Some(zmux::CarrierCounts::Quic { packets_sent, .. }) if packets_sent > 0)
+        let snapshot = session.snapshot();
+        let send = snapshot.pipes[0].send.as_ref().unwrap();
+        if let Some(sample) = snapshot
+            .carriers
+            .iter()
+            .find(|sample| Some(&sample.carrier_id) == send.carrier_id.as_ref())
+            .cloned()
+            && let Some(counters) = sample.counters.get()
+            && counters.sent > 0
         {
+            assert_eq!(counters.unit, zmux::LossUnit::QuicPackets);
             assert_eq!(sample.source, zmux::CarrierSource::Quinn);
-            assert_eq!(sample.direction, zmux::PipeDirection::Out);
             return sample;
         }
         tokio::task::yield_now().await;
@@ -894,11 +964,13 @@ async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() 
         }
         let (c, s) = (client.stats(), server.stats());
         let native = carrier.connection().stats();
+        for session in [&client, &server] {
+            let details = session.diagnostics().datagrams;
+            assert_eq!((details.sent_natively, details.received_natively), (0, 0));
+        }
         for (after, before) in [(&c, &before_client), (&s, &before_server)] {
-            assert_eq!(after.datagrams_sent_channel, 0);
-            assert_eq!(after.datagrams_received_channel, 0);
-            assert_eq!(after.datagrams_sent - before.datagrams_sent, 20);
-            assert_eq!(after.datagrams_received - before.datagrams_received, 20);
+            assert_eq!(after.datagrams.sent - before.datagrams.sent, 20);
+            assert_eq!(after.datagrams.received - before.datagrams.received, 20);
         }
         assert_eq!(
             native.frame_tx.datagram - before_native.frame_tx.datagram,
@@ -908,7 +980,7 @@ async fn datagrams_ride_records_of_the_request_despite_http_datagram_settings() 
             native.frame_rx.datagram - before_native.frame_rx.datagram,
             0
         );
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = server.closing().await;
         h3.stop().await;
     })
@@ -967,7 +1039,7 @@ async fn the_source_behind_a_trusted_proxy_is_the_forwarded_client() {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }
 
@@ -1384,7 +1456,7 @@ async fn admission_and_selection_see_the_server_name() {
             *seen.lock().unwrap(),
             vec![expected; 1 + usize::from(admit)]
         );
-        session.close(zmux::VarInt::ZERO, b"").await;
+        let _ = session.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     }
@@ -1451,7 +1523,7 @@ async fn the_server_name_is_the_uri_host_unless_set() {
                 .await
                 .unwrap();
             listener.accept().await.unwrap();
-            session.close(zmux::VarInt::ZERO, b"").await;
+            let _ = session.close(zmux::VarInt::ZERO, b"").await;
         }
         // An IP address is verified but never sent as a server name.
         let sent = Some(certificate).filter(|c| *c != "::1").map(Arc::from);
@@ -1568,7 +1640,7 @@ async fn leased_request_credentials() {
             .unwrap();
         let server = h3.listener.accept().await.unwrap();
         transfer(&client, &server, 1, 1024).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     }
     h3.stop().await;
 }

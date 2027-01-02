@@ -186,7 +186,7 @@ async fn stream_getters_after_the_session_closed_return_the_last_value() {
     let asked_ok = recv.set_peer_priority(asked).is_ok();
     let peer = recv.peer_priority();
 
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     drop(server);
 
@@ -230,7 +230,7 @@ fn blocking_stream_getters_after_the_session_closed_return_the_last_value() {
     let (initial, _) = recv.receive_window();
     recv.set_receive_window(initial + 1024, initial + 2048)
         .unwrap();
-    client.close(zmux::VarInt::ZERO, b"");
+    let _ = client.close(zmux::VarInt::ZERO, b"");
     let _ = client.closed();
     assert_eq!(send.priority(), want);
     assert_eq!(send.send_buffer(), 1 << 19);
@@ -299,7 +299,7 @@ async fn stream_handle_getters_read_without_a_part() {
     drop((send, recv));
     check(&handle);
     assert_eq!(handle.peer_priority(), peer);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     drop(server);
     check(&handle);

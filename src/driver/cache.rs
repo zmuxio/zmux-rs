@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::num::NonZeroUsize;
 use std::ops::{Deref, DerefMut};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -14,17 +14,20 @@ use time::OffsetDateTime;
 
 use crate::{Backoff, CarrierKind, InvalidConfig};
 
-use super::capacity_change::{OpenerAdmission, RetryAdmission};
+use super::capacity_change::RetryAdmission;
 use super::choice::Candidate;
 use super::handle::Driver;
 use super::retry::{
-    CooldownReason, Cooling, DROP_WINDOW, HEALTH_RESET, LocalCooldown, RecoveryCadence, millis,
+    CooldownReason, Cooling, DROP_WINDOW, DropRun, HEALTH_RESET, LocalCooldown, OpenPause,
+    RECOVERY_BACKOFF, RecoveryCadence, ShortDropPolicy, millis,
 };
 
 /// Default resident entry bound of [`CarrierCacheConfig::max_entries`].
 pub const DEFAULT_CARRIER_CACHE_ENTRIES: NonZeroUsize = NonZeroUsize::new(4096).unwrap();
 /// Default byte bound of [`CarrierCacheConfig::import_byte_limit`] (16 MiB).
 pub const DEFAULT_CARRIER_CACHE_IMPORT_BYTES: usize = 16 << 20;
+/// A usual backlog for [`CarrierCache::subscribe_cooldown`].
+pub const DEFAULT_COOLDOWN_BACKLOG: NonZeroUsize = NonZeroUsize::new(64).unwrap();
 /// Default row bound of [`CarrierCacheConfig::import_limit`].
 pub const DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES: usize = 65_536;
 
@@ -32,19 +35,20 @@ pub(super) type Key = (String, CarrierKind, String);
 
 /// How one observation is committed, beyond its outcome and sample.
 struct Write<'a> {
-    target: Option<&'a crate::HttpTarget>,
     clock: Option<Clock>,
     start_cooling: bool,
     journal: Option<&'a mut OutageJournal>,
+    /// The attempt the outcome is of.
+    attempt: Option<&'a AttemptTicket>,
 }
 
 impl Write<'_> {
     const fn new(start_cooling: bool) -> Self {
         Self {
-            target: None,
             clock: None,
             start_cooling,
             journal: None,
+            attempt: None,
         }
     }
 }
@@ -64,11 +68,35 @@ pub struct CarrierCacheConfig {
     pub drop_window: Duration,
     /// Lifetime of performance evidence without an estimator expiry, 60 s by default.
     pub performance_window: Duration,
-    /// Continuous full-direction health needed to clear cooldown, 10 min by default.
+    /// Continuous health or fault-free time after a sampled wait that clears
+    /// ordinary cooldown, 10 min by default.
     pub health_reset: Duration,
     /// Retry delay, doubling from 1 s to 6 h with up to 20% downward jitter by default.
     pub backoff: Backoff,
-    short_drop_resilient: bool,
+    /// Paces the attempts of a session that misses a needed direction, from
+    /// 1 s to 60 s with a jitter of 0.5 by default. The first starts at
+    /// once. Later ones keep apart by half of the time since then, within
+    /// these bounds and less up to the jitter share: close together early in
+    /// an outage and sparse in a long one. A session thus returns within half
+    /// of the outage again, or within the maximum. Pipes that a peer accepts
+    /// and drops within [`drop_window`](Self::drop_window) are replaced less
+    /// and less often too, up to that window apart even where the maximum is
+    /// less. The sessions that share a
+    /// cache key share its attempts, one at a time. In a long outage `n`
+    /// hosts dial a peer up to `4n / (3 * max)` times a second at the default
+    /// jitter, fewer by the time an attempt takes.
+    ///
+    /// When the host opens a session, a candidate that failed is tried after
+    /// a short pause instead of its cooldown: the minimum, less up to the
+    /// jitter share, from the failure. After a recent failure or while the
+    /// candidate cools, an open also waits for up to the jitter share of the
+    /// minimum from its call, so that hosts that lost the same peer and open
+    /// again at the same moments spread their attempts. A candidate that
+    /// cools is held back behind the others for at most the maximum.
+    pub recovery_backoff: Backoff,
+    /// A longer wait for a carrier whose sessions keep ending early, off by
+    /// default ([`Self::with_short_drop_resilience`]).
+    pub short_drops: Option<ShortDropPolicy>,
     /// Optional positive multiplicative priors by carrier kind.
     pub kind_priors: HashMap<CarrierKind, f64>,
     /// Maximum number of rows accepted per imported snapshot; `None` is
@@ -123,21 +151,38 @@ impl CarrierCacheConfig {
         let Some(RttQuantizer(map)) = &self.quantize_rtt else {
             return seconds;
         };
-        let mapped = map(Duration::from_secs_f64(seconds.max(0.0))).as_secs_f64();
+        let measured = Duration::try_from_secs_f64(seconds).unwrap_or(Duration::MAX);
+        let mapped = map(measured).as_secs_f64();
         if mapped > 0.0 { mapped } else { seconds }
     }
 
-    /// Enables the short-drop profile, off by default. Uses 30 s to 30 min
-    /// with ±20% jitter and a 10 min floor after three short drops in 10 min.
+    /// With `policy` for short drops. A backoff left at its default becomes
+    /// 30 s to 30 min with ±20% jitter; one the host set, before or after,
+    /// stays as it is.
     #[must_use]
-    pub fn with_short_drop_resilience(mut self) -> Self {
-        self.backoff = Self::short_drop_backoff();
-        self.short_drop_resilient = true;
+    pub fn with_short_drop_resilience(mut self, policy: ShortDropPolicy) -> Self {
+        if self.backoff == Self::default_backoff() {
+            self.backoff = Self::short_drop_backoff();
+        }
+        self.short_drops = Some(policy);
         self
     }
 
+    /// The backoff with the longest nominal wait a round may draw.
+    fn longest_backoff(&self) -> Backoff {
+        let mut longest = self.backoff;
+        if let Some(policy) = self.short_drops {
+            longest.max = longest.max.max(policy.wait);
+        }
+        longest
+    }
+
+    fn default_backoff() -> Backoff {
+        Backoff::new(crate::DEFAULT_MIN_BACKOFF, Duration::from_secs(6 * 3600))
+    }
+
     fn short_drop_backoff() -> Backoff {
-        let mut backoff = Backoff::new(Duration::from_secs(30), Duration::from_mins(30));
+        let mut backoff = Backoff::new(Duration::from_secs(30), Duration::from_secs(30 * 60));
         backoff.jitter_up = crate::DEFAULT_BACKOFF_JITTER;
         backoff
     }
@@ -201,12 +246,13 @@ impl Default for CarrierCacheConfig {
             clock_domain: crate::ClockDomain::default(),
             wall_clock: None,
             recovery_sample: crate::backoff::random_fraction,
-            half_life: Duration::from_hours(6),
+            half_life: Duration::from_secs(6 * 3600),
             drop_window: DROP_WINDOW,
-            performance_window: Duration::from_mins(1),
+            performance_window: Duration::from_secs(60),
             health_reset: HEALTH_RESET,
-            backoff: Backoff::new(crate::DEFAULT_MIN_BACKOFF, Duration::from_hours(6)),
-            short_drop_resilient: false,
+            backoff: Self::default_backoff(),
+            recovery_backoff: RECOVERY_BACKOFF,
+            short_drops: None,
             kind_priors: HashMap::new(),
             import_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES),
             import_byte_limit: Some(DEFAULT_CARRIER_CACHE_IMPORT_BYTES),
@@ -277,7 +323,7 @@ pub enum CarrierMeasurementSource {
 pub(super) struct CarrierRank {
     pub(super) score: f64,
     pub(super) reliability: f64,
-    pub(super) attempts: u64,
+    pub(super) upgrade_ready: bool,
     pub(super) retry_at: Option<Instant>,
 }
 
@@ -682,13 +728,16 @@ impl Performance {
 #[serde(default)]
 struct Entry {
     history: History,
+    /// Youngest first, relative to `success_anchor` in memory and export time on disk.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    success_ages_ns: Vec<i64>,
+    #[serde(skip)]
+    success_anchor: Option<Instant>,
     cooling: Cooling<Point>,
     #[serde(rename = "rtt_seconds")]
     rtt: Performance,
     #[serde(rename = "rate_bytes_per_second")]
     rate: Performance,
-    #[serde(skip)]
-    url: Option<String>,
     #[serde(skip)]
     pins: Pins,
     /// Resident identity, assigned on insertion and never reused.
@@ -696,8 +745,6 @@ struct Entry {
     id: u64,
     #[serde(skip)]
     recovery: RecoveryCadence,
-    #[serde(skip)]
-    physical_failures: HashMap<crate::CarrierConnId, std::num::NonZeroU64>,
     #[serde(skip)]
     hard_retry: Option<Instant>,
     #[serde(skip)]
@@ -707,35 +754,84 @@ struct Entry {
     #[serde(skip)]
     last_fault: Option<Instant>,
     #[serde(skip)]
-    prior_fault: Option<Instant>,
+    drops: Option<DropRun>,
+    #[serde(skip)]
+    pause: Option<OpenPause>,
+    /// How long the last attempts that succeeded took, newest first.
+    #[serde(skip)]
+    took: [Duration; 2],
+    #[serde(skip)]
+    change: NetworkChange,
     /// The start opportunity each demand identity and slot last counted:
     /// the one place of the once-per-opportunity rule.
     #[serde(skip)]
     counted: Vec<CountedStart>,
 }
 
-/// What a blocked start is, for its count: a recovery start counts only
-/// once it is due, at the later of its scheduled retry (capped by the dial
-/// gate's `cutoff`) and its race `stagger`.
+/// What [`CarrierCache::network_changed`] granted a key.
+#[derive(Debug, Clone, Copy, Default)]
+struct NetworkChange {
+    /// An attempt may start without waiting for the earlier ones,
+    due: bool,
+    /// but not before this: the least distance from the last one granted.
+    from: Option<Instant>,
+}
+
+/// What a start is for, which says what may hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum StartKind {
+    /// The host opens a session: the open itself orders the candidates by
+    /// their cooldown and paces them ([`CarrierCache::open_times`]).
+    Open,
+    /// Growth, rotation or an upgrade: cooldown holds it.
     Ordinary,
+    /// A missing direction: the recovery cadence holds it, bounded by the
+    /// session's `grace`. Its count also waits for the race `stagger`.
     Recovery {
-        cutoff: Option<Instant>,
+        grace: Option<Instant>,
         stagger: Option<Instant>,
     },
 }
 
 impl StartKind {
-    pub(super) const fn of(
-        recovery: bool,
-        cutoff: Option<Instant>,
-        stagger: Option<Instant>,
-    ) -> Self {
-        if recovery {
-            Self::Recovery { cutoff, stagger }
+    /// A recovery start of a session without a known grace deadline.
+    #[cfg(test)]
+    pub(super) const RECOVERY: Self = Self::Recovery {
+        grace: None,
+        stagger: None,
+    };
+
+    /// The time gate on `entry` besides its cooldown: the recovery wait, and
+    /// for every start the distance that a network change leaves.
+    fn time_gate(self, entry: &Entry) -> Option<Instant> {
+        let change = entry.change.from.filter(|_| entry.change.due);
+        match self {
+            Self::Recovery { grace, .. } => entry.recovery.gate(grace).max(change),
+            Self::Open | Self::Ordinary => change,
+        }
+    }
+}
+
+/// How a host's open regards a key.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct OpenTimes {
+    /// The end of the pause after the last failure.
+    pub(super) ready: Option<Instant>,
+    /// The end of its cooldown, when it cools.
+    pub(super) until: Option<Instant>,
+    /// When the cooldown stops to hold it back behind others.
+    pub(super) held: Option<Instant>,
+    /// Whether the cooldown is a refusal's.
+    refused: bool,
+}
+
+impl OpenTimes {
+    /// What the pause or the cooldown counts as.
+    pub(super) const fn reason(&self) -> crate::control::ControllerBlock {
+        if self.refused {
+            crate::control::ControllerBlock::RefusalBackoff
         } else {
-            Self::Ordinary
+            crate::control::ControllerBlock::Cooling
         }
     }
 }
@@ -755,9 +851,8 @@ impl Entry {
     /// demand identities go.
     ///
     /// A recovery start counts only while its demand holds the key and it
-    /// is due: its initial opportunity or scheduled retry (capped by the
-    /// dial gate's cutoff) and its race stagger both arrived. Waiting for
-    /// that time is no suppression.
+    /// is due: its initial opportunity or scheduled retry and its race
+    /// stagger both arrived. Waiting for that time is no suppression.
     fn suppress_start(
         &mut self,
         opportunity: Option<&super::controller::domain::StartOpportunity>,
@@ -765,9 +860,10 @@ impl Entry {
         now: Instant,
         reason: crate::control::ControllerBlock,
     ) {
-        if let StartKind::Recovery { cutoff, stagger } = start
+        if let StartKind::Recovery { stagger, .. } = start
             && (opportunity.is_some_and(|o| !o.recovery_held)
-                || recovery_gate(&self.recovery, cutoff)
+                || start
+                    .time_gate(self)
                     .max(stagger)
                     .is_some_and(|due| now < due))
         {
@@ -809,7 +905,49 @@ impl Entry {
         .any(|point| point.at != zero_time())
     }
 
-    fn export(mut self, now: Instant) -> Self {
+    fn success_elapsed(&self, now: Instant) -> Duration {
+        self.success_anchor
+            .map_or(Duration::ZERO, |at| now.saturating_duration_since(at))
+    }
+
+    fn advance_successes(&mut self, now: Instant, elapsed: Duration, half_life: Duration) {
+        self.success_ages_ns.retain_mut(|ns| {
+            let age = Duration::from_nanos(ns.unsigned_abs()).saturating_add(elapsed);
+            *ns = nanos(age);
+            age < half_life
+        });
+        self.success_anchor = Some(now);
+    }
+
+    fn record_success(&mut self, now: Instant, age: Duration, half_life: Duration) {
+        if age >= half_life {
+            return;
+        }
+        self.advance_successes(now, self.success_elapsed(now), half_life);
+        let ns = nanos(age);
+        let i = self.success_ages_ns.partition_point(|&other| other < ns);
+        if i < UPGRADE_SUCCESSES {
+            self.success_ages_ns.truncate(UPGRADE_SUCCESSES - 1);
+            self.success_ages_ns.insert(i, ns);
+        }
+    }
+
+    fn upgrade_ready(&self, now: Instant, half_life: Duration) -> bool {
+        self.success_ages_ns
+            .get(UPGRADE_SUCCESSES - 1)
+            .is_some_and(|ns| {
+                Duration::from_nanos(ns.unsigned_abs()).saturating_add(self.success_elapsed(now))
+                    < half_life
+            })
+    }
+
+    fn export(mut self, now: Instant, half_life: Duration) -> Self {
+        self.advance_successes(now, self.success_elapsed(now), half_life);
+        self.cooling.idle_ns = if self.cooling.committed() {
+            nanos(self.cooling.idle(now))
+        } else {
+            0
+        };
         for point in self.points() {
             point.export(now);
         }
@@ -828,7 +966,7 @@ impl Entry {
         .chain(&mut self.cooling.short)
     }
 
-    fn validate(&mut self, backoff: Backoff) -> bool {
+    fn validate(&mut self) -> bool {
         let h = &self.history;
         [
             h.success,
@@ -842,106 +980,78 @@ impl Entry {
         ]
         .into_iter()
         .all(|v| v.is_finite() && v >= 0.0)
-            && (0..=millis(backoff.max)).contains(&self.cooling.nominal_ms)
-            && (0..=millis(backoff.wait_upper())).contains(&self.cooling.remaining_ms)
+            && self.success_ages_ns.len() <= UPGRADE_SUCCESSES
+            && self.success_ages_ns.len() as u64 <= h.attempts
+            && self.success_ages_ns.is_sorted()
+            && self
+                .success_ages_ns
+                .first()
+                .is_none_or(|&age| h.point.at != zero_time() && age >= h.point.age_ns)
+            && (0..=self.cooling.point.age_ns).contains(&self.cooling.idle_ns)
+            && (self.cooling.idle_ns == 0 || self.cooling.remaining_ms == 0)
+            && self.cooling.nominal_ms >= 0
+            && self.cooling.remaining_ms >= 0
             && self.cooling.level >= 0
             && (self.cooling.level == 0 || self.cooling.point.at != zero_time())
-            && self.cooling.short.len() <= 3
             && self.rtt.valid_for_ns.is_none_or(|v| v >= 0)
             && self.rate.valid_for_ns.is_none_or(|v| v >= 0)
             && self.points().all(|point| point.valid())
     }
 
-    fn merge(&mut self, mut entry: Self, now: Clock, elapsed: Duration) {
+    fn merge(
+        &mut self,
+        mut entry: Self,
+        now: Clock,
+        elapsed: Duration,
+        config: &CarrierCacheConfig,
+    ) -> bool {
+        let mut changed = false;
         for point in entry.points() {
             point.import(now.mono, elapsed);
         }
         if entry.history.point.at > self.history.point.at {
+            changed = true;
             self.history = entry.history;
+            self.success_ages_ns = entry.success_ages_ns;
+            self.advance_successes(now.mono, elapsed, config.half_life);
         }
         if entry.cooling.point.at > self.cooling.point.at {
-            let left = Duration::from_millis(entry.cooling.remaining_ms.unsigned_abs());
-            entry.cooling.until = Some(crate::util::saturating_deadline(
-                now.mono,
-                left.saturating_sub(elapsed),
-            ));
+            changed = true;
+            let c = &mut entry.cooling;
+            // A wait longer than this cache's own longest is shortened to it.
+            let longest = config.longest_backoff();
+            c.nominal_ms = c.nominal_ms.min(millis(longest.max));
+            c.remaining_ms = c.remaining_ms.min(millis(longest.wait_upper()));
+            let remaining = Duration::from_millis(c.remaining_ms.unsigned_abs());
+            if remaining > elapsed {
+                c.until = Some(crate::util::saturating_deadline(
+                    now.mono,
+                    remaining.saturating_sub(elapsed),
+                ));
+            } else if c.committed() || !remaining.is_zero() {
+                let mut idle = elapsed
+                    .saturating_sub(remaining)
+                    .saturating_add(Duration::from_nanos(c.idle_ns.unsigned_abs()));
+                if remaining.is_zero() {
+                    let upper = config.backoff.sampled_wait(c.nominal(), 1.0);
+                    idle = idle.max(c.point.age(now.mono).saturating_sub(upper));
+                }
+                // Retain elapsed time even on clocks that cannot represent the past instant.
+                c.until = now.mono.checked_sub(idle);
+                c.idle_ns = if c.until.is_some() { 0 } else { nanos(idle) };
+                c.until.get_or_insert(now.mono);
+            }
             self.cooling = entry.cooling;
         }
         if entry.rtt.point.at > self.rtt.point.at {
+            changed = true;
             self.rtt = entry.rtt;
         }
         if entry.rate.point.at > self.rate.point.at {
+            changed = true;
             self.rate = entry.rate;
         }
-    }
-
-    fn scored_history(
-        &self,
-        config: &CarrierCacheConfig,
-        now: Instant,
-        prior: f64,
-    ) -> (f64, f64, History) {
-        let mut h = self.history.clone();
-        let age = h.point.age(now);
-        h.decay(decay(age, config.half_life));
-        let weight = h.success + h.failure;
-        let success = (1.0 + h.success) / (2.0 + weight);
-        let survival = (1.0 + h.survived) / (2.0 + h.survived + h.short_drop);
-        let window = config.drop_window.as_secs_f64();
-        let stability = survival / (1.0 + h.late_drop * window / (window + h.late_seconds));
-        let rtt = if self.rtt.fresh(now, config.performance_window) {
-            (0.1 / config
-                .score_rtt(self.rtt.value)
-                .max(Duration::from_nanos(1).as_secs_f64()))
-            .clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        let rate = if self.rate.fresh(now, config.performance_window) {
-            (self.rate.value / 1_250_000.0).clamp(0.5, 2.0)
-        } else {
-            1.0
-        };
-        let reliability = success * stability * stability;
-        (reliability * (rate * rtt).sqrt() * prior, reliability, h)
-    }
-
-    fn rank(&self, config: &CarrierCacheConfig, now: Instant, prior: f64) -> CarrierRank {
-        let (score, reliability, h) = self.scored_history(config, now, prior);
-        CarrierRank {
-            score,
-            reliability,
-            attempts: h.attempts,
-            retry_at: self.retry_at(now),
-        }
-    }
-
-    fn score(&self, config: &CarrierCacheConfig, now: Instant, prior: f64) -> CarrierScore {
-        let (score, reliability, h) = self.scored_history(config, now, prior);
-        let cooldown_level = self.cooling.level.unsigned_abs();
-        CarrierScore {
-            score,
-            reliability,
-            attempts: h.attempts,
-            weight: h.success + h.failure,
-            success_weight: h.success,
-            window_survived: h.survived,
-            short_drops: h.short_drop,
-            post_window_faults: h.late_drop,
-            age: h.point.known_age(now),
-            post_window_seconds: h.late_seconds,
-            rtt: self.rtt.measurement(now, config.performance_window),
-            rate: self.rate.measurement(now, config.performance_window),
-            cooldown_level,
-            cooldown: self.cooling.active(now).map(|retry_at| Cooldown {
-                reason: self.cooling.local.map(|local| local.reason),
-                started_at: self.cooling.local.map(|local| local.at),
-                nominal_wait: self.cooling.nominal(),
-                sampled_wait: self.cooling.local.map(|local| local.sampled_wait),
-                retry_at,
-                remaining: retry_at - now,
-            }),
-        }
+        changed
     }
 
     /// The newest raw evidence time, which orders imported rows.
@@ -963,28 +1073,226 @@ impl Entry {
             .max(self.hard_retry.filter(|&retry_at| retry_at > now))
     }
 
+    /// How long ago the last failure or drop was committed, here or on the
+    /// cache that exported it.
+    fn fault_age(&self, now: Instant) -> Option<Duration> {
+        let local = self.last_fault.map(|at| now.saturating_duration_since(at));
+        let cooled = self.cooling.point.known_age(now);
+        local.into_iter().chain(cooled).min()
+    }
+
+    /// Whether the attempt's failure leaves the cooldown as it is. An
+    /// attempt that preceded the end of the wait raises nothing: the
+    /// candidate waits until that end as it would have without the attempt.
+    /// An outdated one does not even end what `network_changed` granted.
+    fn failed_within_cooldown(&mut self, attempt: Option<&AttemptTicket>, now: Instant) -> bool {
+        let Some(attempt) = attempt else {
+            return false;
+        };
+        let progress = attempt.progress();
+        if progress.outdated {
+            return true;
+        }
+        let end = self
+            .cooling
+            .end()
+            .filter(|&end| progress.early && now < end);
+        if end.is_some() {
+            self.cooling.until = end;
+            self.cooling.cut = None;
+            self.last_fault = Some(now);
+            attempt.end_early();
+        }
+        end.is_some()
+    }
+
+    /// Draws the pause for a failed attempt, or for a failure without one.
+    fn pause_after(
+        &mut self,
+        attempt: Option<&AttemptTicket>,
+        config: &CarrierCacheConfig,
+        now: Instant,
+    ) {
+        if attempt.is_none_or(AttemptTicket::takes_pause) {
+            self.pause_opens(config, now);
+        }
+    }
+
+    /// How long an attempt may take to succeed: three times what one took,
+    /// which is the first timeout of RFC 6298. Of the last two the shorter
+    /// one counts, since one that the network's return ended took longer
+    /// than it needs. Zero while none has succeeded.
+    fn usual(&self) -> Duration {
+        let [last, before] = self.took;
+        let took = if before.is_zero() {
+            last
+        } else {
+            last.min(before)
+        };
+        took.saturating_mul(3)
+    }
+
+    /// Whether other attempts keep a start from the key; `own` is the
+    /// start's own reservation. An overdue attempt holds up nobody who has
+    /// no session or no pipe.
+    fn busy(
+        &self,
+        start: StartKind,
+        own: Option<&Arc<AttemptTicket>>,
+    ) -> Result<(), RetryAdmission> {
+        let attempts = self.pins.attempts();
+        let busy = if start == StartKind::Ordinary {
+            !attempts.is_empty()
+        } else {
+            self.pins.flying().is_some()
+        };
+        let last =
+            own.is_some_and(|own| attempts.last().is_some_and(|last| Arc::ptr_eq(last, own)));
+        if self.pins.awaits_fault() || busy && !last {
+            return Err(RetryAdmission::AlreadyInFlight);
+        }
+        Ok(())
+    }
+
+    /// Draws the pause of later opens after a failure or a lost pipe.
+    fn pause_opens(&mut self, config: &CarrierCacheConfig, now: Instant) {
+        self.pause = Some(OpenPause::draw(now, config.recovery_backoff));
+    }
+
+    /// Paces the key after a pipe the peer had accepted was lost at `now`,
+    /// within the observation window; whether that drew a wait.
+    fn pace_drop(&mut self, config: &CarrierCacheConfig, now: Instant, lived: Duration) -> bool {
+        let backoff = config.recovery_backoff;
+        let lost = DropRun::lost(&mut self.drops, now, lived, config.drop_window, backoff);
+        if let Some((nominal, wait)) = lost
+            && self.recovery.retry_at <= now.checked_add(wait)
+        {
+            self.recovery.wait(now, nominal, wait, backoff.min);
+            return true;
+        }
+        false
+    }
+
+    /// Ends the key's recovery wait after an attempt that took `took`
+    /// succeeded: the peer accepts again, so every session that waits may
+    /// try. The wait after an accepted pipe was lost stays, for it does not
+    /// depend on whether the peer accepts.
+    fn confirm_recovery(&mut self, now: Instant, took: Duration) -> bool {
+        self.took = [took, self.took[0]];
+        let paced = self
+            .drops
+            .is_some_and(|run| run.until > now && self.recovery.retry_at == Some(run.until));
+        let ends = !paced && self.recovery != RecoveryCadence::default();
+        if ends {
+            self.recovery = RecoveryCadence::default();
+        }
+        ends
+    }
+
     fn defer_until(&mut self, retry_at: Instant) {
         self.hard_retry = self.hard_retry.max(Some(retry_at));
     }
+}
 
-    fn physical_failure(&mut self, event: &crate::CarrierFailureEvent) -> bool {
-        let report = &event.report;
-        self.physical_failures
-            .retain(|id, _| id == &report.connection || id.is_live());
-        if self
-            .physical_failures
-            .get(&report.connection)
-            .is_some_and(|&round| round >= report.round)
-        {
-            return false;
+/// A fixed-size copy of the inputs needed outside the cache lock.
+struct Scoring {
+    history: History,
+    rtt: Option<CarrierMeasurement>,
+    rate: Option<CarrierMeasurement>,
+    cooldown_level: u64,
+    cooldown: Option<Cooldown>,
+    upgrade_ready: bool,
+    retry_at: Option<Instant>,
+}
+
+impl Entry {
+    fn scoring(&self, config: &CarrierCacheConfig, now: Instant) -> Scoring {
+        Scoring {
+            history: self.history.clone(),
+            rtt: self.rtt.measurement(now, config.performance_window),
+            rate: self.rate.measurement(now, config.performance_window),
+            upgrade_ready: self.upgrade_ready(now, config.half_life),
+            retry_at: self.retry_at(now),
+            cooldown_level: self.cooling.level.unsigned_abs(),
+            cooldown: self.cooling.active(now).map(|retry_at| Cooldown {
+                reason: self.cooling.local.map(|local| local.reason),
+                started_at: self.cooling.local.map(|local| local.at),
+                nominal_wait: self.cooling.nominal(),
+                sampled_wait: self.cooling.local.map(|local| local.sampled_wait),
+                retry_at,
+                remaining: retry_at - now,
+            }),
         }
-        self.physical_failures
-            .insert(report.connection.clone(), report.round);
-        if let Some(retry_at) = event.retry_at {
-            self.defer_until(retry_at);
-        }
-        true
     }
+}
+
+impl Scoring {
+    fn scored_history(
+        &self,
+        config: &CarrierCacheConfig,
+        now: Instant,
+        prior: f64,
+    ) -> (f64, f64, History) {
+        let mut h = self.history.clone();
+        let age = h.point.age(now);
+        h.decay(decay(age, config.half_life));
+        let weight = h.success + h.failure;
+        let success = (1.0 + h.success) / (2.0 + weight);
+        let survival = (1.0 + h.survived) / (2.0 + h.survived + h.short_drop);
+        let window = config.drop_window.as_secs_f64();
+        let stability = survival / (1.0 + h.late_drop * window / (window + h.late_seconds));
+        let rtt = if let Some(rtt) = self.rtt {
+            (0.1 / config
+                .score_rtt(rtt.value)
+                .max(Duration::from_nanos(1).as_secs_f64()))
+            .clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let rate = if let Some(rate) = self.rate {
+            (rate.value / 1_250_000.0).clamp(0.5, 2.0)
+        } else {
+            1.0
+        };
+        let reliability = success * stability * stability;
+        (reliability * (rate * rtt).sqrt() * prior, reliability, h)
+    }
+
+    fn rank(&self, config: &CarrierCacheConfig, now: Instant, prior: f64) -> CarrierRank {
+        let (score, reliability, _) = self.scored_history(config, now, prior);
+        CarrierRank {
+            score,
+            reliability,
+            upgrade_ready: self.upgrade_ready,
+            retry_at: self.retry_at,
+        }
+    }
+
+    fn score(&self, config: &CarrierCacheConfig, now: Instant, prior: f64) -> CarrierScore {
+        let (score, reliability, h) = self.scored_history(config, now, prior);
+        CarrierScore {
+            score,
+            reliability,
+            attempts: h.attempts,
+            weight: h.success + h.failure,
+            success_weight: h.success,
+            window_survived: h.survived,
+            short_drops: h.short_drop,
+            post_window_faults: h.late_drop,
+            age: h.point.known_age(now),
+            post_window_seconds: h.late_seconds,
+            rtt: self.rtt,
+            rate: self.rate,
+            cooldown_level: self.cooldown_level,
+            cooldown: self.cooldown,
+        }
+    }
+}
+
+const UPGRADE_SUCCESSES: usize = 3;
+
+fn nanos(duration: Duration) -> i64 {
+    i64::try_from(duration.as_nanos()).unwrap_or(i64::MAX)
 }
 
 fn decay(age: Duration, half_life: Duration) -> f64 {
@@ -1015,22 +1323,40 @@ struct Inner {
     config: CarrierCacheConfig,
     entries: Mutex<Table>,
     episodes: AtomicU64,
+    /// The recovery waits drawn.
+    rounds: AtomicU64,
+    /// The last [`CarrierCache::network_changed`], written under the entries lock.
+    network: Mutex<Option<Instant>>,
     changed: tokio::sync::watch::Sender<u64>,
-    cooldown_events: tokio::sync::broadcast::Sender<CooldownEvent>,
+    /// One channel for each subscriber, with the backlog it chose.
+    cooldown_events: Mutex<Vec<tokio::sync::broadcast::Sender<CooldownEvent>>>,
 }
 
 impl Inner {
+    fn publish(&self, event: impl FnOnce() -> CooldownEvent) {
+        let mut subscribers = self
+            .cooldown_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        subscribers.retain(|sender| sender.receiver_count() != 0);
+        if subscribers.is_empty() {
+            return;
+        }
+        let event = event();
+        for sender in subscribers.iter() {
+            let _ = sender.send(event.clone());
+        }
+    }
+
     /// Bound eviction, run at the end of every locked operation.
-    fn evict(&self, table: &mut Table) {
+    fn evict(&self, table: &mut Table, now: Instant) {
         let Some(max) = self.config.max_entries else {
             return;
         };
-        let mut now = None;
         while table.len() > max.get() {
             let Some(key) = table.coldest().cloned() else {
                 break;
             };
-            let now = *now.get_or_insert_with(|| self.config.clock_domain.now());
             self.remove(table, &key, Removal::Evict, now);
         }
     }
@@ -1039,12 +1365,12 @@ impl Inner {
         let Some(entry) = table.remove(key, why) else {
             return;
         };
+        if entry.has_snapshot_data() || entry.hard_retry.is_some() {
+            self.changed.send_modify(|seq| *seq = seq.wrapping_add(1));
+        }
         let retry_at = entry.retry_at(now);
-        if why == Removal::Evict
-            && (entry.cooling.level > 0 || retry_at.is_some())
-            && self.cooldown_events.receiver_count() != 0
-        {
-            let _ = self.cooldown_events.send(CooldownEvent::Evicted {
+        if why == Removal::Evict && (entry.cooling.level > 0 || retry_at.is_some()) {
+            self.publish(|| CooldownEvent::Evicted {
                 key: key.into(),
                 evicted_at: now,
                 level: entry.cooling.level.unsigned_abs(),
@@ -1058,6 +1384,7 @@ impl Inner {
 /// operation evicts within the same critical section.
 struct Entries<'a> {
     inner: &'a Inner,
+    now: Instant,
     table: MutexGuard<'a, Table>,
 }
 
@@ -1077,7 +1404,7 @@ impl DerefMut for Entries<'_> {
 
 impl Drop for Entries<'_> {
     fn drop(&mut self) {
-        self.inner.evict(&mut self.table);
+        self.inner.evict(&mut self.table, self.now);
     }
 }
 
@@ -1107,7 +1434,7 @@ impl Drop for HealthPin {
     }
 }
 
-/// Shared carrier scores, cooldowns and in-process redirect hints.
+/// Shared carrier scores and cooldowns.
 #[derive(Debug, Clone)]
 pub struct CarrierCache(Arc<Inner>);
 
@@ -1118,6 +1445,10 @@ impl Default for CarrierCache {
 }
 
 impl CarrierCache {
+    pub(super) fn performance_window(&self) -> Duration {
+        self.0.config.performance_window
+    }
+
     pub(super) fn shares_history(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -1129,13 +1460,7 @@ impl CarrierCache {
     /// Returns an invalid configuration error for zero durations, invalid backoff bounds, or invalid scoring settings.
     pub fn new(config: CarrierCacheConfig) -> Result<Self, InvalidConfig> {
         config.backoff.validate()?;
-        if config.short_drop_resilient && config.backoff != CarrierCacheConfig::short_drop_backoff()
-        {
-            return Err(InvalidConfig::new(
-                "CarrierCacheConfig::backoff",
-                "cannot override the short-drop-resilient profile",
-            ));
-        }
+        config.recovery_backoff.validate()?;
         for (field, duration) in [
             ("CarrierCacheConfig::half_life", config.half_life),
             ("CarrierCacheConfig::drop_window", config.drop_window),
@@ -1169,14 +1494,45 @@ impl CarrierCache {
             config,
             entries: Mutex::new(Table::default()),
             episodes: AtomicU64::new(0),
+            rounds: AtomicU64::new(0),
+            network: Mutex::new(None),
             changed: tokio::sync::watch::Sender::new(0),
-            cooldown_events: tokio::sync::broadcast::channel(256).0,
+            cooldown_events: Mutex::default(),
         }))
     }
 
+    /// The last [`Self::network_changed`], if a wait drawn at `drawn` began before
+    /// it: restoring that wait must not restore what the call ended.
+    fn changed_since(&self, drawn: Option<Instant>) -> Option<Instant> {
+        let changed = *self
+            .0
+            .network
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        changed.filter(|&at| drawn.is_none_or(|drawn| drawn <= at))
+    }
+
+    /// Notes which draw of the cache the entry's recovery wait is, and the
+    /// time that an attempt on the key usually takes.
+    fn drew(&self, entry: &mut Entry) {
+        let round = self.0.rounds.fetch_add(1, Ordering::Relaxed) + 1;
+        let usual = entry.usual();
+        entry.recovery.drawn(round, usual);
+    }
+
+    /// The least time between two attempts of a key, from the first one's
+    /// start at `began`.
+    fn least_distance(&self, began: Instant) -> Option<Instant> {
+        let backoff = self.0.config.recovery_backoff;
+        began.checked_add(backoff.wait(backoff.min))
+    }
+
     fn owner_clock(&self) -> Clock {
+        self.clock_at(self.clock_domain().now())
+    }
+
+    fn clock_at(&self, mono: Instant) -> Clock {
         let anchor = self.0.anchor;
-        let mono = self.clock_domain().now();
         let elapsed = time::Duration::try_from(mono.saturating_duration_since(anchor.mono))
             .unwrap_or(time::Duration::MAX);
         Clock {
@@ -1186,7 +1542,12 @@ impl CarrierCache {
     }
 
     fn entries(&self) -> Entries<'_> {
+        self.entries_at(self.clock_domain().now())
+    }
+
+    fn entries_at(&self, now: Instant) -> Entries<'_> {
         Entries {
+            now,
             inner: &self.0,
             table: self
                 .0
@@ -1223,14 +1584,13 @@ impl CarrierCache {
         now: Instant,
     ) -> Option<(Instant, Duration)> {
         let hold = self.0.config.health_reset;
-        let entries = self.entries();
-        let cooling = &entries.get(key)?.cooling;
-        if cooling.level == 0 {
+        let entries = self.entries_at(now);
+        let entry = entries.get(key)?;
+        if entry.cooling.level == 0 {
             return None;
         }
-        let age = cooling
-            .point
-            .known_age(now)?
+        let age = entry
+            .fault_age(now)?
             .min(now.saturating_duration_since(since));
         Some((now.checked_add(hold.saturating_sub(age))?, hold))
     }
@@ -1245,6 +1605,18 @@ impl CarrierCache {
         self.0.changed.subscribe()
     }
 
+    /// A drop of `key` is charged later ([`Self::fault_charged`]).
+    #[cfg(feature = "tokio")]
+    pub(super) fn await_fault(&self, key: &Key) {
+        self.entries().await_fault(key);
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(super) fn fault_charged(&self, key: &Key) {
+        self.entries().fault_charged(key);
+        self.notify();
+    }
+
     fn notify(&self) {
         self.0.changed.send_modify(|seq| *seq = seq.wrapping_add(1));
     }
@@ -1253,50 +1625,69 @@ impl CarrierCache {
         self.0.config.drop_window
     }
 
-    /// Subscribes to future cooldown commits, in commit order.
-    ///
-    /// A receiver that falls behind the bounded history receives a lag error.
+    /// Subscribes to future cooldown commits, in commit order. At least
+    /// `backlog` of them wait for the receiver
+    /// ([`DEFAULT_COOLDOWN_BACKLOG`] is a usual choice); one that falls
+    /// further behind loses the oldest and receives a lag error.
     #[must_use]
-    pub fn subscribe_cooldown(&self) -> tokio::sync::broadcast::Receiver<CooldownEvent> {
-        self.0.cooldown_events.subscribe()
+    pub fn subscribe_cooldown(
+        &self,
+        backlog: NonZeroUsize,
+    ) -> tokio::sync::broadcast::Receiver<CooldownEvent> {
+        let (sender, receiver) = tokio::sync::broadcast::channel(backlog.get());
+        self.0
+            .cooldown_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push(sender);
+        receiver
     }
 
     /// Returns a point-in-time view of retry counters and the local wait.
     #[must_use]
     pub fn retry_metrics(&self, key: &str, kind: CarrierKind, variant: &str) -> RetryMetrics {
-        self.query_at(
-            key,
-            kind,
-            variant,
-            self.clock_domain().now(),
-            false,
-            |entry, _, now, _| {
-                let mut metrics = entry.metrics.clone();
-                metrics.recovery_nominal = entry.recovery.nominal;
-                metrics.recovery_sampled = entry.recovery.sampled;
-                metrics.recovery_retry_at = entry.recovery.retry_at;
-                if !entry.cooling.nominal().is_zero() || entry.cooling.level > 0 {
-                    metrics.elapsed = entry.cooling.point.known_age(now);
-                }
-                metrics.remaining = entry
-                    .cooling
-                    .active(now)
-                    .map_or(Duration::ZERO, |at| at - now);
-                metrics.in_flight = entry.pins.in_flight().is_some();
-                metrics
-            },
-        )
+        let now = self.clock_domain().now();
+        let key = (key.to_owned(), kind, variant.to_owned());
+        let mut entries = self.entries_at(now);
+        let Some(entry) = entries.get_mut(&key) else {
+            return RetryMetrics::default();
+        };
+        self.reset_if_due(&key, entry, now);
+        let mut metrics = entry.metrics.clone();
+        metrics.recovery_nominal = entry.recovery.nominal;
+        metrics.recovery_sampled = entry.recovery.sampled;
+        metrics.recovery_retry_at = entry.recovery.retry_at;
+        if entry.cooling.committed() {
+            metrics.elapsed = entry.cooling.point.known_age(now);
+        }
+        metrics.remaining = entry
+            .cooling
+            .active(now)
+            .map_or(Duration::ZERO, |at| at - now);
+        metrics.in_flight = !entry.pins.attempts().is_empty();
+        metrics
     }
 
     /// Seeds an existing recovery cadence at the current fixture cut.
     #[cfg(all(feature = "test-hooks", feature = "tokio"))]
     pub(crate) fn fixture_advance_recovery(&self, key: &str, kind: CarrierKind) {
         let now = self.clock_domain().now();
-        self.entries()
-            .use_entry(&(key.into(), kind, String::new()))
+        let mut entries = self.entries_at(now);
+        let entry = entries.use_entry(&(key.into(), kind, String::new()));
+        entry
             .recovery
-            .advance(now, 0.5);
+            .advance((now, now), self.0.config.recovery_backoff, 0.5);
+        self.drew(entry);
+        drop(entries);
         self.notify();
+    }
+
+    /// The waits a key's recovery sequence drew since its last reset.
+    #[cfg(all(feature = "test-hooks", feature = "tokio"))]
+    pub(crate) fn fixture_recovery_advances(&self, key: &str, kind: CarrierKind) -> u64 {
+        self.entries()
+            .get(&(key.to_owned(), kind, String::new()))
+            .map_or(0, |entry| entry.recovery.advances)
     }
 
     /// Recovery demands currently pinning one key (feature `test-hooks`).
@@ -1323,7 +1714,7 @@ impl CarrierCache {
         reason: crate::control::ControllerBlock,
     ) {
         let now = self.clock_domain().now();
-        self.entries()
+        self.entries_at(now)
             .use_entry(&candidate_key(key, candidate))
             .suppress_start(Some(opportunity), start, now, reason);
     }
@@ -1336,8 +1727,7 @@ impl CarrierCache {
             kind,
             variant,
             self.clock_domain().now(),
-            true,
-            Entry::score,
+            Scoring::score,
         )
     }
 
@@ -1348,7 +1738,7 @@ impl CarrierCache {
         variant: &str,
         now: Instant,
     ) -> CarrierRank {
-        self.query_at(key, kind, variant, now, true, Entry::rank)
+        self.query_at(key, kind, variant, now, Scoring::rank)
     }
 
     fn query_at<T>(
@@ -1357,22 +1747,22 @@ impl CarrierCache {
         kind: CarrierKind,
         variant: &str,
         now: Instant,
-        uses: bool,
-        query: impl FnOnce(&Entry, &CarrierCacheConfig, Instant, f64) -> T,
+        query: impl FnOnce(&Scoring, &CarrierCacheConfig, Instant, f64) -> T,
     ) -> T {
         let config = &self.0.config;
         let prior = config.kind_priors.get(&kind).copied().unwrap_or(1.0);
-        let mut entries = self.entries();
         let key = (key.to_owned(), kind, variant.to_owned());
-        // Scoring is a use of an existing entry but never creates one.
-        if uses {
-            entries.touch(&key);
-        }
-        let entry = entries.get(&key);
-        match entry {
-            Some(entry) => query(entry, config, now, prior),
-            None => query(&Entry::default(), config, now, prior),
-        }
+        let scoring = {
+            let mut entries = self.entries_at(now);
+            match entries.touch(&key) {
+                Some(entry) => {
+                    self.reset_if_due(&key, entry, now);
+                    entry.scoring(config, now)
+                }
+                None => Entry::default().scoring(config, now),
+            }
+        };
+        query(&scoring, config, now, prior)
     }
 
     /// Registers a host source scoped to the given cache key, carrier kind and variant.
@@ -1469,6 +1859,7 @@ impl CarrierCache {
         );
     }
 
+    #[cfg(test)]
     pub(super) fn record<D: Driver>(
         &self,
         key: &str,
@@ -1480,10 +1871,7 @@ impl CarrierCache {
             &candidate_key(key, candidate),
             outcome,
             CarrierObservation::default(),
-            Write {
-                target: candidate.target().map(AsRef::as_ref),
-                ..Write::new(start_cooling)
-            },
+            Write::new(start_cooling),
         );
     }
 
@@ -1497,6 +1885,7 @@ impl CarrierCache {
     ) {
         match journal {
             Some(journal) => {
+                self.reset_if_due(key, entry, now.mono);
                 if !journal.defers(key, entry.id, reason) {
                     journal.before_cool(key, entry);
                     self.cool(key, entry, reason, now);
@@ -1507,7 +1896,23 @@ impl CarrierCache {
         }
     }
 
+    /// An attempt on the key failed.
+    fn attempt_failed(
+        &self,
+        key: &Key,
+        entry: &mut Entry,
+        reason: CooldownReason,
+        now: Clock,
+        (attempt, journal): (Option<&AttemptTicket>, Option<&mut OutageJournal>),
+    ) {
+        entry.pause_after(attempt, &self.0.config, now.mono);
+        if reason == CooldownReason::Rejected || !entry.failed_within_cooldown(attempt, now.mono) {
+            self.cool_journaled(key, entry, reason, now, journal);
+        }
+    }
+
     fn cool(&self, key: &Key, entry: &mut Entry, reason: CooldownReason, now: Clock) {
+        self.reset_if_due(key, entry, now.mono);
         let at = now.mono;
         let config = &self.0.config;
         let sampled_wait = entry.cooling.escalate(
@@ -1515,9 +1920,7 @@ impl CarrierCache {
             at,
             Point::new(now, at),
             reason,
-            config
-                .short_drop_resilient
-                .then_some(Duration::from_mins(10)),
+            config.short_drops,
             |point| point.age(at),
         );
         // All episode commits hold the entries lock.
@@ -1534,20 +1937,18 @@ impl CarrierCache {
             at,
             sampled_wait,
         });
-        entry.prior_fault = entry.last_fault.replace(at);
+        entry.last_fault = Some(at);
         entry.metrics.faults = entry.metrics.faults.saturating_add(1);
-        if self.0.cooldown_events.receiver_count() != 0 {
-            let _ = self.0.cooldown_events.send(CooldownEvent::Started {
-                key: key.into(),
-                episode,
-                level: entry.cooling.level.unsigned_abs(),
-                reason,
-                started_at: at,
-                nominal_wait: entry.cooling.nominal(),
-                sampled_wait,
-                retry_at: entry.cooling.until.unwrap_or(at),
-            });
-        }
+        self.0.publish(|| CooldownEvent::Started {
+            key: key.into(),
+            episode,
+            level: entry.cooling.level.unsigned_abs(),
+            reason,
+            started_at: at,
+            nominal_wait: entry.cooling.nominal(),
+            sampled_wait,
+            retry_at: entry.cooling.until.unwrap_or(at),
+        });
     }
 
     fn update(
@@ -1558,34 +1959,30 @@ impl CarrierCache {
         write: Write<'_>,
     ) -> Result<(), CarrierCacheError> {
         let Write {
-            target,
             clock,
             start_cooling,
             mut journal,
+            attempt,
         } = write;
-        let redirected = target.and_then(|target| match outcome {
-            CacheOutcome::Usable => {
-                let url = target.url();
-                (url != target.base()).then_some(url)
-            }
-            CacheOutcome::Failed | CacheOutcome::Rejected => {
-                target.reset();
-                None
-            }
-            _ => None,
-        });
         let config = &self.0.config;
         let now = clock.unwrap_or_else(|| self.owner_clock());
-        let mut entries = self.entries();
+        let mut entries = self.entries_at(now.mono);
         let at = observation.at.unwrap_or(now.mono);
         if at > now.mono {
             return Err(CarrierCacheError::Value);
         }
-        let entry = entries.use_entry(key);
         let start_cooling = start_cooling
             && observation
                 .physical_failure
-                .is_none_or(|failure| entry.physical_failure(&failure));
+                .as_ref()
+                .is_none_or(|event| entries.first_failure(key, &event.report));
+        let entry = entries.use_entry(key);
+        if let Some(retry) = observation
+            .physical_failure
+            .and_then(|event| event.retry_at)
+        {
+            entry.defer_until(retry);
+        }
         let age = now.mono - at;
         let weight = decay(age, config.half_life);
         if let Some(journal) = journal.as_deref_mut()
@@ -1604,34 +2001,31 @@ impl CarrierCache {
             h.decay(decay(h.point.age(now.mono), config.half_life));
             h.point = Point::new(now, now.mono);
         }
-        let mut cool = |entry: &mut Entry, reason| {
-            if start_cooling {
-                self.cool_journaled(key, entry, reason, now, journal.as_deref_mut());
-            }
-        };
         match outcome {
             CacheOutcome::Usable => {
                 h.attempts = h.attempts.saturating_add(1);
                 h.success += weight;
-                if target.is_some() {
-                    entry.url = redirected;
+                entry.record_success(now.mono, age, config.half_life);
+                entry.pause = None;
+                if let Some(attempt) = attempt {
+                    attempt.succeeded();
                 }
             }
             CacheOutcome::Failed | CacheOutcome::Rejected => {
                 h.attempts = h.attempts.saturating_add(1);
                 h.failure += weight;
-                cool(
-                    entry,
-                    if outcome == CacheOutcome::Rejected {
+                if start_cooling {
+                    let reason = if outcome == CacheOutcome::Rejected {
                         CooldownReason::Rejected
                     } else {
                         CooldownReason::Attempt
-                    },
-                );
-                entry.url = None;
+                    };
+                    self.attempt_failed(key, entry, reason, now, (attempt, journal.as_deref_mut()));
+                }
             }
             CacheOutcome::Survived => {
                 h.survived += weight;
+                entry.drops = None;
                 // A takeover preserves the original window even across caches.
                 let window = if observation.duration.is_zero()
                     || observation.source == CarrierMeasurementSource::HostReport
@@ -1640,7 +2034,10 @@ impl CarrierCache {
                 } else {
                     observation.duration
                 };
-                if entry.cooling.point.age(now.mono) >= age.saturating_add(window) {
+                if entry
+                    .fault_age(now.mono)
+                    .is_some_and(|fault| fault >= age.saturating_add(window))
+                {
                     self.reset_cooling(key, entry, now);
                 }
             }
@@ -1650,14 +2047,22 @@ impl CarrierCache {
                 } else {
                     h.late_drop += weight;
                 }
-                cool(
-                    entry,
-                    if outcome == CacheOutcome::ShortDrop {
+                if start_cooling {
+                    entry.pause_opens(config, now.mono);
+                    let reason = if outcome == CacheOutcome::ShortDrop {
                         CooldownReason::ShortDrop
                     } else {
                         CooldownReason::LateDrop
-                    },
-                );
+                    };
+                    self.cool_journaled(key, entry, reason, now, journal);
+                    // A confirmed pipe of this process, not a host's report.
+                    if outcome == CacheOutcome::ShortDrop
+                        && observation.source == CarrierMeasurementSource::Protocol
+                        && entry.pace_drop(config, now.mono, observation.duration)
+                    {
+                        self.drew(entry);
+                    }
+                }
             }
             CacheOutcome::Lifetime => {
                 let lambda = std::f64::consts::LN_2 / config.half_life.as_secs_f64();
@@ -1685,7 +2090,9 @@ impl CarrierCache {
             }
             CacheOutcome::Recovered => {
                 if observation.duration >= config.health_reset
-                    && entry.cooling.point.age(now.mono) >= age.saturating_add(observation.duration)
+                    && entry
+                        .fault_age(now.mono)
+                        .is_some_and(|fault| fault >= age.saturating_add(observation.duration))
                 {
                     self.reset_cooling(key, entry, now);
                 }
@@ -1696,56 +2103,97 @@ impl CarrierCache {
         Ok(())
     }
 
-    pub(crate) fn prime<D: Driver>(&self, key: &str, candidate: &Candidate<D>) {
-        let Some(target) = candidate.target() else {
-            return;
-        };
-        let url = self
-            .entries()
-            .get(&candidate_key(key, candidate))
-            .and_then(|entry| entry.url.clone());
-        if let Some(url) = url {
-            target.redirected(&url);
-        }
-    }
-
-    /// `cutoff` is the session's latest useful recovery start, which caps the
-    /// shared cadence wait.
     pub(super) fn candidate_admission<D: Driver>(
         &self,
         key: &str,
         candidate: &Candidate<D>,
-        recover_direction: bool,
-        cutoff: Option<Instant>,
+        start: StartKind,
         host: HostGates,
     ) -> Result<bool, RetryAdmission> {
-        let entries = self.entries();
         let now = self.clock_domain().now();
+        let entries = self.entries_at(now);
         entries.get(&candidate_key(key, candidate)).map_or_else(
             || host.check().map(|()| false),
-            |entry| Self::admission(entry, now, recover_direction, cutoff, host),
+            |entry| Self::admission(entry, now, start, host),
         )
+    }
+
+    /// The times of a key for an open that began at `asked`, as of `now`.
+    /// The pause counts from the failure, so an open later than that dials
+    /// at once, but for the stagger: hosts that open at the same moments,
+    /// each on a timer that began when they lost the peer, would otherwise
+    /// dial at the same moments for ever. Once the cooldown has ended and the
+    /// failure is older than the longest recovery wait there is none. Either
+    /// part is at most `most`, which leaves the open time to dial.
+    pub(super) fn open_times<D: Driver>(
+        &self,
+        key: &str,
+        candidate: &Candidate<D>,
+        (asked, most, now): (Instant, Duration, Instant),
+    ) -> OpenTimes {
+        let entries = self.entries_at(now);
+        let Some(entry) = entries.get(&candidate_key(key, candidate)) else {
+            return OpenTimes::default();
+        };
+        let recent = self.0.config.recovery_backoff.max;
+        let until = entry.cooling.active(now);
+        let change = StartKind::Open.time_gate(entry);
+        let ready = entry.pause.map(|pause| {
+            let ready = pause.from + pause.wait.min(most);
+            let late = entry
+                .cooling
+                .until
+                .max(pause.from.checked_add(recent))
+                .is_some_and(|end| asked >= end);
+            if late {
+                ready
+            } else {
+                ready.max(asked + pause.stagger.min(most))
+            }
+        });
+        let age = entry.fault_age(now).unwrap_or_default();
+        OpenTimes {
+            ready: ready.max(change),
+            until,
+            held: until
+                .map(|end| end.min(now + recent.saturating_sub(age)))
+                .filter(|&end| end > now),
+            refused: entry
+                .cooling
+                .local
+                .is_some_and(|local| local.reason == CooldownReason::Rejected),
+        }
     }
 
     /// Whether the key is ordinarily cooling now, for ranking.
     pub(super) fn cooling<D: Driver>(&self, key: &str, candidate: &Candidate<D>) -> bool {
         let now = self.clock_domain().now();
-        self.entries()
+        self.entries_at(now)
             .get(&candidate_key(key, candidate))
             .is_some_and(|entry| entry.cooling.active(now).is_some())
     }
 
+    /// Whether the recovery of another session waits for the key too, for a
+    /// session whose recovery does.
+    pub(super) fn contended<D: Driver>(&self, key: &str, candidate: &Candidate<D>) -> bool {
+        let entries = self.entries();
+        let entry = entries.get(&candidate_key(key, candidate));
+        entry.is_some_and(|entry| entry.pins.demand() > 1)
+    }
+
+    /// The end of the wait that holds a recovery start at `now`.
     pub(super) fn recovery_due<D: Driver>(
         &self,
         key: &str,
         candidate: &Candidate<D>,
         now: Instant,
-        cutoff: Option<Instant>,
-    ) -> bool {
+        start: StartKind,
+    ) -> Option<Instant> {
         self.entries()
             .get(&candidate_key(key, candidate))
-            .and_then(|entry| recovery_gate(&entry.recovery, cutoff))
-            .is_none_or(|at| now >= at)
+            .filter(|_| matches!(start, StartKind::Recovery { .. }))
+            .and_then(|entry| start.time_gate(entry))
+            .filter(|&due| now < due)
     }
 
     /// The later of the candidate's most recent committed local fault and
@@ -1757,42 +2205,52 @@ impl CarrierCache {
     ) -> Option<Instant> {
         let entries = self.entries();
         let entry = entries.get(&candidate_key(key, candidate))?;
-        entry.last_fault.max(entry.cooling.until)
+        let fault = entry.last_fault?;
+        Some(entry.cooling.until.map_or(fault, |end| fault.max(end)))
     }
 
+    /// The latest of the key's own gates on `start` that still hold it.
     pub(super) fn next_candidate_retry<D: Driver>(
         &self,
         key: &str,
         candidate: &Candidate<D>,
-        recovery: bool,
-        cutoff: Option<Instant>,
+        start: StartKind,
+        now: Instant,
     ) -> Option<Instant> {
-        let now = self.clock_domain().now();
-        let entries = self.entries();
+        let entries = self.entries_at(now);
         let entry = entries.get(&candidate_key(key, candidate))?;
-        if recovery {
-            recovery_gate(&entry.recovery, cutoff)
-                .max(entry.hard_retry)
-                .filter(|&due| due > now)
-        } else {
-            entry.retry_at(now)
+        match start {
+            StartKind::Ordinary => entry.retry_at(now).max(start.time_gate(entry)),
+            StartKind::Open | StartKind::Recovery { .. } => {
+                start.time_gate(entry).max(entry.hard_retry)
+            }
+        }
+        .filter(|&due| due > now)
+    }
+
+    fn reset_if_due(&self, key: &Key, entry: &mut Entry, now: Instant) {
+        if entry.cooling.expired(now, self.0.config.health_reset) {
+            // An idle expiry supplies no newer evidence for snapshot merging.
+            let point = entry.cooling.point.clone();
+            self.reset_cooling(key, entry, self.clock_at(now));
+            entry.cooling.point = point;
+            self.notify();
         }
     }
 
     fn reset_cooling(&self, key: &Key, entry: &mut Entry, now: Clock) -> bool {
-        if entry.cooling.level == 0 && entry.cooling.nominal().is_zero() {
+        if !entry.cooling.committed() {
             return false;
         }
         let previous = std::mem::take(&mut entry.cooling);
         entry.cooling.point = Point::new(now, now.mono);
         entry.cooling.short = previous.short;
-        if self.0.cooldown_events.receiver_count() != 0 {
-            let _ = self.0.cooldown_events.send(CooldownEvent::Reset {
-                key: key.into(),
-                episode: previous.local.map(|local| local.episode),
-                reset_at: now.mono,
-            });
-        }
+        entry.cooling.until = previous.until.filter(|&end| end <= now.mono);
+        self.0.publish(|| CooldownEvent::Reset {
+            key: key.into(),
+            episode: previous.local.map(|local| local.episode),
+            reset_at: now.mono,
+        });
         true
     }
 
@@ -1807,18 +2265,19 @@ impl CarrierCache {
             entry.recovery = RecoveryCadence::default();
             cleared = true;
         }
-        cleared
+        entry.pause = None;
+        entry.drops.take().is_some() || cleared
     }
 
     /// Clears one key's ordinary cooldown (level, backoff, retry time and
     /// short-drop marks) and recovery cadence at once.
     /// Scoring history, peer retry deadlines and an in-flight attempt are
-    /// kept. Hosts call it when the network changes. Returns whether any state
-    /// was cleared.
+    /// kept. After a network change [`CarrierCache::network_changed`] is enough.
+    /// Returns whether any state was cleared.
     #[must_use = "reports whether any state was cleared"]
     pub fn reset_cooldown(&self, key: &str, kind: CarrierKind, variant: &str) -> bool {
         let now = self.owner_clock();
-        let mut entries = self.entries();
+        let mut entries = self.entries_at(now.mono);
         let key = (key.to_owned(), kind, variant.to_owned());
         let cleared = entries
             .get_mut(&key)
@@ -1835,7 +2294,7 @@ impl CarrierCache {
     #[must_use = "reports how many keys were cleared"]
     pub fn reset_cooldowns(&self) -> usize {
         let now = self.owner_clock();
-        let mut entries = self.entries();
+        let mut entries = self.entries_at(now.mono);
         let mut cleared = 0;
         for (key, entry) in entries.iter_mut() {
             cleared += usize::from(self.clear_cooldown(key, entry, now));
@@ -1845,6 +2304,43 @@ impl CarrierCache {
             self.notify();
         }
         cleared
+    }
+
+    /// Lets every candidate be tried once at once. Call it whenever the
+    /// network changed or the system woke from sleep. An attempt in progress
+    /// says nothing about the new network: it ends and its candidate is
+    /// tried again. One that an earlier call let start goes on, and another
+    /// starts beside it once [`CarrierCacheConfig::recovery_backoff`]'s least
+    /// wait has passed, so that frequent calls neither keep an attempt from
+    /// its end nor dial without pause. A candidate whose attempt fails then
+    /// waits as long as it would have without the call: the attempt does not
+    /// lengthen the wait it came before. A time the peer asked to wait until
+    /// still holds.
+    pub fn network_changed(&self) {
+        let now = self.clock_domain().now();
+        let mut entries = self.entries_at(now);
+        *self
+            .0
+            .network
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) = Some(now);
+        let mut ended = Vec::new();
+        for (_, entry) in entries.iter_mut() {
+            entry.cooling.end_early(now);
+            entry.recovery.end_early(now);
+            entry.pause = None;
+            if let Some(run) = &mut entry.drops {
+                run.until = run.until.min(now);
+            }
+            entry.change.due = true;
+            let attempts = entry.pins.attempts().iter();
+            ended.extend(attempts.filter(|attempt| attempt.outdate()).cloned());
+        }
+        for attempt in ended {
+            attempt.stop(&mut entries);
+        }
+        drop(entries);
+        self.notify();
     }
 
     /// Reads retry admission for a candidate's cache key.
@@ -1862,10 +2358,10 @@ impl CarrierCache {
         variant: &str,
     ) -> Result<(), RetryAdmission> {
         let now = self.clock_domain().now();
-        self.entries()
+        self.entries_at(now)
             .get(&(key.to_owned(), kind, variant.to_owned()))
             .map_or(Ok(()), |entry| {
-                Self::admission(entry, now, false, None, HostGates::default()).map(|_| ())
+                Self::admission(entry, now, StartKind::Ordinary, HostGates::default()).map(|_| ())
             })
     }
 
@@ -1878,14 +2374,11 @@ impl CarrierCache {
     fn admission(
         entry: &Entry,
         now: Instant,
-        recover_direction: bool,
-        cutoff: Option<Instant>,
+        start: StartKind,
         host: HostGates,
     ) -> Result<bool, RetryAdmission> {
-        let cooling = Self::key_gates(entry, now, recover_direction, cutoff, host)?;
-        if entry.pins.in_flight().is_some() {
-            return Err(RetryAdmission::AlreadyInFlight);
-        }
+        let cooling = Self::key_gates(entry, now, start, host)?;
+        entry.busy(start, None)?;
         Ok(cooling)
     }
 
@@ -1893,41 +2386,32 @@ impl CarrierCache {
     fn key_gates(
         entry: &Entry,
         now: Instant,
-        recovery: bool,
-        cutoff: Option<Instant>,
+        start: StartKind,
         host: HostGates,
     ) -> Result<bool, RetryAdmission> {
-        let cooling = Self::time_admission(entry, now, recovery, cutoff)?;
-        if host.degraded.is_some() {
+        if start.time_gate(entry).is_some_and(|due| now < due) {
+            return Err(if matches!(start, StartKind::Recovery { .. }) {
+                RetryAdmission::RecoveryWait
+            } else {
+                RetryAdmission::Cooling
+            });
+        }
+        let cooling = entry.cooling.active(now).is_some();
+        let held = cooling && start == StartKind::Ordinary;
+        let refused = entry
+            .cooling
+            .local
+            .is_some_and(|local| local.reason == CooldownReason::Rejected);
+        if held && !refused || host.degraded.is_some() {
             return Err(RetryAdmission::Cooling);
         }
         if entry.hard_retry.is_some_and(|retry_at| retry_at > now) {
             return Err(RetryAdmission::PeerRetry);
         }
-        if cooling && !recovery {
+        if held {
             return Err(RetryAdmission::RefusalBackoff);
         }
         host.check()?;
-        Ok(cooling)
-    }
-
-    fn time_admission(
-        entry: &Entry,
-        now: Instant,
-        recovery: bool,
-        cutoff: Option<Instant>,
-    ) -> Result<bool, RetryAdmission> {
-        if recovery && recovery_gate(&entry.recovery, cutoff).is_some_and(|due| now < due) {
-            return Err(RetryAdmission::RecoveryWait);
-        }
-        let cooling = entry.cooling.active(now).is_some();
-        let rejected = entry
-            .cooling
-            .local
-            .is_some_and(|local| local.reason == CooldownReason::Rejected);
-        if cooling && !recovery && !rejected {
-            return Err(RetryAdmission::Cooling);
-        }
         Ok(cooling)
     }
 
@@ -1939,8 +2423,10 @@ impl CarrierCache {
             entries.touch(key);
             if entries.drop_demand(key)
                 && let Some(entry) = entries.get_mut(key)
+                && entry.recovery != RecoveryCadence::default()
             {
                 entry.recovery = RecoveryCadence::default();
+                self.notify();
             }
         }
     }
@@ -1962,39 +2448,34 @@ impl CarrierCache {
         &self,
         key: &str,
         candidate: &Candidate<D>,
-        recover_direction: bool,
+        start: StartKind,
         dial: Option<super::controller::DialGate>,
     ) -> Result<AttemptPermit, RetryAdmission> {
         let key = candidate_key(key, candidate);
-        let mut entries = self.entries();
         let now = self.clock_domain().now();
+        let mut entries = self.entries_at(now);
         let entry = entries.use_entry(&key);
-        Self::admission(
-            entry,
-            now,
-            recover_direction,
-            dial.as_ref()
-                .and_then(super::controller::DialGate::recovery_cutoff),
-            HostGates::of(dial.as_ref(), recover_direction, now),
-        )?;
-        let ticket = Arc::new(AttemptTicket {
-            key: key.clone(),
-            started: AtomicBool::new(false),
-            logical_done: AtomicBool::new(false),
-            host_returned: AtomicBool::new(false),
-            handshake_recorded: AtomicBool::new(false),
-            replies: Mutex::new((candidate.layout.len(), None)),
-            recovery: recover_direction,
-        });
-        entries.set_in_flight(&key, Some(ticket.clone()));
+        Self::admission(entry, now, start, HostGates::of(dial.as_ref(), start, now))?;
+        // A key has at most two attempts: the one that waits the longest,
+        // which a slow peer may still answer, and a fresh one. A third takes
+        // the place of the second, or of the first if only that one is
+        // overdue, so that one of them always has the time it needs.
+        let replaced = match entry.pins.attempts() {
+            [first, second] => {
+                let first_goes = !second.progress().overdue && first.progress().overdue;
+                Some(if first_goes { first } else { second }.clone())
+            }
+            _ => None,
+        };
+        if let Some(replaced) = replaced {
+            replaced.stop(&mut entries);
+        }
+        let layout = candidate.layout.len();
+        let ticket = Arc::new(AttemptTicket::new(key.clone(), start, layout, now));
+        entries.begin_attempt(&key, ticket.clone());
         drop(entries);
-        Ok(AttemptPermit(AttemptStart {
-            cache: self.clone(),
-            ticket,
-            target: candidate.target().cloned(),
-            dial,
-            opportunity: None,
-        }))
+        self.notify();
+        Ok(AttemptPermit::new(self, ticket, dial))
     }
 
     /// Exports the carrier cache snapshot. Redirect hints are process-local.
@@ -2005,14 +2486,18 @@ impl CarrierCache {
     pub fn export(&self) -> Result<Vec<u8>, CarrierCacheError> {
         let now = Clock::now(&self.0.config);
         let mut entries: Vec<_> = self
-            .entries()
-            .iter()
+            .entries_at(now.mono)
+            .iter_mut()
+            .map(|(key, entry)| {
+                self.reset_if_due(key, entry, now.mono);
+                (key, entry)
+            })
             .filter(|(_, entry)| entry.has_snapshot_data())
             .map(|((key, kind, variant), entry)| Row {
                 key: key.clone(),
                 kind: kind.name().into(),
                 variant: variant.clone(),
-                entry: entry.clone().export(now.mono),
+                entry: entry.clone().export(now.mono, self.0.config.half_life),
             })
             .collect();
         entries.sort_unstable_by(|a, b| {
@@ -2063,18 +2548,22 @@ impl CarrierCache {
             let kind = CarrierKind::from_name(&row.kind).ok_or(CarrierCacheError::Value)?;
             let key = (row.key, kind, row.variant);
             let mut entry = row.entry;
-            if !entry.validate(config.backoff) || !keys.insert(key.clone()) {
+            if !entry.validate() || !keys.insert(key.clone()) {
                 return Err(CarrierCacheError::Value);
             }
             validated.push((key, entry));
         }
         let now = Clock::now(config);
         let elapsed = now.age(snapshot.exported_at);
-        let mut entries = self.entries();
+        let mut entries = self.entries_at(now.mono);
         let mut fresh = Vec::new();
+        let mut changed = false;
         for (key, entry) in validated {
             match entries.get_mut(&key) {
-                Some(local) => local.merge(entry, now, elapsed),
+                Some(local) => {
+                    changed |= local.merge(entry, now, elapsed, config);
+                    self.reset_if_due(&key, local, now.mono);
+                }
                 None => fresh.push((key, entry)),
             }
         }
@@ -2093,11 +2582,15 @@ impl CarrierCache {
         // Insert from the newest down, each at the cold end.
         for (key, row) in fresh.into_iter().skip(skip).rev() {
             let mut entry = Entry::default();
-            entry.merge(row, now, elapsed);
+            changed = true;
+            entry.merge(row, now, elapsed, config);
+            self.reset_if_due(&key, &mut entry, now.mono);
             entries.insert_cold(key, entry);
         }
         drop(entries);
-        self.notify();
+        if changed {
+            self.notify();
+        }
         Ok(())
     }
 }
@@ -2105,18 +2598,6 @@ impl CarrierCache {
 /// Export key order: UTF-8 bytes of key, kind name and variant.
 fn export_order((key, kind, variant): &Key) -> (&str, &str, &str) {
     (key, kind.name(), variant)
-}
-
-/// The recovery time gate capped at the session's cutoff.
-/// The cap applies only to a wait drawn before the cutoff, so the session
-/// gets one start at the cutoff and later failures keep the cadence.
-fn recovery_gate(recovery: &RecoveryCadence, cutoff: Option<Instant>) -> Option<Instant> {
-    let retry = recovery.retry_at?;
-    let drawn = retry.checked_sub(recovery.sampled);
-    Some(match cutoff {
-        Some(cutoff) if cutoff < retry && drawn.is_some_and(|at| at < cutoff) => cutoff,
-        _ => retry,
-    })
 }
 
 pub(super) fn candidate_key<D: Driver>(key: &str, candidate: &Candidate<D>) -> Key {
@@ -2141,7 +2622,7 @@ impl CarrierRetryAfter {
         Self { delay }
     }
 
-    fn find(mut source: &(dyn std::error::Error + 'static)) -> Option<Duration> {
+    pub(crate) fn find(mut source: &(dyn std::error::Error + 'static)) -> Option<Duration> {
         loop {
             if let Some(retry) = source.downcast_ref::<Self>() {
                 return Some(retry.delay);
@@ -2171,17 +2652,6 @@ impl From<CarrierRetryAfter> for std::io::Error {
     }
 }
 
-#[derive(Debug)]
-struct AttemptTicket {
-    handshake_recorded: AtomicBool,
-    replies: Mutex<(usize, Option<Instant>)>,
-    key: Key,
-    recovery: bool,
-    logical_done: AtomicBool,
-    host_returned: AtomicBool,
-    started: AtomicBool,
-}
-
 /// The gates on one start outside the key, as of one instant: the end of
 /// a direction degradation that holds an ordinary start and the session's
 /// Join refusal backoff (both gate 4), and the `DialAfter` time that holds
@@ -2196,11 +2666,11 @@ pub(super) struct HostGates {
 impl HostGates {
     pub(super) fn of(
         dial: Option<&super::controller::DialGate>,
-        recovery: bool,
+        start: StartKind,
         now: Instant,
     ) -> Self {
         dial.map_or_else(Self::default, |gate| Self {
-            degraded: gate.degraded(recovery, now),
+            degraded: gate.degraded(start, now),
             refusal: None,
             dial_after: gate.blocked(now),
         })
@@ -2222,351 +2692,11 @@ impl HostGates {
     }
 }
 
-#[derive(Clone)]
-pub(super) struct AttemptStart {
-    target: Option<Arc<crate::HttpTarget>>,
-    cache: CarrierCache,
-    ticket: Arc<AttemptTicket>,
-    dial: Option<super::controller::DialGate>,
-    /// The demand owner's opportunities on this key, which the start ends.
-    opportunity: Option<super::controller::domain::StartOpportunities>,
-}
-
-impl AttemptStart {
-    pub(super) fn handshake(&self, outcome: CacheOutcome, at: Option<Instant>) {
-        self.handshake_journaled(outcome, at, None);
-    }
-
-    fn handshake_journaled(
-        &self,
-        outcome: CacheOutcome,
-        at: Option<Instant>,
-        journal: Option<&mut OutageJournal>,
-    ) {
-        if !self.ticket.handshake_recorded.swap(true, Ordering::Relaxed) {
-            let _ = self.cache.update(
-                &self.ticket.key,
-                outcome,
-                CarrierObservation {
-                    at,
-                    ..CarrierObservation::default()
-                },
-                Write {
-                    target: self.target.as_deref(),
-                    journal,
-                    ..Write::new(true)
-                },
-            );
-        }
-    }
-
-    pub(super) fn start(&self) -> Result<(), RetryAdmission> {
-        self.start_after(None, false)
-    }
-
-    /// Opener entry: the key's gates in their fixed order, with the
-    /// session's Join refusal backoff (`refusal`) after the peer retry and
-    /// the attempt's deadline (`expired`) after them all.
-    pub(super) fn start_after(
-        &self,
-        refusal: Option<Instant>,
-        expired: bool,
-    ) -> Result<(), RetryAdmission> {
-        let mut entries = self.cache.entries();
-        let now = self.cache.clock_domain().now();
-        let Some(entry) = entries.touch(&self.ticket.key) else {
-            return Err(RetryAdmission::Stale);
-        };
-        let mut result = self.check_start(entry, now, refusal);
-        if result.is_ok() && expired {
-            result = Err(RetryAdmission::Deadline);
-        }
-        if let Err(reason) = result {
-            entry.suppress_start(
-                self.current_opportunity().as_ref(),
-                self.start_kind(),
-                now,
-                crate::control::ControllerBlock::from_admission(reason),
-            );
-            return Err(reason);
-        }
-        if let Some(opportunities) = &self.opportunity {
-            entry.end_opportunity(&opportunities.identity());
-        }
-        self.ticket.started.store(true, Ordering::Relaxed);
-        entry.metrics.attempted_starts = entry.metrics.attempted_starts.saturating_add(1);
-        Ok(())
-    }
-
-    fn check_start(
-        &self,
-        entry: &mut Entry,
-        now: Instant,
-        refusal: Option<Instant>,
-    ) -> Result<(), RetryAdmission> {
-        if self.ticket.started.load(Ordering::Relaxed)
-            || entry
-                .pins
-                .in_flight()
-                .is_none_or(|held| !Arc::ptr_eq(held, &self.ticket))
-        {
-            return Err(RetryAdmission::Stale);
-        }
-        // This attempt holds the key's in-flight token itself.
-        CarrierCache::key_gates(
-            entry,
-            now,
-            self.ticket.recovery,
-            self.dial
-                .as_ref()
-                .and_then(super::controller::DialGate::recovery_cutoff),
-            HostGates {
-                refusal: refusal.filter(|&until| now < until),
-                ..HostGates::of(self.dial.as_ref(), self.ticket.recovery, now)
-            },
-        )
-        .map(|_| ())
-    }
-
-    fn current_opportunity(&self) -> Option<super::controller::domain::StartOpportunity> {
-        self.opportunity
-            .as_ref()
-            .map(|starts| starts.opportunity(&self.ticket.key, 0))
-    }
-
-    /// For a recovery start, the dial gate's recovery cutoff and stagger.
-    fn start_kind(&self) -> StartKind {
-        self.dial
-            .as_ref()
-            .map_or(StartKind::of(self.ticket.recovery, None, None), |gate| {
-                gate.start_kind(self.ticket.recovery)
-            })
-    }
-
-    pub(super) fn suppress(&self, reason: crate::control::ControllerBlock) {
-        let opportunity = self.current_opportunity();
-        let now = self.cache.clock_domain().now();
-        self.cache
-            .entries()
-            .use_entry(&self.ticket.key)
-            .suppress_start(opportunity.as_ref(), self.start_kind(), now, reason);
-    }
-
-    pub(super) fn sample(&self) -> f64 {
-        (self.cache.0.config.recovery_sample)()
-    }
-
-    pub(super) fn record_refusal(&self, error: &std::io::Error) {
-        self.record_refusal_at(error, self.cache.clock_domain().now());
-    }
-
-    fn record_refusal_at(&self, error: &std::io::Error, at: Instant) {
-        let Some(delay) = CarrierRetryAfter::find(error) else {
-            return;
-        };
-        let mut entries = self.cache.entries();
-        if let Some(entry) = entries.get_mut(&self.ticket.key)
-            && entry
-                .pins
-                .in_flight()
-                .is_some_and(|held| Arc::ptr_eq(held, &self.ticket))
-        {
-            entry.defer_until(crate::util::saturating_deadline(at, delay));
-        }
-        drop(entries);
-        self.cache.notify();
-    }
-}
-
-impl OpenerAdmission for AttemptStart {
-    fn start(&self, refusal: Option<Instant>, expired: bool) -> Result<(), RetryAdmission> {
-        self.start_after(refusal, expired)
-    }
-    fn suppress(&self, reason: crate::control::ControllerBlock) {
-        self.suppress(reason);
-    }
-    fn host_returned(&self) {
-        self.finish(false);
-    }
-    fn replied(&self, at: Instant) {
-        let mut replies = self
-            .ticket
-            .replies
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if replies.0 == 0 {
-            return;
-        }
-        replies.0 -= 1;
-        replies.1 = Some(replies.1.map_or(at, |prior| prior.max(at)));
-        if replies.0 == 0 {
-            self.handshake(CacheOutcome::Usable, replies.1);
-        }
-    }
-}
-
-pub(crate) struct AttemptPermit(AttemptStart);
-
-impl AttemptPermit {
-    pub(super) fn with_opportunity(
-        mut self,
-        opportunity: super::controller::domain::StartOpportunities,
-    ) -> Self {
-        self.0.opportunity = Some(opportunity);
-        self
-    }
-
-    pub(super) fn start_handle(&self) -> AttemptStart {
-        self.0.clone()
-    }
-
-    pub(super) fn confirm(&self) {
-        let start = &self.0;
-        if let Some(entry) = start.cache.entries().touch(&start.ticket.key) {
-            entry.recovery = RecoveryCadence::default();
-        }
-    }
-
-    /// Linearizes the demand check with its cadence update while the session
-    /// still owns the attempt. Sampling happens only after releasing both owners.
-    pub(super) fn commit_cadence(
-        &self,
-        reason: crate::AttemptReason,
-        failed: bool,
-        at: Instant,
-        sample: Option<f64>,
-        outage: Option<&OutageLog>,
-    ) -> Result<(), AttemptStart> {
-        let start = &self.0;
-        if !start.ticket.started.load(Ordering::Relaxed) {
-            return Ok(());
-        }
-        // Lock order: the outage journal before the cache entries.
-        let commit = |journal: Option<&mut OutageJournal>| {
-            let mut entries = start.cache.entries();
-            let Some(entry) = entries.touch(&start.ticket.key) else {
-                return Ok(());
-            };
-            if reason == crate::AttemptReason::Confirmed {
-                entry.recovery = RecoveryCadence::default();
-            } else if failed && start.ticket.recovery && entry.pins.demand() != 0 {
-                let Some(sample) = sample else {
-                    return Err(start.clone());
-                };
-                let before = entry.recovery;
-                entry.recovery.advance(at, sample);
-                if let Some(journal) = journal {
-                    journal.recovery(&start.ticket.key, entry.id, before, entry.recovery);
-                }
-            }
-            Ok(())
-        };
-        match outage {
-            Some(outage) => outage.with(false, commit),
-            None => commit(None),
-        }
-    }
-
-    #[cfg(test)]
-    pub(super) fn record_refusal(&self, error: &std::io::Error) {
-        self.0.record_refusal(error);
-    }
-
-    pub(super) fn settle(
-        self,
-        result: &crate::AttemptResult,
-        at: Instant,
-        outage: Option<&OutageLog>,
-    ) {
-        match outage {
-            Some(outage) => {
-                outage.with(false, |journal| self.settle_journaled(result, at, journal));
-            }
-            None => self.settle_journaled(result, at, None),
-        }
-    }
-
-    fn settle_journaled(
-        &self,
-        result: &crate::AttemptResult,
-        at: Instant,
-        journal: Option<&mut OutageJournal>,
-    ) {
-        let start = &self.0;
-        if !start.ticket.started.load(Ordering::Relaxed) {
-            return;
-        }
-        if let Some(error) = &result.open_error {
-            start.record_refusal_at(error, at);
-        }
-        if result.candidate_failed() {
-            let now = start.cache.owner_clock();
-            if start.ticket.handshake_recorded.load(Ordering::Relaxed) {
-                let mut entries = start.cache.entries();
-                if let Some(entry) = entries.touch(&start.ticket.key) {
-                    start.cache.cool_journaled(
-                        &start.ticket.key,
-                        entry,
-                        CooldownReason::Attempt,
-                        now,
-                        journal,
-                    );
-                }
-            } else {
-                start.handshake_journaled(CacheOutcome::Failed, Some(at), journal);
-            }
-            start.cache.notify();
-        }
-    }
-}
-
-impl Drop for AttemptPermit {
-    fn drop(&mut self) {
-        self.0.finish(true);
-    }
-}
-
-impl AttemptStart {
-    fn finish(&self, logical: bool) {
-        let mut entries = self.cache.entries();
-        let ticket = &self.ticket;
-        let Some(entry) = entries.touch(&ticket.key) else {
-            return;
-        };
-        if entry
-            .pins
-            .in_flight()
-            .is_none_or(|held| !Arc::ptr_eq(held, ticket))
-        {
-            return;
-        }
-        if logical {
-            ticket.logical_done.store(true, Ordering::Relaxed);
-        } else {
-            ticket.host_returned.store(true, Ordering::Relaxed);
-        }
-        if !ticket.logical_done.load(Ordering::Relaxed)
-            || ticket.started.load(Ordering::Relaxed)
-                && !ticket.host_returned.load(Ordering::Relaxed)
-        {
-            return;
-        }
-        entries.set_in_flight(&ticket.key, None);
-        let entry = &entries[&ticket.key];
-        if !entry.pins.pinned()
-            && !entry.has_snapshot_data()
-            && entry.hard_retry.is_none()
-            && entry.metrics == RetryMetrics::default()
-        {
-            entries.remove(&ticket.key, Removal::Empty);
-        }
-        drop(entries);
-        self.cache.notify();
-    }
-}
-
+mod attempt;
 mod outage;
 mod table;
+use attempt::AttemptTicket;
+pub(super) use attempt::{AttemptPermit, AttemptStart};
 pub(super) use outage::{OutageJournal, OutageLog};
 use table::{Pins, Removal, Table};
 
@@ -2588,7 +2718,7 @@ mod quantize_tests {
         let source = cache.register_report_source("key", CarrierKind::Streaming, "");
         let observation = CarrierObservation {
             rtt: Some(rtt),
-            valid_for: Duration::from_mins(1),
+            valid_for: Duration::from_secs(60),
             ..CarrierObservation::default()
         };
         assert!(

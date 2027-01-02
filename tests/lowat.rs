@@ -99,7 +99,7 @@ async fn multipath_pipes_get_32_kib() {
         .test_begin_join(PipeIo::from_tcp(stream), &PipeOptions::default())
         .unwrap();
     expect_lowat(&added, 32 * 1024).await;
-    session.close(zmux::VarInt::ZERO, b"").await;
+    let _ = session.close(zmux::VarInt::ZERO, b"").await;
     drop(listener);
 }
 
@@ -181,6 +181,6 @@ fn blocking_multipath_pipes_get_32_kib() {
         )
         .unwrap();
     assert_eq!(lowat(&added), 32 * 1024);
-    session.close(zmux::VarInt::ZERO, b"");
+    let _ = session.close(zmux::VarInt::ZERO, b"");
     rt.shutdown_timeout(Duration::from_secs(2));
 }

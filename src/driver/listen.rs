@@ -17,14 +17,18 @@ use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::oneshot;
 
-use super::account::{Account, AccountLink};
+use super::account::{Account, AccountLink, MemoryCharge};
 use super::admission::{AdmitIo, Fallback, FirstMessage, discard, read_message, read_more};
 use super::bootstrap::{CarrierSetup, Queued, SetupHost, SetupListener};
 use super::deadline::{earlier, setup_wait, sleep, timeout};
 use super::handle::{self, Shared};
 use super::resources::{Kind, Live};
 use super::sealed::{read_unit, seal_carrier, until};
-use super::setup::{Authority, CommitError, ListenerLock, Owner, Setup, SlotTable, Transfer};
+pub use super::setup::Admit;
+use super::setup::{
+    AdmissionCounts, AdmissionVariants, Authority, CommitError, ListenerLock, Outcome, Owner,
+    Setup, SlotTable, Transfer,
+};
 use super::stream_pipe::{claim_carrier, runs_over};
 use super::tokio::{PipeIo, Session, Tokio};
 use super::transform::InboundTransform;
@@ -49,7 +53,7 @@ use crate::util::{HmacSha256, random_u64};
 #[derive(Debug, Default)]
 #[non_exhaustive]
 pub struct PipeHint {
-    /// The carrier's source, for the per-source limits and the stall
+    /// The carrier's source, for its share of the slots and the stall
     /// duration: the client a trusted intermediary reported, or one the
     /// host resolved itself; the same value as [`CarrierInfo::source`].
     /// Unset, the listener takes the peer.
@@ -63,16 +67,9 @@ pub struct PipeHint {
     /// [`PAIRING_TOKEN_LEN`] bytes is rejected.
     ///
     /// A half waits for its partner in a slot of the listener, until the
-    /// other half arrives or the handshake timeout ends: 1024 per
-    /// listener and 8 per source by default
-    /// ([`crate::ListenerLimits::max_pending`],
-    /// [`crate::ListenerLimits::max_pending_per_source`]), a source
-    /// counted by its prefix ([`crate::ListenerLimits::source_prefix_v4`]).
-    /// Without an admission
-    /// ([`crate::ListenerConfig::admission`]), a few sources can keep
-    /// those slots full and delay other clients' split bootstraps: serve a
-    /// split bootstrap that the open Internet reaches with an admission,
-    /// such as prefix authentication.
+    /// other half arrives, the handshake timeout ends or a carrier of a
+    /// source with fewer slots displaces it
+    /// ([`crate::ListenerLimits::max_pending`]).
     pub pair: Option<Vec<u8>>,
     /// The carrier's entry, once an adapter made it enter the listener.
     entry: Option<Entry>,
@@ -152,7 +149,7 @@ impl PipeHint {
 
     /// The hint of a further carrier (a stream) of a connection whose
     /// admission accepted it ([`Entry::admitted`]): it takes its own
-    /// source slot in [`Listener::handle_pipe`], and is admitted already.
+    /// slot in [`Listener::handle_pipe`], and is admitted already.
     #[must_use]
     pub fn from_admitted(admitted: Admitted) -> Self {
         Self {
@@ -238,113 +235,22 @@ impl Counts {
     }
 }
 
-#[derive(Default)]
-struct AdmissionCounts {
-    accepted: AtomicU64,
-    fallback: AtomicU64,
-    takeover: AtomicU64,
-    stalled: AtomicU64,
-    closed: AtomicU64,
-    stall_overflow: AtomicU64,
-    too_large: AtomicU64,
-    peek_timed_out: AtomicU64,
-    handshake_failed: AtomicU64,
-    variants: Mutex<AdmissionVariants>,
-}
-
-/// The outcome of a carrier's admission, counted once
-/// ([`AdmissionStats`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Outcome {
-    Accepted,
-    Fallback,
-    Takeover,
-    Stalled,
-    StallOverflow,
-    Closed,
-    TooLarge,
-    PeekTimedOut,
-    HandshakeFailed,
-}
-
-impl AdmissionCounts {
-    /// Counts an outcome, and the verdict of a labelled decision.
-    fn count(&self, outcome: Outcome, variant: Option<&Arc<str>>) {
-        let total = match outcome {
-            Outcome::Accepted => &self.accepted,
-            Outcome::Fallback => &self.fallback,
-            Outcome::Takeover => &self.takeover,
-            Outcome::Stalled => &self.stalled,
-            Outcome::StallOverflow => &self.stall_overflow,
-            Outcome::Closed => &self.closed,
-            Outcome::TooLarge => &self.too_large,
-            Outcome::PeekTimedOut => &self.peek_timed_out,
-            Outcome::HandshakeFailed => &self.handshake_failed,
-        };
-        total.fetch_add(1, Relaxed);
-        match outcome {
-            Outcome::Accepted => self.count_variant(variant, |v| v.accepted += 1),
-            Outcome::Fallback => self.count_variant(variant, |v| v.fallback += 1),
-            Outcome::Takeover => self.count_variant(variant, |v| v.takeover += 1),
-            Outcome::Stalled | Outcome::StallOverflow => {
-                self.count_variant(variant, |v| v.stalled += 1);
-            }
-            Outcome::Closed => self.count_variant(variant, |v| v.closed += 1),
-            _ => {}
-        }
-    }
-
-    fn count_variant(&self, variant: Option<&Arc<str>>, bump: impl FnOnce(&mut VariantStats)) {
-        if let Some(v) = variant {
-            let mut m = self.variants.lock().unwrap_or_else(PoisonError::into_inner);
-            bump(m.variants.entry(v.clone()).or_default());
-        }
-    }
-}
-
-/// The admission's verdicts on the carriers it labelled
-/// ([`crate::AdmissionDecision::variant`]), per label; they count in the totals of
-/// [`AdmissionStats`] as well.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct VariantStats {
-    /// Accepted.
-    pub accepted: u64,
-    /// To the fallback target.
-    pub fallback: u64,
-    /// Carriers handed to the byte-stream target by Takeover, counted at dispatch.
-    pub takeover: u64,
-    /// Stalled.
-    pub stalled: u64,
-    /// Closed at once.
-    pub closed: u64,
-}
-
-/// The admission's verdicts per label ([`Listener::variant_stats`]), a copy.
-/// Labels are supplied by the host.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct AdmissionVariants {
-    /// Verdict counts for each label.
-    pub variants: HashMap<Arc<str>, VariantStats>,
-}
-
 pub(crate) use crate::proto::listener::HandleError;
-pub use crate::proto::listener::{AdmissionStats, ListenerStats};
+pub(crate) use crate::proto::listener::ListenerStats;
 
 struct State_ {
     core: Core,
     accept: VecDeque<Queued<Session>>,
     accept_waiters: WaitList,
-    /// Carriers waiting for their first record, woken by [`Listener::close`]
-    /// and by an eviction.
+    /// Carriers in setup, woken by [`Listener::close`] and by the eviction
+    /// of an Unconfirmed one.
     close_waiters: WaitList,
     /// Unconfirmed carriers evicted for a new one, until each saw it and
     /// closed.
     evicted: Vec<CarrierId>,
-    /// The slots of stalled carriers evicted for a new carrier, until each
-    /// saw it and closed.
-    evicted_slots: Vec<Slot>,
+    /// The carriers that hold a slot, to end the one a new carrier
+    /// displaces.
+    places: HashMap<Slot, Arc<Place>>,
     /// The halves of split bootstraps waiting for their other half, by
     /// pairing token; the core decides the pairing.
     pairs: HashMap<[u8; PAIRING_TOKEN_LEN], PairSlot>,
@@ -374,13 +280,33 @@ impl State_ {
             self.close_waiters.wake_all(wakes);
         }
     }
+}
 
-    /// Ends the stalled carrier whose slot a new carrier took: it is woken
-    /// to close. The wake-ups go to `wakes`, woken after the lock.
-    fn evict_slot(&mut self, evicted: Option<Slot>, wakes: &mut WakeList) {
-        if let Some(e) = evicted {
-            self.evicted_slots.push(e);
-            self.close_waiters.wake_all(wakes);
+/// A carrier's hold on its slot, which a new carrier may end
+/// ([`ListenerLimits::max_pending`]).
+#[derive(Default)]
+struct Place {
+    gone: AtomicBool,
+    ended: tokio::sync::Notify,
+}
+
+impl Place {
+    /// A new carrier took the slot.
+    fn displace(&self) {
+        self.gone.store(true, std::sync::atomic::Ordering::Release);
+        self.ended.notify_waiters();
+    }
+
+    fn is_displaced(&self) -> bool {
+        self.gone.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Ready once a new carrier took the slot.
+    async fn displaced(&self) {
+        let mut ended = std::pin::pin!(self.ended.notified());
+        ended.as_mut().enable();
+        if !self.is_displaced() {
+            ended.await;
         }
     }
 }
@@ -426,12 +352,19 @@ impl ListenShared {
 }
 
 impl ListenShared {
+    /// Ready once the listener closes or the Unconfirmed carrier `id` (if
+    /// any) was evicted.
+    fn closing(&self, id: Option<CarrierId>) -> Closing<'_> {
+        Closing {
+            shared: self,
+            id,
+            ticket: None,
+        }
+    }
+
     /// Reserves `bytes` on the listener's ledger.
     fn reserve_memory(&self, bytes: u64) -> io::Result<MemoryCharge> {
-        let reservation = self.account.ledger.reserve(bytes);
-        reservation
-            .map(MemoryCharge)
-            .ok_or_else(|| io::Error::other("listener memory budget exhausted"))
+        self.account.reserve(bytes)
     }
 
     /// Why an outer handshake on `clock` ended without its carrier, when no
@@ -486,9 +419,12 @@ impl SlotTable for ListenShared {
     }
 
     fn release(&self, slot: Slot) {
-        let mut st = self.lock();
-        st.core.release(slot);
-        st.evicted_slots.retain(|&e| e != slot);
+        let place = {
+            let mut st = self.lock();
+            st.core.release(slot);
+            st.places.remove(&slot)
+        };
+        drop(place);
     }
 
     fn commit(
@@ -509,8 +445,7 @@ impl SlotTable for ListenShared {
 }
 
 /// A carrier that entered a listener ([`ListenerAdapter::enter`]): it holds a
-/// source slot ([`ListenerLimits::max_pending_per_source`]) and a slot of
-/// the listener ([`ListenerLimits::max_pending`]) from before its outer
+/// slot of the listener ([`ListenerLimits::max_pending`]) from before its outer
 /// handshake, through its admission and, handed to
 /// [`Listener::handle_pipe`] with [`PipeHint::from_entry`], until it enters
 /// a session; or until it goes to the listener's fallback, is released
@@ -520,7 +455,7 @@ impl SlotTable for ListenShared {
 /// [`Entry::decide_upgrade`]), its outer handshake counts as failed, or
 /// as timed out once the handshake timeout passed
 /// ([`ListenerStats::timed_out`]); with an admission as failed there
-/// ([`AdmissionStats::handshake_failed`]), or as closed if setup was
+/// ([`AdmissionStats::handshake_failed`](crate::AdmissionStats::handshake_failed)), or as closed if setup was
 /// withdrawn or the listener stopped. Dropped while an upgrade's head
 /// deferred its decision, the decision that never came counts as timed out
 /// once the peek timeout passed, and as closed before. Dropped once
@@ -532,9 +467,9 @@ impl SlotTable for ListenShared {
 pub struct Entry {
     shared: Arc<ListenShared>,
     key: u64,
-    /// Its slots; `None` once a new carrier evicted it while it stalled,
-    /// or once it went to the fallback.
+    /// Its slot, until it goes to a session, a stall or the fallback.
     setup: Authority<ListenShared>,
+    place: Arc<Place>,
     /// The setup's deadlines, parameters and outcome.
     carrier: CarrierSetup,
     source: SocketAddr,
@@ -619,37 +554,6 @@ impl SetupTasks {
     fn push(&mut self, task: tokio::task::AbortHandle) {
         self.0.push_back(task);
     }
-}
-
-/// What the listener's admission decided on an HTTP request taken as a
-/// carrier ([`Entry::decide_request`], [`Entry::decide_upgrade`]). A
-/// request sent to fallback is handled by its adapter. A takeover delivers
-/// its carrier to the byte-stream target ([`ListenerConfig::fallback`]).
-#[derive(Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum Admit {
-    /// Accepted: the prefix bytes of the body after those the decision
-    /// removed, to be given back in front of the carrier
-    /// ([`PipeIo::with_prefix`]; none on a head), handed to
-    /// [`Listener::handle_pipe`] with [`PipeHint::from_entry`].
-    Accept(Vec<u8>),
-    /// An upgrade's head deferred the decision to its carrier: complete the
-    /// upgrade and admit the carrier with [`Entry::admit_first`].
-    Defer,
-    /// To the adapter's HTTP fallback, every byte of the body read
-    /// replayed in front (none on a head).
-    Fallback(Vec<u8>),
-    /// An explicit carrier takeover by the listener's byte-stream target:
-    /// answer it as an accepted carrier (the response head), make its
-    /// carrier (request body in, response body out for a bidirectional
-    /// one) and hand it, these bytes replayed in front of the body, to
-    /// [`Entry::take_over`]. Without a listener's fallback the verdict is
-    /// [`Admit::Stall`].
-    TakeOver(Vec<u8>),
-    /// Stall it ([`Entry::stall`]), then end it without a response.
-    Stall,
-    /// End it at once.
-    Close,
 }
 
 /// What a bounded read of a prefix gave.
@@ -777,6 +681,7 @@ impl Entry {
     fn new(
         shared: Arc<ListenShared>,
         clock: SetupClock,
+        place: Arc<Place>,
         source: SocketAddr,
         peer: SocketAddr,
     ) -> Self {
@@ -788,6 +693,7 @@ impl Entry {
         Self {
             carrier: CarrierSetup::new(shared.clone(), clock, identity),
             setup: Authority::listener(&shared),
+            place,
             shared,
             key: 0,
             variant: None,
@@ -877,8 +783,8 @@ impl Entry {
     /// message, whole, at most [`Admission::max_message`] bytes (with a
     /// peek above 0, or after an upgrade's head deferred the decision). A
     /// longer message is closed without a decision, counted in
-    /// [`AdmissionStats::too_large`] after an upgrade defers and in
-    /// [`AdmissionStats::closed`] otherwise. So is a carrier whose first
+    /// [`AdmissionStats::too_large`](crate::AdmissionStats::too_large) after an upgrade defers and in
+    /// [`AdmissionStats::closed`](crate::AdmissionStats::closed) otherwise. So is a carrier whose first
     /// message does not come (it ends, fails, or sends an empty or a
     /// non-binary message), counted as closed, as is one the listener's
     /// close interrupts. `info` is the carrier's metadata (its source and
@@ -963,7 +869,6 @@ impl Entry {
                     self.settle_admission(Outcome::Closed, None);
                     return Err(HandleError::NotAdmitted.into());
                 };
-                let listener = self.listener();
                 let read = read_message(
                     r,
                     if fallback_or_stall {
@@ -974,7 +879,7 @@ impl Entry {
                     &self.shared.config.runtime.clock_domain,
                     deadline,
                 );
-                match until(listener.adapter().closed(), read).await {
+                match until(self.stopped(), read).await {
                     Some(FirstMessage::Message(m) | FirstMessage::TooLarge(Some(m))) => prefix = m,
                     Some(FirstMessage::TooLarge(None)) => {
                         if let Some(reject) = ticket {
@@ -1063,7 +968,7 @@ impl Entry {
     /// handshake (now, when nothing started it), and until the listener
     /// closes. If the first carrier does not arrive in time, ticket admission
     /// stalls for Stall or Fallback and closes for Close. Without a ticket
-    /// policy this counts as timed out ([`AdmissionStats::peek_timed_out`]).
+    /// policy this counts as timed out ([`AdmissionStats::peek_timed_out`](crate::AdmissionStats::peek_timed_out)).
     /// An intervening listener close or outer handshake failure ends the
     /// attempt. An available carrier passes the admission as with
     /// [`Entry::admit`], `info` its metadata unless the head deferred the
@@ -1095,13 +1000,12 @@ impl Entry {
                 .map_or_else(|| clock.carrier_deadline(), |first| first.0)
         };
         let result = {
-            let listener = self.listener();
             let mut first = std::pin::pin!(first);
             let first = until(
                 sleep::<Tokio>(&self.shared.config.runtime.clock_domain, deadline),
                 first.as_mut(),
             );
-            until(listener.adapter().closed(), first).await
+            until(self.stopped(), first).await
         };
         let ticket = self
             .shared
@@ -1220,9 +1124,8 @@ impl Entry {
     /// or expired handshake drops the operation while the entry still owns its slot.
     #[doc(hidden)]
     pub async fn setup_step<F: Future>(&self, work: F) -> Option<F::Output> {
-        let l = self.listener();
         super::setup::while_open(
-            l.adapter().closed(),
+            self.stopped(),
             super::setup::while_open(
                 sleep::<Tokio>(
                     &self.shared.config.runtime.clock_domain,
@@ -1242,12 +1145,11 @@ impl Entry {
         let deadline = clock
             .admission_deadline()
             .map_or_else(|| clock.carrier_deadline(), |peek| peek.0);
-        let listener = self.listener();
         let write = super::setup::while_open(
             sleep::<Tokio>(&self.shared.config.runtime.clock_domain, deadline),
             written,
         );
-        let outcome = match super::setup::while_open(listener.adapter().closed(), write).await {
+        let outcome = match super::setup::while_open(self.stopped(), write).await {
             Some(Some(true)) => return true,
             Some(Some(false)) => Outcome::HandshakeFailed,
             Some(None) => Outcome::PeekTimedOut,
@@ -1267,12 +1169,11 @@ impl Entry {
             return self.setup_step(work).await;
         }
         let (_, deadline) = self.start()?;
-        let listener = self.listener();
         let response = super::setup::while_open(
             sleep::<Tokio>(&self.shared.config.runtime.clock_domain, deadline),
             work,
         );
-        let outcome = match until(listener.adapter().closed(), response).await {
+        let outcome = match until(self.stopped(), response).await {
             Some(Some(value)) => {
                 if value.is_err() {
                     self.settle_admission(Outcome::HandshakeFailed, None);
@@ -1288,7 +1189,29 @@ impl Entry {
         None
     }
 
-    /// The entry's listener, for its close.
+    /// Resolves once the listener closed or a new carrier displaced this
+    /// one ([`ListenerLimits::max_pending`]): what ends the outer handshake
+    /// of an accept loop of the host's own. The listener's loops and the
+    /// entry's own steps end by themselves.
+    pub fn stopped(&self) -> impl Future<Output = ()> + Send + use<> {
+        stopped(self.shared.clone(), self.place.clone())
+    }
+
+    /// Resolves once a new carrier displaced this one.
+    #[doc(hidden)]
+    pub fn displaced(&self) -> impl Future<Output = ()> + Send + use<> {
+        let place = self.place.clone();
+        async move { place.displaced().await }
+    }
+
+    /// Whether a new carrier displaced this one.
+    #[doc(hidden)]
+    #[must_use]
+    pub fn is_displaced(&self) -> bool {
+        self.place.is_displaced()
+    }
+
+    /// The entry's listener.
     fn listener(&self) -> Listener {
         Listener {
             shared: self.shared.clone(),
@@ -1329,7 +1252,6 @@ impl Entry {
     where
         R: AsyncRead + Unpin + Send + ?Sized,
     {
-        let listener = self.listener();
         let read = read_more(
             prefix,
             need,
@@ -1337,7 +1259,7 @@ impl Entry {
             &self.shared.config.runtime.clock_domain,
             deadline,
         );
-        match until(listener.adapter().closed(), read).await {
+        match until(self.stopped(), read).await {
             None => Read::Closed,
             Some((p, true)) => Read::Late(p),
             Some((p, false)) => {
@@ -1349,12 +1271,23 @@ impl Entry {
 
     fn settle_admission(&mut self, outcome: Outcome, variant: Option<&Arc<str>>) {
         if !std::mem::replace(&mut self.admission_settled, true) {
+            if self.gave_way() {
+                self.carrier.count(&HandleError::Refused);
+                return;
+            }
             self.shared.counts.admit(outcome, variant);
             // What the admission did not accept counts there only.
             if outcome != Outcome::Accepted {
                 self.carrier.settle();
             }
         }
+    }
+
+    /// A new carrier took the slot.
+    fn gave_way(&self) -> bool {
+        self.setup
+            .slot()
+            .is_some_and(|slot| !self.shared.lock().core.holds_slot(slot))
     }
 
     /// The admission ends without a decision of its own, if it has not: the
@@ -1476,7 +1409,7 @@ impl Entry {
                 deadline,
                 e.resolve(),
             );
-            match until(self.listener().adapter().closed(), resolve).await {
+            match until(self.stopped(), resolve).await {
                 Some(Some(())) => {}
                 Some(None) => {
                     let records = info.framing == Framing::Records;
@@ -1497,12 +1430,11 @@ impl Entry {
         if let Some((verifier, reject)) = adm.ticket_verifier() {
             let clock = self.shared.config.runtime.clock_domain.clone();
             let attempt = crate::PrefixDeadline::new(clock.clone(), deadline);
-            let listener = self.listener();
             let worker = self.setup.admission_worker();
             let work = crate::proto::decision::host_future(|| {
-                verifier.redeem(info, &prefix, attempt, worker)
+                verifier.redeem::<Tokio>(info, &prefix, attempt, worker)
             });
-            let result = until(listener.adapter().closed(), timeout(&clock, deadline, work)).await;
+            let result = until(self.stopped(), timeout(&clock, deadline, work)).await;
             let verdict = match result {
                 Some(Some(Some(Some((skip, principal))))) if !self.elapsed(deadline) => {
                     if let Some(id) = principal {
@@ -1596,13 +1528,12 @@ impl Entry {
             }
             Some(later @ crate::Decision::Later(_)) => later,
         };
-        let listener = self.listener();
         let timed = timeout(
             &self.shared.config.runtime.clock_domain,
             deadline,
             later.settle(),
         );
-        match until(listener.adapter().closed(), timed).await {
+        match until(self.stopped(), timed).await {
             Some(Some(Some(_))) if self.elapsed(deadline) => Err(NoDecision::Late),
             Some(Some(Some(d))) => Ok(d),
             Some(None) => Err(NoDecision::Late),
@@ -1671,7 +1602,7 @@ impl Entry {
             self.settle_admission(Outcome::Stalled, variant);
             Admit::Stall
         } else {
-            self.settle_admission(Outcome::StallOverflow, variant);
+            self.settle_admission(Outcome::Closed, variant);
             Admit::Close
         }
     }
@@ -1829,11 +1760,11 @@ impl Entry {
         if self.start_stall()
             && let Some(mut stall) = self.setup.stalled(io)
         {
-            let shared = self.shared.clone();
+            let (shared, place) = (self.shared.clone(), self.place.clone());
             let deadline = self.stall_deadline;
             AdmissionEnd::Stalled(tokio::spawn(async move {
                 let records = stall.carrier_mut().framing() == Framing::Records;
-                let slot = stall.slot();
+                let slot = (stall.slot(), &*place);
                 if let Some(closed) = stall.carrier_mut().stall_until.take() {
                     super::setup::while_open(
                         closed,
@@ -1858,9 +1789,8 @@ impl Entry {
         }
     }
 
-    /// Counts the carrier as stalled: `false` when the listener closed,
-    /// the source has `max_pending_per_source - 1` stalled carriers, or
-    /// the listener's stalled carriers hold half of `max_pending`.
+    /// Counts the carrier as stalled: `false` when the listener closed or a
+    /// new carrier took the slot.
     fn start_stall(&mut self) -> bool {
         if self.setup.stalling() {
             return true;
@@ -1879,23 +1809,11 @@ impl Entry {
     fn stall_limit(&self) -> Option<Instant> {
         let started = self.shared.config.runtime.clock_domain.now();
         let adm = self.shared.admission.as_ref()?;
-        let (min, max) = adm.stall_interval();
-        let mac = self.shared.stall_key.mac(&[&self.key.to_be_bytes()]);
-        let mut v = [0u8; 16];
-        v.copy_from_slice(&mac[..16]);
-        let span = max.saturating_sub(min).as_nanos() + 1;
-        let off = u64::try_from(u128::from_be_bytes(v) % span).unwrap_or(u64::MAX);
-        let duration = min.saturating_add(Duration::from_nanos(off));
-        started.checked_add(duration)
-    }
-
-    fn stall_end(shared: &ListenShared, slot: Slot) -> Closing<'_> {
-        Closing {
-            shared,
-            id: None,
-            slot: Some(slot),
-            ticket: None,
-        }
+        started.checked_add(super::setup::stall_duration(
+            adm,
+            &self.shared.stall_key,
+            self.key,
+        ))
     }
 
     /// Commits an admitted shared connection before its stream accept loop starts.
@@ -1923,7 +1841,8 @@ impl Entry {
         if self.start_stall()
             && let Some(stall) = self.setup.stalled(carrier)
         {
-            Self::stall_reading(&self.shared, self.stall_deadline, stall.slot(), None, false).await;
+            let slot = (stall.slot(), &*self.place);
+            Self::stall_reading(&self.shared, self.stall_deadline, slot, None, false).await;
             drop(stall);
         }
     }
@@ -1945,10 +1864,10 @@ impl Entry {
         if self.start_stall()
             && let Some(mut stall) = self.setup.stalled(reader)
         {
-            let shared = self.shared.clone();
+            let (shared, place) = (self.shared.clone(), self.place.clone());
             let deadline = self.stall_deadline;
             tokio::spawn(async move {
-                let slot = stall.slot();
+                let slot = (stall.slot(), &*place);
                 let reader = stall
                     .carrier_mut()
                     .as_mut()
@@ -1978,18 +1897,12 @@ impl Entry {
     /// only waits, without one) until it ends, fails, the listener
     /// closes, or a duration in the admission's stall interval has passed,
     /// a function of the source alone for the listener's lifetime (a keyed
-    /// MAC of the source, aggregated to its prefix as for every per-source
-    /// limit, [`ListenerLimits::source_prefix_v4`]), or a new
+    /// MAC of the source, aggregated to its prefix as for its share of
+    /// the slots, [`ListenerLimits::source_prefix_v4`]), or a new
     /// carrier that found every slot of the listener taken evicts it. The
     /// slots stay held meanwhile, until the entry is dropped. The caller
     /// then ends the carrier and drops the entry. [`Entry::admit`] stalls
     /// the carriers it decides on itself.
-    ///
-    /// A source stalls at most `max_pending_per_source - 1` carriers at
-    /// once ([`ListenerLimits::max_pending_per_source`]), and the listener
-    /// at most half of [`ListenerLimits::max_pending`]: beyond them, a
-    /// [`AdmissionVerdict::Stall`] is [`Admit::Close`] (counted in
-    /// [`AdmissionStats::stall_overflow`]).
     pub async fn stall<R>(&mut self, reader: Option<&mut R>)
     where
         R: AsyncRead + Unpin + Send,
@@ -2003,7 +1916,7 @@ impl Entry {
         Self::stall_reading(
             &self.shared,
             self.stall_deadline,
-            slot,
+            (slot, &self.place),
             reader.map(|r| r as &mut (dyn AsyncRead + Unpin + Send)),
             false,
         )
@@ -2015,7 +1928,7 @@ impl Entry {
     async fn stall_reading(
         shared: &ListenShared,
         deadline: Option<Instant>,
-        slot: Slot,
+        (slot, place): (Slot, &Place),
         reader: Option<&mut (dyn AsyncRead + Unpin + Send)>,
         records: bool,
     ) {
@@ -2027,19 +1940,16 @@ impl Entry {
                 std::future::pending::<()>().await;
             }
         };
-        let _ = until(
-            Self::stall_end(shared, slot),
-            timeout(clock, deadline, wait),
-        )
-        .await;
+        let end = until(shared.closing(None), timeout(clock, deadline, wait));
+        let _ = until(place.displaced(), end).await;
         shared.lock().core.unstall(slot);
     }
 
     /// Moves the slot to `source`, the client a trusted intermediary
     /// reported in the request the carrier's outer handshake read (a
-    /// WebSocket upgrade's forwarding header field): `false` when that
-    /// source has its share, and the carrier is closed at once (counted
-    /// as refused).
+    /// WebSocket upgrade's forwarding header field): `false` when a new
+    /// carrier displaced this one meanwhile, which is closed (counted as
+    /// refused).
     pub fn set_source(&mut self, source: SocketAddr) -> bool {
         let (key, moved) = {
             let mut st = self.shared.lock();
@@ -2073,8 +1983,11 @@ impl Drop for Entry {
         if self.shared.admission.is_some() {
             self.abandon_admission();
         } else if !self.handshaken {
-            self.carrier
-                .count(&self.shared.outer_end(&self.carrier.clock));
+            self.carrier.count(&if self.place.is_displaced() {
+                HandleError::Refused
+            } else {
+                self.shared.outer_end(&self.carrier.clock)
+            });
         }
     }
 }
@@ -2126,7 +2039,7 @@ const NO_ADDR: SocketAddr = SocketAddr::new(std::net::IpAddr::V4(Ipv4Addr::UNSPE
 /// let first = tokio::net::TcpStream::connect(addr).await?;
 /// let session = Session::start(PipeIo::from_tcp(first), zmux::Role::Client, config).await?;
 /// let second = tokio::net::TcpStream::connect(addr).await?;
-/// let mut req = zmux::ChangeRequest::new(&session.membership().capacity(), zmux::DEFAULT_JOIN_TIMEOUT);
+/// let mut req = zmux::ChangeRequest::new(&session.snapshot().capacity, zmux::DEFAULT_JOIN_TIMEOUT);
 /// req.add.push(zmux::MemberSpec {
 ///     candidate: None,
 ///     attachments: vec![zmux::AttachmentSpec::new(zmux::Directions::BOTH, PipeOptions::default())],
@@ -2184,14 +2097,11 @@ pub struct ListenerAdapter<'a> {
 
 impl<'a> ListenerAdapter<'a> {
     /// The first step of every carrier at every entry of the listener,
-    /// before its outer handshake: a source slot (`source`, or `peer` when
-    /// unset; counted by its prefix, [`ListenerLimits::source_prefix_v4`])
-    /// and a slot of the
-    /// listener, held by the returned [`Entry`]. With every slot of the
-    /// listener taken, the carrier stalled longest is closed to make room.
+    /// before its outer handshake: a slot of the listener
+    /// ([`ListenerLimits::max_pending`]), counted for `source` (or `peer`
+    /// when unset) and held by the returned [`Entry`].
     /// `None`: close the carrier at once, without a handshake; counted as
-    /// refused when the source has its share, every slot is taken and none
-    /// is stalled, or the listener is closed. Then the outer handshake, [`Entry::admit`], and [`Listener::handle_pipe`].
+    /// refused. Then the outer handshake, [`Entry::admit`], and [`Listener::handle_pipe`].
     #[must_use]
     pub fn enter(&self, peer: SocketAddr, source: Option<SocketAddr>) -> Option<Entry> {
         self.setup_guard().enter(peer, source)
@@ -2372,13 +2282,7 @@ impl<'a> ListenerAdapter<'a> {
     /// Resolves once the listener is closed ([`Listener::close`]): for
     /// accept loops of carriers, which end with it. Cancel-safe.
     pub async fn closed(self) {
-        Closing {
-            shared: &self.listener.shared,
-            id: None,
-            slot: None,
-            ticket: None,
-        }
-        .await;
+        self.listener.shared.closing(None).await;
     }
 
     /// A guard for the setup of a connection that arrives now, for adapters
@@ -2395,6 +2299,7 @@ impl<'a> ListenerAdapter<'a> {
                 &self.listener.limits(),
             ),
             shared: Some(shared.clone()),
+            place: Arc::default(),
         }
     }
 
@@ -2475,7 +2380,7 @@ impl Listener {
                 accept_waiters: WaitList::default(),
                 close_waiters: WaitList::default(),
                 evicted: Vec::new(),
-                evicted_slots: Vec::new(),
+                places: HashMap::new(),
                 pairs: HashMap::new(),
                 live: super::setup::Sessions::default(),
                 closed: false,
@@ -2544,8 +2449,9 @@ impl Listener {
 
     fn reserve(&self, entry: &mut Entry) -> Result<(), HandleError> {
         let source = entry.source;
-        // The evicted carrier is woken after the lock.
-        let mut wakes = WakeList::default();
+        let place = &entry.place;
+        // The displaced carrier is woken after the lock.
+        let mut displaced = None;
         entry.key = entry.setup.reserve(&self.shared, || {
             let mut st = self.shared.lock();
             let key = st.core.config().limits.source_key(source.ip());
@@ -2554,13 +2460,16 @@ impl Listener {
             }
             match self.shared.counts.common.enter(&mut st.core, key) {
                 Entered::Taken { slot, evicted } => {
-                    st.evict_slot(evicted, &mut wakes);
+                    displaced = evicted.and_then(|old| st.places.remove(&old));
+                    st.places.insert(slot, place.clone());
                     Ok((slot, key))
                 }
-                Entered::SourceFull | Entered::Full => Err(HandleError::Refused),
+                Entered::Full => Err(HandleError::Refused),
             }
         })?;
-        drop(wakes);
+        if let Some(old) = displaced {
+            old.displace();
+        }
         Ok(())
     }
 
@@ -2845,7 +2754,7 @@ impl ListenerAdapter<'_> {
                 }
             };
             let guard = self.setup_guard();
-            let deadline = guard.deadline();
+            let (deadline, place) = (guard.deadline(), guard.place.clone());
             setups.make_room(self.listener.limits().max_pending);
             let Some(made) = crate::proto::decision::host(|| setup(conn, guard)) else {
                 continue;
@@ -2854,8 +2763,9 @@ impl ListenerAdapter<'_> {
             let task = tokio::spawn(async move {
                 let work = crate::proto::decision::host_future(|| made);
                 let clock = &l.shared.config.runtime.clock_domain;
+                let stop = stopped(l.shared.clone(), place);
                 if let Some(Some(Some(Ok(c)))) =
-                    l.accept_or_close(timeout(clock, deadline, work)).await
+                    super::setup::while_open(stop, timeout(clock, deadline, work)).await
                 {
                     tokio::spawn(async move {
                         crate::proto::decision::host_future(|| serve(l, c)).await;
@@ -2875,7 +2785,7 @@ impl Listener {
     /// Handles a new carrier: a new session (returned by
     /// [`Listener::accept`]) or a join of an existing one. A carrier that
     /// did not enter the listener through an adapter
-    /// ([`PipeHint::from_entry`]) enters here: it takes a source slot (its
+    /// ([`PipeHint::from_entry`]) enters here: it takes a slot (for its
     /// hint's source, or peer), and the listener's admission reads its
     /// prefix and decides ([`Entry::admit`]); a carrier not accepted is
     /// stalled or closed ([`HandleError::NotAdmitted`]). Takes ownership on entry.
@@ -2927,6 +2837,7 @@ impl Listener {
             Entry::new(
                 self.shared.clone(),
                 clock,
+                Arc::default(),
                 hint.source.unwrap_or(peer),
                 peer,
             )
@@ -2946,9 +2857,13 @@ impl Listener {
             entry.admission_handed_on();
         }
         let carrier = entry.carrier.clone();
+        let place = entry.place.clone();
         let setup = Box::pin(self.clone().handle(Setup::new(entry, pipe), hint));
         async move {
-            let r = setup.await;
+            // Displaced, it is closed at once at whichever step it is.
+            let r = super::setup::while_open(place.displaced(), setup)
+                .await
+                .unwrap_or(Err(HandleError::Refused));
             match (&foreign, &r) {
                 (Some(listener), Err(e)) => listener.count(e),
                 _ => carrier.conclude(&r),
@@ -2966,14 +2881,15 @@ impl Listener {
     }
 
     /// The admission's verdicts on the carriers it labelled, per label.
+    #[must_use]
     pub fn variant_stats(&self) -> AdmissionVariants {
-        self.shared
-            .counts
-            .admission
-            .variants
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone()
+        self.shared.counts.admission.variants()
+    }
+
+    /// The slots in use.
+    #[cfg(feature = "test-hooks")]
+    pub(crate) fn slots(&self) -> usize {
+        self.shared.lock().core.slot_count()
     }
 
     #[cfg(feature = "test-hooks")]
@@ -2988,20 +2904,7 @@ impl Listener {
     #[must_use]
     pub fn stats(&self) -> ListenerStats {
         let c = &self.shared.counts;
-        c.common.snapshot({
-            let a = &c.admission;
-            AdmissionStats {
-                accepted: a.accepted.load(Relaxed),
-                fallback: a.fallback.load(Relaxed),
-                takeover: a.takeover.load(Relaxed),
-                stalled: a.stalled.load(Relaxed),
-                closed: a.closed.load(Relaxed),
-                stall_overflow: a.stall_overflow.load(Relaxed),
-                too_large: a.too_large.load(Relaxed),
-                peek_timed_out: a.peek_timed_out.load(Relaxed),
-                handshake_failed: a.handshake_failed.load(Relaxed),
-            }
-        })
+        c.common.snapshot(c.admission.snapshot())
     }
 
     /// Owns the carrier during setup and transfers it at handoff.
@@ -3783,6 +3686,7 @@ impl Listener {
             let both = first.setup.parts().0.carrier.clone();
             let half = second.setup.parts().0.carrier.clone();
             let l = self.clone();
+            let place = first.setup.parts().0.place.clone();
             let lease = first.setup.parts().1.attachment().clone();
             let setup = first
                 .setup
@@ -3814,7 +3718,7 @@ impl Listener {
                     };
                     let setup = Box::pin(l.setup_pair(setup, first.hint));
                     super::setup::while_open(
-                        l.adapter().closed(),
+                        stopped(l.shared.clone(), place),
                         super::setup::while_open(withdrawn, setup),
                     )
                     .await
@@ -3934,14 +3838,8 @@ impl Listener {
                         return Err(self.close_behind(&mut pipe, &carrier, ending).await);
                     }
                 };
-                let closing = Closing {
-                    shared: &self.shared,
-                    id: None,
-                    slot: None,
-                    ticket: None,
-                };
                 let established = super::setup::while_open(
-                    closing,
+                    self.shared.closing(None),
                     setup_wait(domain, &carrier.clock, shared.established()),
                 )
                 .await;
@@ -3972,7 +3870,10 @@ impl Listener {
                         return Err(HandleError::Refused);
                     }
                     st.live.queue(s.shared().id)?;
-                    authority.release_published_slot(|slot| st.core.release(slot));
+                    authority.release_published_slot(|slot| {
+                        st.core.release(slot);
+                        st.places.remove(&slot);
+                    });
                     st.accept.push_back(carrier.publish(s));
                     self.shared.counts.commit(|counts| &counts.sessions);
                     st.accept_waiters.wake_all(&mut wakes);
@@ -4101,6 +4002,7 @@ impl Listener {
             overhead: pipe.write_overhead,
             max_record: pipe.max_record,
             kind: pipe.carrier,
+            variant: pipe.variant.clone(),
             payment,
         };
         let mut acc = JoinAccept::new(
@@ -4256,7 +4158,7 @@ impl Listener {
             None => return Err(acc.stopped(pending.entry.setup.checkpoint())),
         };
         if acc.sends_on_pipe() {
-            pipe.register_carrier_stats();
+            pipe.register_carrier_stats(super::NOTSENT_LOWAT_MULTIPATH);
         }
         // A pipe held for its activation hook: installed after the hook.
         let mut held = None;
@@ -4273,7 +4175,7 @@ impl Listener {
                 } = acc.attach()?;
                 let attached = install.id();
                 callback = self.join_attachment_handle(&session, attached);
-                // A pipe of its session now, no longer taking a source slot.
+                // A pipe of its session now, no longer taking a slot.
                 pipe.prefix = rest;
                 pipe.resolve_lanes();
                 let mut pipe = match records {
@@ -4366,13 +4268,7 @@ impl Listener {
     /// Ready once the listener closes or the carrier `id` (if any) was
     /// evicted.
     fn closed_or_evicted(&self, id: Option<CarrierId>) -> impl Future<Output = ()> + '_ {
-        let mut closing = Closing {
-            shared: &self.shared,
-            id,
-            slot: None,
-            ticket: None,
-        };
-        std::future::poll_fn(move |cx| Pin::new(&mut closing).poll(cx))
+        self.shared.closing(id)
     }
 
     /// The reject policy of an unauthenticated join: closed, or stalled without a byte for
@@ -4423,50 +4319,21 @@ impl Listener {
         if self.reject_response(info, id).await != RejectAction::Stall {
             return;
         }
-        let Some(stall) = entry.and_then(|entry| {
-            entry
+        let Some((stall, place)) = entry.and_then(|entry| {
+            let stall = entry
                 .start_stall()
                 .then(|| entry.setup.stalled(pipe))
-                .flatten()
+                .flatten()?;
+            Some((stall, entry.place.clone()))
         }) else {
             return;
         };
         let shared = self.shared.clone();
         tokio::spawn(async move {
-            let _ = until(
-                Entry::stall_end(&shared, stall.slot()),
-                sleep::<Tokio>(&shared.config.runtime.clock_domain, end),
-            )
-            .await;
+            let end = sleep::<Tokio>(&shared.config.runtime.clock_domain, end);
+            let _ = until(stopped(shared.clone(), place), end).await;
             drop(stall);
         });
-    }
-}
-
-/// A carrier's memory reservation on its listener.
-pub struct MemoryCharge(crate::proto::memory::Reservation);
-
-impl MemoryCharge {
-    /// Changes the reservation before using more capacity. A refusal
-    /// preserves the existing grant.
-    ///
-    /// # Errors
-    ///
-    /// The listener's budget has insufficient room for the increase.
-    pub fn resize(&mut self, bytes: u64) -> io::Result<()> {
-        if self.0.resize(bytes) {
-            Ok(())
-        } else {
-            Err(io::Error::other("listener memory budget exhausted"))
-        }
-    }
-}
-
-impl std::fmt::Debug for MemoryCharge {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.debug_struct("MemoryCharge")
-            .field("bytes", &self.0.bytes())
-            .finish_non_exhaustive()
     }
 }
 
@@ -4568,14 +4435,18 @@ impl Drop for Accept<'_> {
     }
 }
 
+/// Resolves once the listener is closed or a new carrier displaced the one
+/// at `place`.
+async fn stopped(shared: Arc<ListenShared>, place: Arc<Place>) {
+    let _ = until(shared.closing(None), place.displaced()).await;
+}
+
 /// Resolves once the listener is closed; dropped while waiting, it leaves
 /// the waiters.
 struct Closing<'a> {
     shared: &'a ListenShared,
     /// The carrier, which an eviction ends too.
     id: Option<CarrierId>,
-    /// The slots of a stalled carrier, which an eviction ends too.
-    slot: Option<Slot>,
     ticket: Option<Ticket>,
 }
 
@@ -4588,9 +4459,7 @@ impl Future for Closing<'_> {
         let evicted = this
             .id
             .and_then(|id| st.evicted.iter().position(|&e| e == id));
-        // Seen by the stall's end, which then gives up the slot.
-        let slot_gone = this.slot.is_some_and(|s| st.evicted_slots.contains(&s));
-        if st.closed || evicted.is_some() || slot_gone {
+        if st.closed || evicted.is_some() {
             if let Some(t) = this.ticket.take() {
                 st.close_waiters.remove(t);
             }
@@ -4667,11 +4536,13 @@ impl Drop for PairLease {
 /// one). Dropped before, it counts the connection once: as a timeout past
 /// its deadline ([`ListenerStats::timed_out`]), else as a setup failure
 /// ([`ListenerStats::setup_failures`]); with an admission, as a failed
-/// handshake there ([`AdmissionStats::handshake_failed`]), or as closed once
+/// handshake there ([`AdmissionStats::handshake_failed`](crate::AdmissionStats::handshake_failed)), or as closed once
 /// the listener is.
 pub struct SetupGuard {
     shared: Option<Arc<ListenShared>>,
     clock: SetupClock,
+    /// The place its entry takes.
+    place: Arc<Place>,
 }
 
 impl std::fmt::Debug for SetupGuard {
@@ -4717,7 +4588,8 @@ impl SetupGuard {
     #[must_use]
     pub fn enter(mut self, peer: SocketAddr, source: Option<SocketAddr>) -> Option<Entry> {
         let shared = self.shared.take()?;
-        let mut entry = Entry::new(shared, self.clock.clone(), source.unwrap_or(peer), peer);
+        let (clock, place) = (self.clock.clone(), self.place.clone());
+        let mut entry = Entry::new(shared, clock, place, source.unwrap_or(peer), peer);
         if let Err(e) = entry.listener().reserve(&mut entry) {
             entry.carrier.count(&e);
             return None;
@@ -4894,7 +4766,7 @@ mod registration_tests {
         let client = client.unwrap();
         let server = listener.accept().await.unwrap();
         assert_eq!(listener.shared.lock().live.accepted().len(), 1);
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         server.closed().await;
         assert!(listener.shared.lock().live.accepted().is_empty());
     }
@@ -5087,7 +4959,7 @@ mod refusal_tests {
                 None,
             )
             .await;
-        assert_eq!(listener.stats().admission, AdmissionStats::default());
+        assert_eq!(listener.stats().admission, crate::AdmissionStats::default());
     }
 }
 

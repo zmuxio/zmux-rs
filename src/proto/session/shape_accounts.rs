@@ -164,7 +164,9 @@ struct WindowState {
 
 impl WindowState {
     fn prune(&mut self, first: u64) {
-        while let Some(u) = self.used.pop_front_if(|u| u.second < first) {
+        while self.used.front().is_some_and(|u| u.second < first)
+            && let Some(u) = self.used.pop_front()
+        {
             self.consumed = self.consumed.saturating_sub(u.consumed);
             self.unresolved = self.unresolved.saturating_sub(u.unresolved);
             if u.consumed != 0 || u.unresolved != 0 {
@@ -224,7 +226,9 @@ impl History {
             return;
         }
         self.first = first;
-        while let Some(bin) = self.bins.pop_front_if(|b| b.0 < self.first) {
+        while self.bins.front().is_some_and(|b| b.0 < self.first)
+            && let Some(bin) = self.bins.pop_front()
+        {
             self.kept = self.kept.saturating_sub(bin.1);
         }
     }

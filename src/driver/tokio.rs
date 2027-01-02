@@ -20,6 +20,7 @@ use tokio::net::TcpStream;
 use tokio::time::Sleep;
 
 use super::attachment::Attachment;
+use super::connection_memory::{ConnectionMemory, SessionCharge};
 use super::engine::{self, Calls, Outbound, Progress};
 use super::handle::{self, CarrierInfo, Driver, Lock, Shared, State, Written};
 use super::lanes::{ConnClaim, LaneOpener, LaneWriter};
@@ -739,15 +740,18 @@ pub fn expire_blocked_datagram(
         let now = state.now();
         let core = &mut state.core;
         if pipes.is_empty()
-            || pipes
-                .iter()
-                .any(|&pipe| !core.pipe_info(pipe).is_some_and(|info| info.writable))
+            || pipes.iter().any(|&pipe| {
+                !core
+                    .pipe_stats(pipe)
+                    .and_then(|stats| stats.send)
+                    .is_some_and(|send| send.writable)
+            })
         {
             return Err("deadline fixture requires writable pipes before injection");
         }
         report_fixture_writability(core, pipes, now, false);
         let sequence = core.datagram_sequence();
-        let drops = core.datagram_stats().drops.deadline;
+        let drops = core.diagnostics().datagrams.send_drops.deadline;
         let deadline = now + Duration::from_micros(1);
         let queued = core.try_send_datagram(
             Bytes::from_static(&[1]),
@@ -762,7 +766,7 @@ pub fn expire_blocked_datagram(
         let result = if queued.is_ok() {
             core.handle_timeout(deadline);
             Ok((
-                core.datagram_stats().drops.deadline - drops,
+                core.diagnostics().datagrams.send_drops.deadline - drops,
                 core.datagram_sequence() != sequence,
             ))
         } else {
@@ -833,7 +837,7 @@ pub struct PipeIo {
     pub(crate) lanes: Option<Box<LaneCaps>>,
     /// Memory the carrier's connection holds for the session
     /// ([`PipeIo::with_connection_memory`]).
-    pub(crate) conn_memory: u64,
+    pub(crate) conn_memory: Option<ConnectionMemory>,
     /// Carrier early data ([`PipeIo::with_early_data`],
     /// [`PipeIo::with_early_data_in`]).
     pub(crate) early: Option<Box<EarlyIo>>,
@@ -1084,8 +1088,7 @@ impl PipeIo {
             io.unsent = socket.as_ref().and_then(TcpSocket::unsent_query);
             io.socket = socket;
         }
-        io.init_lowat();
-        io.with_carrier(crate::CarrierKind::Raw)
+        io.with_carrier(crate::CarrierKind::ByteStream)
     }
 
     /// The TCP socket under this carrier (for example under TLS): it is
@@ -1122,16 +1125,7 @@ impl PipeIo {
             self.unsent = socket.as_ref().and_then(TcpSocket::unsent_query);
         }
         self.socket = socket;
-        self.init_lowat();
         self
-    }
-
-    /// The single-pipe low-water mark until the session says otherwise;
-    /// where the platform has one, the carrier offers it.
-    fn init_lowat(&mut self) {
-        if let Some(s) = &self.socket {
-            self.low_water |= s.set_notsent_lowat(super::NOTSENT_LOWAT_SINGLE);
-        }
     }
 
     /// The carrier's unsent count, an optional capability: `unsent`
@@ -1143,8 +1137,8 @@ impl PipeIo {
     /// [`PipeIo`] carries it, the streams of [`PipeIo::with_lane_opener`]
     /// have [`Lane::with_unsent`](super::lanes::Lane::with_unsent)). The count is
     /// the pipe's `queued_bytes` (summed over its lanes) and, with the bytes of
-    /// write calls in progress, its `Q_p`. A carrier that reports it is not paced
-    /// by the carrier queue limiter.
+    /// write calls in progress, its `Q_p`. Only a count from every sending lane
+    /// replaces pacing. Returning `None` withdraws that lane's count.
     /// [`PipeIo::from_tcp`] and [`PipeIo::with_tcp_socket`] install the socket's
     /// query where the platform has one (Linux, Android).
     #[must_use]
@@ -1158,9 +1152,28 @@ impl PipeIo {
     pub fn with_carrier_counters(
         mut self,
         provider: crate::CarrierSource,
-        query: impl Fn() -> Option<crate::CarrierCounts> + Send + Sync + 'static,
+        query: impl Fn() -> Option<crate::CarrierCounters> + Send + Sync + 'static,
     ) -> Self {
         self.carrier_stats = Some(Box::new(super::carrier_stats::Source::new(provider, query)));
+        self
+    }
+
+    /// Shows where the carrier's connection goes at present, for a connection
+    /// that can move to another network while it stays open, as QUIC does.
+    /// When `route` shows another network, what the pipe measured before no
+    /// longer counts, as after [`Session`]`::network_changed`, but the pipe is
+    /// not checked again. It is called at most once in a round trip, outside
+    /// the session's lock, and returns `None` once the connection is gone.
+    ///
+    /// The carrier must name its connection ([`PipeIo::with_carrier_conn`]).
+    #[must_use]
+    pub fn with_carrier_route(
+        mut self,
+        route: impl Fn() -> Option<crate::CarrierRoute> + Send + Sync + 'static,
+    ) -> Self {
+        self.carrier_stats
+            .get_or_insert_default()
+            .set_route(Box::new(route));
         self
     }
 
@@ -1262,7 +1275,7 @@ impl PipeIo {
             partial_reads: false,
             outer: None,
             lanes: None,
-            conn_memory: 0,
+            conn_memory: None,
             early: None,
             taken: None,
             split_bootstrap: false,
@@ -1353,6 +1366,13 @@ impl PipeIo {
     /// The carrier's connection, when it reports one.
     pub(crate) fn conn(&self) -> Option<&CarrierConnId> {
         self.lanes.as_ref()?.conn.as_ref()
+    }
+
+    /// What its connection holds for a session ([`PipeIo::with_connection_memory`]).
+    fn connection_bytes(&self) -> u64 {
+        self.conn()
+            .and(self.conn_memory.as_ref())
+            .map_or(0, ConnectionMemory::bytes)
     }
 
     /// Whether the pipe opens lanes. Called before the session's own lock
@@ -1543,6 +1563,16 @@ impl PipeIo {
 
     /// Hides what a Sealed wrapper must not offer: raw records would pass its protection.
     pub(crate) fn hide_capabilities(&mut self) {
+        // Sealing hides raw lanes but keeps the physical connection.
+        if let Some(conn) = self.conn() {
+            let mut sources = self.record_sources();
+            sources.send.connection.get_or_insert_with(|| conn.clone());
+            sources
+                .receive
+                .connection
+                .get_or_insert_with(|| conn.clone());
+            self.accounting_sources = Some(Box::new(sources));
+        }
         self.lanes = None;
         self.exporter = None;
         self.tls = None;
@@ -1767,16 +1797,17 @@ impl PipeIo {
         self
     }
 
-    /// Bytes the carrier's connection holds for the session it carries a
+    /// What the carrier's connection holds for the session it carries a
     /// pipe of (for example the receive window of a QUIC connection sized
     /// for lanes), counted once per
     /// connection ([`PipeIo::with_carrier_conn`]) in the session's own
     /// memory budget while a pipe of the session is on that connection.
+    /// Every pipe of the connection is given the same `memory`.
     /// Behind a listener, charge
     /// the listener instead ([`ListenerAdapter::reserve_memory`](crate::adapter::ListenerAdapter::reserve_memory)).
     #[must_use]
-    pub fn with_connection_memory(mut self, bytes: u64) -> Self {
-        self.conn_memory = bytes;
+    pub fn with_connection_memory(mut self, memory: ConnectionMemory) -> Self {
+        self.conn_memory = Some(memory);
         self
     }
 
@@ -1891,7 +1922,7 @@ impl PipeIo {
             shape: handle::BootstrapShape {
                 exporter: self.exporter.is_some(),
                 max_record: self.max_record,
-                memory: self.conn().map_or(0, |_| self.conn_memory).checked_add(
+                memory: self.connection_bytes().checked_add(
                     if self.writer.as_ref().is_some_and(Writer::needs_workspace) {
                         crate::proto::memory::WriteWorkspace::COST
                     } else {
@@ -2105,10 +2136,10 @@ impl PipeIo {
 
     /// The carrier's kind: the [`ShapedPipe::carrier`] a shaper factory
     /// sees for its pipe, and the kind in pipe events and statistics. The
-    /// adapters set it, and [`PipeIo::from_tcp`] sets [`CarrierKind::Raw`];
+    /// adapters set it, and [`PipeIo::from_tcp`] sets [`CarrierKind::ByteStream`];
     /// a carrier built from halves has none until it is set.
     ///
-    /// [`CarrierKind::Raw`]: crate::CarrierKind::Raw
+    /// [`CarrierKind::ByteStream`]: crate::CarrierKind::ByteStream
     ///
     /// [`ShapedPipe::carrier`]: crate::shaping::ShapedPipe::carrier
     #[must_use]
@@ -2183,14 +2214,14 @@ const _: () = if option_env!("ZMUX_CHECK_LAYOUT").is_some() || cfg!(test) {
     type Inner = State<Tokio>;
     // Tokio's rt-multi-thread feature adds a discriminant to Handle.
     let runtime = size_of::<tokio::runtime::Handle>();
-    assert!(size_of::<crate::proto::session::SessionCore>() == 2824);
-    assert!(size_of::<Io>() == 136 + runtime);
-    assert!(size_of::<State<Tokio>>() == 3896 + runtime);
+    assert!(size_of::<crate::proto::session::SessionCore>() == 2768);
+    assert!(size_of::<Io>() == 152 + runtime);
+    assert!(size_of::<State<Tokio>>() == 3832 + runtime);
     // Shuttle replaces the mutex around State. Compare the rest of
     // Shared against the same production layout in every build.
     let production = size_of::<std::sync::Mutex<Inner>>();
     let actual = size_of::<super::sync::Mutex<Inner>>();
-    assert!(size_of::<Shared<Tokio>>() - actual == 3976 + runtime - production);
+    assert!(size_of::<Shared<Tokio>>() - actual == 3912 + runtime - production);
     assert!(size_of::<Session>() == 8);
     assert!(size_of::<StreamHandle>() == 24);
     assert!(size_of::<SendStream>() == 40);
@@ -2211,6 +2242,8 @@ pub struct Io {
     runtime: tokio::runtime::Handle,
     /// The session task, when it waits.
     task: Option<Waker>,
+    /// What the waiting task's timer is set for.
+    timer: Option<Instant>,
     /// Pipes for the session task to take over.
     new_pipes: Vec<PipeTask>,
     /// Carrier halves the core asked to close: pipe, half, abort.
@@ -2261,7 +2294,7 @@ pub(crate) struct IoLanes {
     conns: Vec<(u64, ConnClaim)>,
     /// The weak index deduplicates grants. Carrier attachments own them
     /// through teardown, including workers that outlive a protocol pipe.
-    memory: Vec<(CarrierConnId, Weak<Reservation>)>,
+    memory: Vec<(CarrierConnId, Weak<SessionCharge>)>,
 }
 
 impl PipeIo {
@@ -2282,7 +2315,7 @@ impl PipeIo {
     }
 
     fn reserve_transport(&mut self, shared: &Shared<Tokio>) -> Result<(), PipeError> {
-        let Some(conn) = self.conn().filter(|_| self.conn_memory != 0).cloned() else {
+        let Some((conn, memory)) = self.conn().cloned().zip(self.conn_memory.as_ref()) else {
             return Ok(());
         };
         let mut st = shared.lock();
@@ -2294,18 +2327,18 @@ impl PipeIo {
             .iter()
             .find_map(|(known, grant)| (known == &conn).then(|| grant.upgrade()).flatten());
         let grant = match existing {
-            Some(grant) if grant.bytes() == self.conn_memory => grant,
+            Some(grant) if memory.holds(&grant) => grant,
             Some(_) => {
                 return Err(PipeError::InvalidOptions(crate::InvalidConfig::new(
                     "connection_memory",
-                    "inconsistent cap for a shared carrier connection",
+                    "every pipe of a carrier connection must share its memory",
                 )));
             }
             None => {
-                let Some(grant) = state.core.reserve_transport(self.conn_memory)? else {
+                let Some(grant) = state.core.reserve_transport(memory.bytes())? else {
                     return Ok(());
                 };
-                let grant = Arc::new(grant);
+                let grant = memory.hold(grant).ok_or(PipeError::MemoryBudget)?;
                 lanes.memory.push((conn, Arc::downgrade(&grant)));
                 grant
             }
@@ -2342,7 +2375,7 @@ pub struct Through {
 /// the core, locked, and whether it was unlocked meanwhile.
 fn read_through_on<'a>(
     shared: &'a Shared<Tokio>,
-    locked: Lock<'a, Tokio>,
+    mut locked: Lock<'a, Tokio>,
     reader: &Waker,
     id: PipeId,
     read: &Weak<ReadPath<ReadSide>>,
@@ -2351,6 +2384,11 @@ fn read_through_on<'a>(
         return (locked, false);
     };
     if locked.core.reads_held(id.0) {
+        return (locked, false);
+    }
+    if locked.core.carrier_route_due(id) {
+        // The session task asks outside the lock before it reads.
+        locked.repoll_task();
         return (locked, false);
     }
     let (locked, unlocked) = read.read_through(
@@ -2568,6 +2606,9 @@ impl Driver for Tokio {
             || !state.io.close_halves.is_empty()
             || !state.io.new_pipes.is_empty()
             || state.io.lanes.as_ref().is_some_and(|l| !l.new.is_empty())
+            || state
+                .timer_deadline()
+                .is_some_and(|due| state.io.timer.is_none_or(|timer| due < timer))
         {
             state.wake_task();
         }
@@ -2592,8 +2633,14 @@ impl Driver for Tokio {
                 &shared.inner,
                 locked,
                 |ws, st| {
+                    let now = st.now();
+                    if ws.unsent_due.is_some_and(|due| now >= due) || ws.route_due() {
+                        // The session task probes outside the lock before encoding.
+                        st.wake_task();
+                        return false;
+                    }
                     let small = ws.out.is_small();
-                    let took = take_batch(ws, id, st, st.now());
+                    let took = take_batch(ws, id, st, now);
                     // Write-through can finish without a task poll. Arm
                     // the idle timer when reusable storage first appears.
                     // A transient grant can come and go on every write.
@@ -2682,7 +2729,7 @@ impl Driver for Tokio {
             protocol: carrier.protocol.take(),
             tls: carrier.terminated_tls(),
             kind: carrier.carrier,
-            variant: carrier.variant.take(),
+            variant: carrier.variant.clone(),
             write_overhead: carrier.write_overhead,
             max_record: carrier.max_record,
             admitted: evidence.value,
@@ -2694,7 +2741,7 @@ impl Driver for Tokio {
     }
 
     fn register_carrier_stats(carrier: &mut PipeIo) {
-        carrier.register_carrier_stats();
+        carrier.register_carrier_stats(super::NOTSENT_LOWAT_MULTIPATH);
     }
 
     fn check_carrier(shared: &Arc<Shared<Self>>, carrier: &PipeIo) -> Result<(), PipeError> {
@@ -2744,7 +2791,8 @@ impl Driver for Tokio {
 impl State<Tokio> {
     fn release_idle(&mut self) {
         self.waiters.release_idle();
-        self.core.release_idle();
+        let now = self.now();
+        self.core.release_idle(now);
     }
 
     /// Wakes the session task (after the lock).
@@ -2858,7 +2906,7 @@ async fn join_carrier(shared: Arc<Shared<Tokio>>, id: PipeId, mut pipe: PipeIo) 
             shared_ref.clone(),
             id,
             io.framing,
-            io.carrier,
+            (io.carrier, io.variant.clone()),
             io.write_overhead,
         );
         let mut input = Vec::new();
@@ -2942,7 +2990,7 @@ impl PipeIo {
         self.attachment = Some(lease);
     }
 
-    pub(crate) fn register_carrier_stats(&mut self) {
+    pub(crate) fn register_carrier_stats(&mut self, initial: u64) {
         let mut source = self
             .carrier_stats
             .take()
@@ -2950,8 +2998,20 @@ impl PipeIo {
             .or_else(|| self.socket.as_ref().map(TcpSocket::counter_source))
             .unwrap_or_default();
         source.dedicated |= self.socket.is_some();
-        source.set_connection(self.conn().cloned());
-        self.attachment().register_sample(source, now);
+        source.set_connection(
+            self.conn()
+                .cloned()
+                .or_else(|| self.accounting_sources.as_ref()?.send.connection.clone()),
+        );
+        let shared = source.shared()
+            || self
+                .attachment
+                .as_ref()
+                .is_some_and(|a| a.pool_defaults().is_some());
+        if !shared && let Some(socket) = &mut self.socket {
+            self.low_water |= socket.enable_low_water(initial);
+        }
+        self.attachment().register_sample(source, Instant::now);
     }
 
     pub(crate) fn attachment(&mut self) -> &Arc<Attachment> {
@@ -3077,12 +3137,13 @@ impl Shared<Tokio> {
         before_start: impl FnOnce(&Arc<Self>) -> Option<Weak<super::listen::ListenShared>>,
     ) -> Result<Arc<Self>, ConnectError> {
         let pipe = pending.as_mut().expect("bootstrap carrier owned by setup");
-        pipe.register_carrier_stats();
+        pipe.register_carrier_stats(super::NOTSENT_LOWAT_SINGLE);
         let carrier = Tokio::carrier_info(pipe);
         let conn = pipe.conn().cloned();
         let io = Io {
             runtime: tokio::runtime::Handle::current(),
             task: None,
+            timer: None,
             new_pipes: Vec::new(),
             close_halves: Vec::new(),
 
@@ -3114,8 +3175,8 @@ impl Shared<Tokio> {
             pipe.attachment()
                 .hold_writer_memory(work.split_off(writer_memory));
         }
-        if let Some((conn, grant)) = conn.zip(working).filter(|(_, grant)| grant.bytes() != 0) {
-            let grant = Arc::new(grant);
+        if let Some(((conn, grant), memory)) = conn.zip(working).zip(pipe.conn_memory.clone()) {
+            let grant = memory.hold(grant).ok_or(ConnectError::MemoryBudget)?;
             state
                 .io
                 .lanes
@@ -3134,7 +3195,7 @@ impl Shared<Tokio> {
             Some(e) => (e.io, e.restart),
             None => (None, None),
         };
-        let mut first = PipeTask::new(PipeId(0), pipe, super::NOTSENT_LOWAT_SINGLE);
+        let mut first = PipeTask::new(PipeId(0), pipe);
         first.account_sealed_reads(state.core.pipe_ledger(PipeId(0)));
         let early = early.map(|e| match e {
             CarrierEarlyIo::Out {
@@ -3250,10 +3311,6 @@ impl Shared<Tokio> {
     /// at handoff. A closing or closed session refuses the pipe and
     /// releases the carrier outside the session lock.
     pub(crate) fn attach_task(self: &Arc<Self>, id: u64, mut io: PipeIo) -> Result<(), PipeError> {
-        // Pipes are added to multipath sessions only.
-        if let Some(s) = &io.socket {
-            s.set_notsent_lowat(super::NOTSENT_LOWAT_MULTIPATH);
-        }
         let low_water = io.low_water;
         let lanes = io.lanes_offered();
         let conn = io.conn().cloned();
@@ -3263,7 +3320,7 @@ impl Shared<Tokio> {
             .as_ref()
             .map(|c| (c.channel_prefix(), c.datagram_capacity()));
         let sources = io.record_sources();
-        let task = PipeTask::new(PipeId(id), io, super::NOTSENT_LOWAT_MULTIPATH);
+        let task = PipeTask::new(PipeId(id), io);
         // Registered before the pipe's task can announce the channel;
         // dropped with a refused pipe.
         let receiving = channel
@@ -3340,6 +3397,7 @@ const BURST_READS: u8 = 3;
 /// an application command may write its own output through while the pipe
 /// is idle (W1 to W3 in `super::through`).
 pub(crate) struct WriteSide {
+    unsent_due: Option<Instant>,
     /// Last batch or write, including an application's write-through.
     active: Instant,
     writer: Option<Writer>,
@@ -3352,10 +3410,18 @@ pub(crate) struct WriteSide {
     needs_flush: bool,
     /// The last write found the carrier full (reported to the core).
     blocked: bool,
-    _lease: Option<Arc<Attachment>>,
+    lease: Option<Arc<Attachment>>,
 }
 
 impl WriteSide {
+    /// The carrier's connection is to be asked whether it moved.
+    fn route_due(&self) -> bool {
+        self.lease
+            .as_deref()
+            .and_then(Attachment::sample_cache)
+            .is_some_and(|cache| cache.route_due())
+    }
+
     /// One write call with at most `limit` bytes of the rest of the batch
     /// (one whole message on a message-framed carrier); the batch is done
     /// when it is empty afterwards.
@@ -4271,6 +4337,7 @@ impl ReadSide {
     /// byte stream (an incomplete record stays), one message for a message
     /// carrier, or the carrier's end.
     fn apply(&mut self, outcome: ReadOutcome, id: LaneId, st: &mut State<Tokio>, now: Instant) {
+        st.core.follow_carrier(id.pipe, now);
         if matches!(self.late.as_deref(), Some(LateExporter::Read(_)))
             && let Some(LateExporter::Read(Some(v))) = self.late.take().map(|l| *l)
         {
@@ -4353,6 +4420,7 @@ impl ReadSide {
                     self.late = None;
                     st.core.carrier_handshake_failed(error.clone(), now);
                 }
+                st.carrier_erred(id, &error);
                 st.core.pipe_ended(id, PipeEnd::Error(error), now);
                 self.ended = true;
             }
@@ -4428,8 +4496,12 @@ type TlsStateFn = Arc<dyn Fn() -> Option<crate::TlsState> + Send + Sync>;
 
 pub(crate) struct PipeTask {
     id: PipeId,
+    failure: Option<Pin<Box<dyn Future<Output = crate::adapter::CarrierFailureReport> + Send>>>,
+    /// The connection whose failure `failure` waits for.
+    connection: Option<CarrierConnId>,
     /// What only some carriers report: their socket's and layers' queries.
     queries: Option<Box<PipeQueries>>,
+    unsent_due: Option<Instant>,
     read: Arc<ReadPath<ReadSide>>,
     write: Arc<WritePath<WriteSide>>,
     /// The write side is closed (mirrors `WriteSide::writer`, which only
@@ -4447,6 +4519,8 @@ pub(crate) struct PipeTask {
     progress: Progress,
     /// The write side failed, with this error.
     failed: Option<CarrierError>,
+    /// The carrier had failed when the peer's notice closed it.
+    had_failed: Option<CarrierError>,
     /// The pipe's lanes other than lane 0, allocated for a carrier that
     /// can open them or with the first one the peer opens.
     lanes: Option<Box<PipeLanes>>,
@@ -4517,9 +4591,10 @@ impl LaneTask {
                 w.writer.set_workspace(lane.writer_memory.clone());
                 (
                     Some(WriteSide {
+                        unsent_due: None,
                         active: now(),
                         writer: Some(w.writer),
-                        _lease: None,
+                        lease: None,
                         restart: None,
                         out: Outbound::new(lane.framing, Calls::NonBlocking)
                             .with_workspace(lane.writer_memory),
@@ -4636,7 +4711,7 @@ impl LaneTask {
             let st = shared.lock();
             let pending = input || st.io.input_pending;
             (
-                st.core.write_call_limit(at.pipe, left, false, pending, now),
+                st.core.write_call_limit(at.pipe, left, pending, now),
                 st.core.latency_budget(),
             )
         });
@@ -4708,6 +4783,23 @@ fn release_pipes(
 }
 
 impl PipeTask {
+    // A control stream can learn of connection loss even when all
+    // data streams are idle or flow controlled.
+    fn poll_failure(&mut self, shared: &Shared<Tokio>, cx: &mut Context<'_>) -> bool {
+        let Some(wait) = self.failure.as_mut() else {
+            return false;
+        };
+        let Poll::Ready(report) = wait.as_mut().poll(cx) else {
+            return false;
+        };
+        self.failure = None;
+        let mut st = shared.lock();
+        let now = st.now();
+        let _ = st.core.report_carrier_failure(self.id, report, now);
+        st.dispatch();
+        true
+    }
+
     fn account_sealed_reads(
         &self,
         ledger: Option<&Arc<crate::proto::session::accounting::Ledger>>,
@@ -4750,8 +4842,10 @@ impl PipeTask {
 }
 
 impl PipeTask {
-    /// The task of pipe `id`; a TCP carrier's low-water mark is `lowat` now.
-    fn new(id: PipeId, mut io: PipeIo, lowat: u64) -> Self {
+    /// The task of pipe `id`.
+    fn new(id: PipeId, mut io: PipeIo) -> Self {
+        let connection = io.record_sources().verified_connection().cloned();
+        let failure = connection.as_ref().and_then(CarrierConnId::failure_wait);
         let late_exporter = if id == PipeId(0) {
             io.exporter.take()
         } else {
@@ -4763,9 +4857,10 @@ impl PipeTask {
             Calls::NonBlocking
         };
         let queries = PipeQueries {
-            probe: io.socket.map(|s| Probe::new(s, lowat, now())),
+            probe: io.socket.map(|s| Probe::new(s, now())),
             unsent: io.unsent.map(|q| UnsentQuery::new(q, now())),
         };
+        let unsent_due = queries.unsent.as_ref().map(UnsentQuery::next_query);
         let some = queries.probe.is_some() || queries.unsent.is_some();
         let workspace = io
             .attachment
@@ -4775,8 +4870,18 @@ impl PipeTask {
         if let Some(writer) = &mut io.writer {
             writer.set_workspace(workspace.clone());
         }
+        let attachment = io.attachment.clone().unwrap_or_default();
+        if failure.is_some() {
+            attachment
+                .outcome()
+                .asks_connection
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         Self {
             id,
+            connection: connection.filter(|_| failure.is_some()),
+            failure: failure.map(|wait| Box::pin(wait) as _),
+            unsent_due,
             queries: some.then(|| Box::new(queries)),
             read: Arc::new(ReadPath::new({
                 let mut side = ReadSide::new(io.reader, io.framing, io.prefix, io.partial_reads);
@@ -4789,9 +4894,10 @@ impl PipeTask {
             })),
             write_closed: io.writer.is_none(),
             write: Arc::new(WritePath::new(WriteSide {
+                unsent_due,
                 active: now(),
                 writer: io.writer,
-                _lease: io.attachment.clone(),
+                lease: io.attachment.clone(),
                 restart: None,
                 out: Outbound::new(io.framing, calls).with_workspace(workspace),
                 needs_flush: false,
@@ -4800,12 +4906,13 @@ impl PipeTask {
             abort: io.abort,
             close_code: io.close_code,
             drain: io.drain,
-            attachment: io.attachment.unwrap_or_default(),
+            attachment,
             read_skipped: false,
             write_skipped: false,
             close_deferred: [false; 2],
             progress: Progress::default(),
             failed: None,
+            had_failed: None,
             lanes: io.lanes.and_then(|l| l.opener).map(|opener| {
                 Box::new(PipeLanes {
                     opener: Some(opener),
@@ -4852,15 +4959,22 @@ impl PipeTask {
     /// Step 1 of the unsent queries of the pipe and its lanes, without
     /// the core lock: whether any ran.
     fn query_unsent(&mut self, now: Instant) -> u64 {
-        let mut count = u64::from(
-            self.queries
-                .as_deref_mut()
-                .and_then(|q| q.unsent.as_mut())
-                .is_some_and(|q| q.query(now)),
-        );
-        for l in self.lanes_mut() {
-            count += u64::from(l.unsent.as_mut().is_some_and(|q| q.query(now)));
+        let mut count = 0;
+        let mut next = None;
+        let mut probe = |q: &mut UnsentQuery| {
+            count += u64::from(q.query(now));
+            let due = q.next_query();
+            next = Some(next.map_or(due, |at: Instant| at.min(due)));
+        };
+        if let Some(q) = self.queries.as_deref_mut().and_then(|q| q.unsent.as_mut()) {
+            probe(q);
         }
+        for l in self.lanes_mut() {
+            if let Some(q) = &mut l.unsent {
+                probe(q);
+            }
+        }
+        self.unsent_due = next;
         count
     }
 
@@ -5099,6 +5213,7 @@ impl PipeTask {
             st.dispatch();
         }
         if let Some(error) = self.failed.take() {
+            st.carrier_erred(id.into(), &error);
             st.core.write_failed(id, error, now);
             st.dispatch();
         }
@@ -5115,7 +5230,10 @@ impl PipeTask {
             st,
             std::mem::take(&mut self.write_skipped),
             write_close,
-            |ws, st| take_batch(ws, id, st, now),
+            |ws, st| {
+                ws.unsent_due = self.unsent_due;
+                take_batch(ws, id, st, now)
+            },
         );
         if std::mem::take(&mut self.read_skipped) || read_close {
             more |= self.read.recheck_before_wait(read_close);
@@ -5189,7 +5307,7 @@ impl PipeTask {
             let st = shared.lock();
             let pending = input || st.io.input_pending;
             (
-                st.core.write_call_limit(id, left, false, pending, now),
+                st.core.write_call_limit(id, left, pending, now),
                 st.core.latency_budget(),
             )
         });
@@ -5237,9 +5355,44 @@ impl PipeTask {
         if pending { self.abort.take() } else { None }
     }
 
+    /// The peer's notice ended the pipe. Its carrier may have failed already
+    /// and not told yet: after the close its errors say nothing.
+    fn ask_carrier(&mut self) {
+        let outcome = self.attachment.outcome();
+        let error = outcome.cause().or_else(|| self.failed.take()).or_else(|| {
+            let mut side = self.read.try_side()?;
+            let mut cx = Context::from_waker(Waker::noop());
+            match side.poll_once(&mut cx, READ_BUFFER) {
+                Poll::Ready(ReadOutcome::Error(error)) => Some(error),
+                _ => None,
+            }
+        });
+        let report = self
+            .connection
+            .as_ref()
+            .and_then(|connection| connection.failure_report(error.as_ref()));
+        if let Some(error) = error.or_else(|| report.as_ref().map(|r| r.error.clone())) {
+            outcome.keep_cause(&error);
+            self.had_failed = Some(error);
+        }
+        outcome.carrier_told(report.map(|report| {
+            let at = now();
+            Arc::new(crate::CarrierFailureEvent {
+                retry_at: report
+                    .retry_after
+                    .map(|delay| crate::util::saturating_deadline(at, delay)),
+                report,
+                at,
+            })
+        }));
+    }
+
     /// Closes a half the core asked to close; `false` while an application
     /// holds the side (tried again once it handed over).
     fn close(&mut self, half: PipeHalf, abort: bool) -> bool {
+        if abort && self.attachment.outcome().noticed() {
+            self.ask_carrier();
+        }
         for l in self.lanes_mut() {
             l.close(half, abort);
         }
@@ -5306,6 +5459,7 @@ fn take_batch(
     }
     let input = st.io.input_pending;
     let id: LaneId = id.into();
+    st.core.follow_carrier(id.pipe, now);
     let took = ws.out.take_batch(&mut st.core, id, now, input);
     if took {
         ws.active = now;
@@ -5434,6 +5588,33 @@ impl Task {
         (st, progress)
     }
 
+    /// Lets idle buffers go, and ends the wait for it once all are gone.
+    #[cfg(feature = "test-hooks")]
+    fn quiesce(pipes: &mut [PipeTask], shared: &Shared<Tokio>, cx: &Context<'_>, now: Instant) {
+        let mut done = true;
+        for p in pipes {
+            p.release_idle(now + IDLE_RELEASE);
+            let quiet_write = |w: &WriteSide| {
+                w.out.is_empty()
+                    && w.out.capacity() == 0
+                    && !w.writer.as_ref().is_some_and(Writer::idle_held)
+            };
+            done &= p.read.try_side().is_some_and(|r| r.quiescent());
+            done &= p.write.try_side().is_some_and(|w| quiet_write(&w));
+            done &= p.lanes_mut().iter().all(|lane| {
+                lane.read.as_ref().is_none_or(ReadSide::quiescent)
+                    && lane.write.as_ref().is_none_or(quiet_write)
+            });
+        }
+        if done {
+            let mut st = shared.lock();
+            st.release_idle();
+            st.core.quiescing(Some(false));
+        } else {
+            cx.waker().wake_by_ref();
+        }
+    }
+
     /// Queries periodic TCP and carrier-unsent samples without the core lock.
     fn probe_carriers(pipes: &mut [PipeTask], now: Instant) -> (bool, u64) {
         let mut tcp = false;
@@ -5479,7 +5660,7 @@ impl Task {
             pipes: vec![first],
             closes: Vec::new(),
             clock_timer: None,
-            timer: Box::pin(tokio::time::sleep(Duration::from_hours(24))),
+            timer: Box::pin(tokio::time::sleep(Duration::from_secs(24 * 3600))),
             precise: None,
             deadline: None,
             final_deadline: None,
@@ -5520,7 +5701,7 @@ fn lanes_after_lock(shared: &Arc<Shared<Tokio>>, pipes: &mut [PipeTask], work: &
         };
         let shared = Arc::downgrade(shared);
         tokio::spawn(Attachment::during(lease.clone(), async move {
-            let opening = crate::proto::decision::host_future(|| open());
+            let opening = crate::proto::decision::host_future(|| open(done.clone()));
             if let Some(result) = super::setup::while_open(done.wait(), opening).await {
                 let result =
                     result.unwrap_or_else(|| Err(io::Error::other("lane opener panicked")));
@@ -5547,6 +5728,12 @@ fn lane_opened(
     r: io::Result<LaneWriter>,
     lease: Option<Arc<Attachment>>,
 ) {
+    if lease
+        .as_ref()
+        .is_some_and(|lease| lease.retirement().is_done())
+    {
+        return;
+    }
     if let (Ok(writer), Some(lease)) = (&r, &lease) {
         lease.adopt(writer.attachment.as_ref());
     }
@@ -5824,6 +6011,10 @@ impl Future for Task {
             let mut input = false;
             let mut busy = false;
             for p in &mut this.pipes {
+                progress |= p.poll_failure(shared, cx);
+                // Before input is applied and before output is chosen: a
+                // flight after a pause is then sized for the path it takes.
+                p.attachment.check_route();
                 // Input is pending while a read left bytes in its carrier:
                 // what the reads took whole is processed already.
                 let (read, left) = p.poll_read_unless(this.boot_reads_held, shared, cx);
@@ -5915,6 +6106,9 @@ impl Future for Task {
             // and then their waits resolve.
             let s = &mut *st;
             for mut p in this.pipes.extract_if(.., |p| p.finished()) {
+                if let Some(error) = p.had_failed.take() {
+                    s.core.carrier_had_failed(p.id, error);
+                }
                 p.attachment.retire(&mut s.wakes);
                 p.tell_close_code(s);
                 // Its stream carrier, if any, carries this session no more.
@@ -5982,6 +6176,9 @@ impl Future for Task {
                 if st.core.is_multipath() {
                     deadline = this.unsent_deadline(deadline);
                 }
+                // A timer that is set for earlier stays (below).
+                let armed = this.deadline.filter(|&armed| armed > now);
+                st.io.timer = deadline.into_iter().chain(armed).min();
             } else {
                 this.active = Some(now);
             }
@@ -6029,28 +6226,7 @@ impl Future for Task {
             }
             #[cfg(feature = "test-hooks")]
             if quiesce {
-                let mut done = true;
-                for p in &mut this.pipes {
-                    p.release_idle(now + IDLE_RELEASE);
-                    let quiet_write = |w: &WriteSide| {
-                        w.out.is_empty()
-                            && w.out.capacity() == 0
-                            && !w.writer.as_ref().is_some_and(Writer::idle_held)
-                    };
-                    done &= p.read.try_side().is_some_and(|r| r.quiescent());
-                    done &= p.write.try_side().is_some_and(|w| quiet_write(&w));
-                    done &= p.lanes_mut().iter().all(|lane| {
-                        lane.read.as_ref().is_none_or(ReadSide::quiescent)
-                            && lane.write.as_ref().is_none_or(quiet_write)
-                    });
-                }
-                if done {
-                    let mut st = this.shared.lock();
-                    st.release_idle();
-                    st.core.quiescing(Some(false));
-                } else {
-                    cx.waker().wake_by_ref();
-                }
+                Self::quiesce(&mut this.pipes, shared, cx, now);
             }
             let deadline = release_pipes(&mut this.pipes, now, deadline);
             let deadline = engine::timer_deadline(deadline, now);
@@ -6065,7 +6241,7 @@ impl Future for Task {
             };
             if rearm {
                 this.deadline = deadline;
-                let at = deadline.unwrap_or(now + Duration::from_hours(24));
+                let at = deadline.unwrap_or(now + Duration::from_secs(24 * 3600));
                 this.clock_timer = deadline.and_then(|at| this.clock.wait_until(at));
                 this.precise = (this.clock_timer.is_none()
                     && at.saturating_duration_since(now) <= super::precise::HORIZON
@@ -6221,7 +6397,19 @@ impl Session {
     /// the close at once. On an ended session it completes at once. The
     /// close starts when this is called; dropping the future does not undo
     /// it.
-    pub fn close(&self, code: VarInt, reason: &[u8]) -> impl Future<Output = ()> + Send + '_ {
+    ///
+    /// # Errors
+    ///
+    /// [`DrainError`](crate::DrainError) when the close discarded data the
+    /// streams had written, or the end of a finished stream, with the number
+    /// of bytes; a later call returns the same. The session is closed either
+    /// way. [`Session::shutdown`](Session#method.shutdown) waits for as long
+    /// as its caller does.
+    pub fn close(
+        &self,
+        code: VarInt,
+        reason: &[u8],
+    ) -> impl Future<Output = Result<(), crate::DrainError>> + Send + '_ {
         self.begin_close(code, reason);
         self.close_handoff_op()
     }
@@ -6300,14 +6488,15 @@ impl Session {
     /// linger goes on and ends the carriers):
     ///
     /// ```no_run
-    /// # async fn f(session: zmux::Session) {
+    /// # async fn f(session: zmux::Session) -> Result<(), zmux::DrainError> {
     /// use std::time::Duration;
     ///
-    /// session.close(zmux::VarInt::from_u32(0x2a), b"replaced").await;
+    /// session.close(zmux::VarInt::from_u32(0x2a), b"replaced").await?;
     /// match tokio::time::timeout(Duration::from_secs(5), session.closed()).await {
     ///     Ok(end) => println!("ended: {end}"),
     ///     Err(_) => println!("not confirmed within 5 s; the linger goes on"),
     /// }
+    /// # Ok(())
     /// # }
     /// ```
     pub async fn closed(&self) -> SessionError {
@@ -6375,11 +6564,19 @@ pub(crate) fn pipe_stream(send: SendStream, recv: RecvStream, preamble: &Preambl
 }
 
 impl Pipe {
-    /// Waits for the first protocol RTT sample of this attachment's send direction.
-    /// The first result survives close. Dropping this future only cancels this wait.
-    /// Returns [`PipeError::NotNegotiated`] if pipe acknowledgements are not in use.
-    pub async fn wait_first_rtt(&self) -> Result<(), PipeError> {
-        self.first_rtt_op().await
+    /// Measures the round trip of this pipe with a probe. It joins a probe
+    /// that is already on its way on this pipe. Every peer that knows pipes
+    /// answers; in a session without multipath it is the session's ping.
+    ///
+    /// Cancel-safe; bound it with a timeout (`tokio::time::timeout`).
+    ///
+    /// # Errors
+    ///
+    /// [`PipeError::WrongDirection`] for a pipe that only receives,
+    /// [`PipeError::UnknownPipe`] once the pipe is gone or can no longer send
+    /// and [`PipeError::SessionLost`] when the session ends.
+    pub async fn ping(&self) -> Result<Duration, PipeError> {
+        self.ping_op().await
     }
 
     /// Waits for the local Join handshake. Use [`Pipe::wait_attached`] to wait
@@ -6716,7 +6913,7 @@ mod tests {
         let shared = client.shared();
         let (a, mut b) = duplex(4096);
         b.write_all(&[1]).await.unwrap();
-        let mut pipe = PipeTask::new(PipeId(0), PipeIo::new(a), 0);
+        let mut pipe = PipeTask::new(PipeId(0), PipeIo::new(a));
         let pause = Arc::new(Barrier::new(2));
         let reader = pause.clone();
         let path = Arc::downgrade(&pipe.read);
@@ -6775,9 +6972,12 @@ mod tests {
         let path = shared.paths.read.upgrade().unwrap();
         let _held = path.try_side().unwrap();
         runtime.block_on(async {
-            tokio::time::advance(std::time::Duration::from_secs(3600)).await;
-            for _ in 0..4 {
-                tokio::task::yield_now().await;
+            // First the keep-alive goes out, then its answer is overdue.
+            for _ in 0..2 {
+                tokio::time::advance(std::time::Duration::from_secs(3600)).await;
+                for _ in 0..4 {
+                    tokio::task::yield_now().await;
+                }
             }
         });
         assert!(shared.lock().core.state() >= super::CoreState::Closing);
@@ -7687,7 +7887,7 @@ pub fn stream_pipe(send: SendStream, recv: RecvStream) -> PipeIo {
             channel: None,
         })),
         outer: Some(outer),
-        conn_memory: 0,
+        conn_memory: None,
         early: None,
         taken: None,
         split_bootstrap: false,
@@ -7751,7 +7951,7 @@ pub mod tcp {
         addr: impl tokio::net::ToSocketAddrs,
         options: crate::DialOptions,
     ) -> std::io::Result<super::PipeIo> {
-        let stream = crate::dial::connect_tcp(addr).await?;
+        let stream = crate::dial::connect_tcp(addr, options.socket_setup.as_ref()).await?;
         let mut pipe = super::PipeIo::from_tcp(stream);
         if let Some(credential) = options.credential {
             super::present_pipe(&mut pipe, credential.as_ref()).await?;
@@ -7791,9 +7991,18 @@ impl SendStream {
 }
 
 impl handle::Membership<'_, Tokio> {
-    /// Waits for the capacity watermark to change.
-    pub async fn capacity_changed(self, observed: u64) -> crate::CapacitySnapshot {
-        self.0.capacity_changed_op(observed).await
+    /// Waits for the next change after this call of the session's pipes,
+    /// members or capacity: a pipe added, removed, usable or not, a changed
+    /// role or limit, a new network under a pipe, the start and the end of the
+    /// session's close. Traffic alone is no change.
+    ///
+    /// The call itself starts to watch, not the first poll: call it, take a
+    /// [`snapshot`](Session::snapshot) and then await it, and no change is
+    /// missed. It carries no state, and changes that come together may be one.
+    /// On a session that has ended it returns at once. The future does not keep
+    /// the session open. Cancel-safe.
+    pub fn changed(self) -> impl Future<Output = ()> + Send + use<> {
+        self.changed_op()
     }
 }
 

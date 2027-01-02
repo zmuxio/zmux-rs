@@ -32,6 +32,12 @@ impl AccountingTicket {
         })
     }
 
+    /// The totals so far, of lanes in service and of retired ones.
+    #[must_use]
+    pub fn snapshot(&self) -> PipeAccounting {
+        self.ledger.snapshot()
+    }
+
     /// Waits for the last I/O worker on a blocking driver.
     ///
     /// # Errors

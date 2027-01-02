@@ -78,7 +78,7 @@ fn config() -> Config {
         ..Default::default()
     };
     c.timeouts.max_idle_timeout = None;
-    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.resume_timeout = Some(Duration::from_secs(3600));
     c
 }
 
@@ -169,10 +169,8 @@ impl Rig {
 
     /// [`Rig::join`] with the attachment's options.
     fn join_with(&self, options: PipeOptions) -> zmux::Attempt {
-        let mut request = ChangeRequest::new(
-            &self.client.membership().capacity(),
-            Duration::from_secs(30),
-        );
+        let mut request =
+            ChangeRequest::new(&self.client.snapshot().capacity, Duration::from_secs(30));
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(Directions::BOTH, options)],
@@ -238,7 +236,7 @@ async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
 
 #[tokio::test(start_paused = true)]
 async fn za03_za01_the_hold_has_no_engine_io_and_reports_after_release() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
         let attempt = rig.join();
         let call = next(&mut rig.calls).await;
@@ -278,7 +276,7 @@ async fn za03_za01_the_hold_has_no_engine_io_and_reports_after_release() {
 
 #[tokio::test(start_paused = true)]
 async fn za07_an_activation_error_retires_the_pipe_without_active_records() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
         let _attempt = rig.join();
         let call = next(&mut rig.calls).await;
@@ -296,7 +294,7 @@ async fn za07_an_activation_error_retires_the_pipe_without_active_records() {
 
 #[tokio::test(start_paused = true)]
 async fn za08_the_bound_cancels_the_hook_and_success_still_stands() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig_with(Some(Duration::from_secs(1)), Duration::from_secs(2)).await;
         let attempt = rig.join();
         let call = next(&mut rig.calls).await;
@@ -317,7 +315,7 @@ async fn za08_the_bound_cancels_the_hook_and_success_still_stands() {
 
 #[tokio::test(start_paused = true)]
 async fn za09_listener_close_does_not_cancel_the_hook() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(None).await;
         let attempt = rig.join();
         let call = next(&mut rig.calls).await;
@@ -337,12 +335,12 @@ async fn za09_listener_close_does_not_cancel_the_hook() {
 
 #[tokio::test(start_paused = true)]
 async fn za10_session_end_during_the_hook_is_bounded_and_writes_nothing_there() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(None).await;
         let _attempt = rig.join();
         let call = next(&mut rig.calls).await;
         // The session's close does not wait for the held pipe.
-        rig.server.close(zmux::VarInt::ZERO, b"").await;
+        let _ = rig.server.close(zmux::VarInt::ZERO, b"").await;
         let _ = rig.server.closed().await;
         assert!(call.point.cancel.is_cancelled());
         assert_eq!(rig.io_after_mark(), 0);
@@ -359,7 +357,7 @@ async fn za10_session_end_during_the_hook_is_bounded_and_writes_nothing_there() 
 
 #[tokio::test(start_paused = true)]
 async fn za11_a_failure_between_authorization_and_attachment_is_reported_once() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(None).await;
         let mut policy = rig.server.membership().session_policy();
         policy.revision += 1;
@@ -390,7 +388,7 @@ async fn za11_a_failure_between_authorization_and_attachment_is_reported_once() 
 
 #[tokio::test(start_paused = true)]
 async fn za02_a_denied_join_is_not_reported_and_not_held() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(None).await;
         let mut policy = rig.server.membership().session_policy();
         policy.revision += 1;
@@ -422,7 +420,7 @@ fn hold_events(server: &Session) -> Arc<Mutex<Vec<(zmux::PipeId, bool)>>> {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_held_join_reports_its_hold_at_the_activation_release() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
         let holds = hold_events(&rig.server);
         let attempt = rig.join_with(PipeOptions::new().with_hold(true));
@@ -436,8 +434,8 @@ async fn a_peer_held_join_reports_its_hold_at_the_activation_release() {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         assert_eq!(*holds.lock().unwrap(), vec![(call.point.pipe, true)]);
-        let info = rig.server.pipe(call.point.pipe).unwrap().stats().unwrap();
-        assert!(info.held && info.held_by.peer);
+        let info = rig.server.pipe(call.point.pipe).unwrap().stats();
+        assert!(info.held_by.any() && info.held_by.peer);
     })
     .await
     .unwrap();
@@ -445,7 +443,7 @@ async fn a_peer_held_join_reports_its_hold_at_the_activation_release() {
 
 #[tokio::test(start_paused = true)]
 async fn a_peer_held_join_refused_at_activation_reports_no_hold() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
         let holds = hold_events(&rig.server);
         let _attempt = rig.join_with(PipeOptions::new().with_hold(true));
@@ -462,19 +460,17 @@ async fn a_peer_held_join_refused_at_activation_reports_no_hold() {
 
 /// Bytes the client sent on `pipe`, in complete records.
 fn sent(client: &Session, pipe: zmux::PipeId) -> u64 {
-    let stats = client.pipe(pipe).unwrap().stats().unwrap();
-    stats
-        .accounting
-        .map_or(0, |a| a.send.iter().map(|h| h.bytes).sum())
+    let ticket = client.pipe(pipe).unwrap().accounting();
+    ticket.map_or(0, |t| t.snapshot().send.iter().map(|h| h.bytes).sum())
 }
 
 /// A held member is complete (its hold is looked through) so the change that
 /// adds it commits; it stays held, carries no data and serves no direction.
 #[tokio::test(start_paused = true)]
 async fn a_change_adding_a_held_member_commits_without_serving() {
-    tokio::time::timeout(Duration::from_mins(5), async {
+    tokio::time::timeout(Duration::from_secs(300), async {
         let mut rig = rig(Some(Duration::from_secs(10))).await;
-        let before = rig.client.membership().capacity();
+        let before = rig.client.snapshot().capacity;
         let mut request = ChangeRequest::new(&before, Duration::from_secs(30));
         request.add.push(MemberSpec {
             candidate: None,
@@ -503,8 +499,8 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
         let held = result.pipes[0];
         let member = rig
             .client
-            .membership()
-            .capacity()
+            .snapshot()
+            .capacity
             .members
             .into_iter()
             .find(|m| m.pipes.contains(&held))
@@ -514,11 +510,11 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
         assert_eq!(member.covered, Directions::NONE);
         change.commit().unwrap();
 
-        let after = rig.client.membership().capacity();
+        let after = rig.client.snapshot().capacity;
         assert_eq!(after.covered, before.covered);
         assert_eq!(after.stable, before.stable);
         assert_eq!(after.held_attachments, 1);
-        assert!(rig.client.pipe(held).unwrap().stats().unwrap().held);
+        assert!(rig.client.pipe(held).unwrap().stats().held_by.any());
 
         let start = sent(&rig.client, held);
         let mut stream = rig.client.open_uni(None).await.unwrap();
@@ -527,9 +523,34 @@ async fn a_change_adding_a_held_member_commits_without_serving() {
         tokio::time::sleep(Duration::from_secs(2)).await;
         // Probes and keepalives only: far below the stream's bytes.
         assert!(sent(&rig.client, held) - start < 4 * 1024);
-        assert!(rig.client.pipe(held).unwrap().stats().unwrap().held);
-        assert_eq!(rig.client.membership().capacity().covered, before.covered);
+        assert!(rig.client.pipe(held).unwrap().stats().held_by.any());
+        assert_eq!(rig.client.snapshot().capacity.covered, before.covered);
     })
     .await
     .unwrap();
+}
+
+/// A pipe that replaces the lost ones ends the suspension of the end that
+/// accepted it once the hook has released it, not before.
+#[tokio::test(start_paused = true)]
+async fn the_release_ends_a_suspension() {
+    let mut r = rig(None).await;
+    r.client
+        .pipe(zmux::PipeId::new(0))
+        .unwrap()
+        .abort()
+        .unwrap();
+    while r.server.info().state != zmux::SessionState::Suspended {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
+    let _attempt = r.join();
+    let call = next(&mut r.calls).await;
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(r.server.info().state, zmux::SessionState::Suspended);
+    let start = tokio::time::Instant::now();
+    call.release.send(Ok(())).unwrap();
+    while r.server.info().state == zmux::SessionState::Suspended {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(start.elapsed(), Duration::ZERO);
 }

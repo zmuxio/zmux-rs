@@ -170,11 +170,19 @@ where
 /// return the prefix first, then the stream's own bytes, read into the
 /// caller's buffer without a further copy. Writes and shutdown go to the
 /// stream.
-#[derive(Debug)]
 pub struct Prefixed<T> {
     prefix: Vec<u8>,
     pos: usize,
     inner: T,
+}
+
+impl<T: std::fmt::Debug> std::fmt::Debug for Prefixed<T> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Prefixed")
+            .field("unread", &(self.prefix.len() - self.pos))
+            .field("inner", &self.inner)
+            .finish()
+    }
 }
 
 impl<T> Prefixed<T> {
@@ -775,11 +783,18 @@ impl Takeover {
 /// A taken-over message-framed carrier ([`Takeover::into_messages`]): each
 /// read a whole message, each write one, the replayed first message
 /// first. The [`PipeIo`] under it keeps the carrier's capabilities.
-#[derive(Debug)]
 pub struct Messages {
     io: PipeIo,
     /// The read buffer, reused across reads.
     buf: Vec<u8>,
+}
+
+impl std::fmt::Debug for Messages {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Messages")
+            .field("io", &self.io)
+            .finish_non_exhaustive()
+    }
 }
 
 impl Messages {
@@ -1209,7 +1224,7 @@ mod tests {
             .with_partial_reads()
             .with_carrier_conn(crate::CarrierConnId::new(&conn))
             .with_lanes(true)
-            .with_connection_memory(6)
+            .with_connection_memory(crate::adapter::ConnectionMemory::new(6))
             .with_taken(|| {})
             .with_close_code(|_| {})
             .with_drain(async {}, Duration::from_secs(1))
@@ -1279,7 +1294,7 @@ mod tests {
         assert!(evidence.value.is_some() && evidence.bound_prefix.is_none());
         let lanes = lanes.expect("lane capabilities");
         assert!(lanes.conn.is_some() && lanes.on == Some(true));
-        assert_eq!(conn_memory, 6);
+        assert_eq!(conn_memory.unwrap().bytes(), 6);
         assert!(taken.is_some() && close_code.0.is_some() && drain.is_some());
     }
 

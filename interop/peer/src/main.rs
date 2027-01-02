@@ -831,7 +831,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
         }
         "await-unheld" => {
             // The release and this request can cross on different pipes.
-            while session.observation().pipe_stats().iter().any(|p| p.held) {
+            while session.snapshot().pipes.iter().any(|p| p.held_by.any()) {
                 if session.next_event().await.is_none() {
                     return;
                 }
@@ -893,7 +893,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
             if let Ok((mut s2, _r2)) = session.open_bi(None).await {
                 let _ = s2.write_all(&vec![0u8; n]).await;
                 let _ = s2.finish();
-                session
+                let _ = session
                     .close(VarInt::from_u64(code).unwrap_or(VarInt::ZERO), b"")
                     .await;
             }
@@ -913,7 +913,7 @@ async fn bidi(session: Session, mut send: SendStream, mut recv: RecvStream) {
                 reason.as_bytes(),
             );
             // Returns once the abort's CONNECTION_CLOSE has been handed over.
-            session.close(VarInt::ZERO, b"").await;
+            let _ = session.close(VarInt::ZERO, b"").await;
         }
         other => {
             reply(&mut send, &format!("unknown={other}")).await;

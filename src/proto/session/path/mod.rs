@@ -17,13 +17,18 @@ pub(super) mod join;
 pub(super) mod ledger;
 pub(super) mod mpath;
 pub(super) mod opp;
+pub(super) mod outage;
 pub(super) mod redundancy;
+pub(super) mod relief;
 pub(super) mod resume;
+pub(super) mod route;
 pub(super) mod sched;
 pub(super) mod tier;
+pub(super) mod trial;
 
 use super::output::{BatchLog, LanePick, Records, SinglePick};
-use super::rtt::{MP_WRITE_CALL_MIN, MP_WRITE_CALL_SPAN, RTT_PROBE_GAP, WRITE_CALL_MAX};
+use super::rate::served;
+use super::rtt::{UNMEASURED_BATCH, WRITE_CALL_MAX};
 use super::sched::Picks;
 use super::stream::Offer;
 
@@ -32,8 +37,9 @@ use super::tier::Gate;
 use super::*;
 use crate::proto::frame::DatagramPrefix;
 use crate::proto::payload::Flow;
+use crate::proto::session::pipes::Probe;
 use crate::proto::varint;
-use crate::util::{f64_of, u64_sat};
+use crate::util::{f64_of, u64_sat, usize_sat};
 
 impl SessionCore {
     /// A session with acknowledgement: multipath or pipe acknowledgement
@@ -70,7 +76,7 @@ impl SessionCore {
 
     /// The carrier minimum takes precedence over independent samples.
     pub(super) fn session_rtt_min(&self) -> Option<Duration> {
-        self.carrier_rtt
+        self.carrier_rtt()
             .or_else(|| self.independent_min.map(|(_, r)| r))
     }
 
@@ -79,7 +85,7 @@ impl SessionCore {
     /// bytes to its carrier; 0 before the first measurement.
     pub(super) fn pipe_send_rate(&self, pipe: PipeId) -> u64 {
         if self.mp.is_some() {
-            self.out_ref(pipe.0).map_or(0, |o| o.est().rate)
+            self.out_ref(pipe.0).map_or(0, OutPipe::path_rate)
         } else {
             self.send_rate.get().unwrap_or(0)
         }
@@ -178,24 +184,51 @@ impl SessionCore {
             && !shape.is_some_and(|s| s.blocks_probe(self, id))
     }
 
-    /// Earlier requests reserve only the slots their writers can use.
-    fn ping_rank(&self, id: u64, since: Instant, shape: Option<&shape::Shaping>) -> usize {
-        1 + self
-            .atts
-            .iter()
-            .filter(|a| {
-                a.out()
-                    .and_then(OutPipe::ping_wanted)
-                    .is_some_and(|t| (t, a.id()) < (since, id))
-                    && self.ping_contender(a, shape)
-            })
-            .count()
+    /// When the limits let pipe `id` send the `PIPE_PING` it wants since
+    /// `since`; `None` while more earlier requests wait than a limit admits
+    /// at once. Those reserve only the slots their writers can use.
+    pub(super) fn ping_at(
+        &self,
+        id: u64,
+        out: &OutPipe,
+        since: Instant,
+        now: Instant,
+        shape: Option<&shape::Shaping>,
+    ) -> Option<Instant> {
+        let probes = self.mp().probes();
+        let slots = probes.available(Probe::Pipe, now);
+        if slots >= self.atts.len() {
+            return Some(now);
+        }
+        let first = |id: u64, out: &OutPipe| id != 0 && out.pings_sent() == 0;
+        let joined = first(id, out);
+        let (mut rank, mut joined_rank) = (1, 1);
+        for a in &self.atts {
+            let Some(o) = a.out() else {
+                continue;
+            };
+            if o.ping_wanted().is_some_and(|t| (t, a.id()) < (since, id))
+                && self.ping_contender(a, shape)
+            {
+                rank += 1;
+                joined_rank += usize::from(first(a.id(), o));
+            }
+        }
+        // The first one of a joined pipe has an allowance of its own.
+        let own = joined
+            .then(|| probes.slots_at(Probe::Joined, now, joined_rank))
+            .flatten();
+        probes
+            .slots_at(Probe::Pipe, now, rank)
+            .into_iter()
+            .chain(own)
+            .min()
     }
 
     pub(super) fn ping_due(&self, id: u64, now: Instant, record: Option<&Records<'_>>) -> bool {
-        let Some(mp) = self.mp.as_deref() else {
+        if self.mp.is_none() {
             return false;
-        };
+        }
         let Some(o) = self.out_ref(id) else {
             return false;
         };
@@ -212,8 +245,8 @@ impl SessionCore {
         let shape = record
             .and_then(|w| w.shape.as_ref().map(|tx| tx.s.as_ref()))
             .or(self.shape.as_deref());
-        let slots = mp.ping_slots(now).min(self.requests.available(now));
-        slots != 0 && (slots >= self.atts.len() || self.ping_rank(id, since, shape) <= slots)
+        self.ping_at(id, o, since, now, shape)
+            .is_some_and(|due| due <= now)
     }
 
     /// Owes a copy of a credit frame just written, when the window is the
@@ -275,7 +308,7 @@ impl SessionCore {
                 .atts
                 .outs()
                 .filter(|o| o.is_live())
-                .map(|o| o.est().srtt)
+                .map(OutPipe::path_rtt)
                 .max()
         {
             return r;
@@ -299,7 +332,7 @@ impl SessionCore {
             let Some(rtt) = o.min_rtt() else {
                 return sched::NOTSENT_LOWAT;
             };
-            let term = u64_sat(f64_of(o.est().rate) * rtt.as_secs_f64() / 8.0);
+            let term = u64_sat(f64_of(o.path_rate()) * rtt.as_secs_f64() / 8.0);
             return sched::NOTSENT_LOWAT.max(term);
         }
         let Some(rtt) = self.session_rtt_min() else {
@@ -307,44 +340,6 @@ impl SessionCore {
         };
         let term = u64_sat(f64_of(self.send_rate.get().unwrap_or(0)) * rtt.as_secs_f64() / 8.0);
         SINGLE.max(term)
-    }
-
-    /// Asks for a `QX_PING` sample when auto-tuning would grow a window but
-    /// has no RTT: one at a time, at most once per [`RTT_PROBE_GAP`].
-    pub(super) fn probe_rtt(&mut self, now: Instant) {
-        if self.mp.is_some()
-            || self.state != State::Active
-            || self.ping.outstanding.is_some()
-            || self.ping.request_pending
-            || self
-                .last_rtt_probe
-                .is_some_and(|t| now.saturating_duration_since(t) < RTT_PROBE_GAP)
-        {
-            return;
-        }
-        self.last_rtt_probe = Some(now);
-        self.ping.request_pending = true;
-    }
-}
-
-impl SessionCore {
-    /// Only independent RTT samples can establish the base. A multipath
-    /// scope remembers the last four intervals of active inbound classes.
-    pub(super) fn autotune_rtt(&self, key: Option<StreamKey>) -> Option<Duration> {
-        #[cfg(feature = "test-hooks")]
-        if let Some(r) = self.config.test_hooks.rtt {
-            return Some(r);
-        }
-        if self.mp.is_none() {
-            self.session_rtt_min()
-        } else if let Some(k) = key {
-            self.streams.recv(k)?.tuner.current_class(self.tuning_path)
-        } else {
-            self.streams
-                .recv_flow()
-                .tuner
-                .current_class(self.tuning_path)
-        }
     }
 }
 
@@ -412,7 +407,7 @@ impl SessionCore {
         if self.wants_datagram_ack(id) {
             return true;
         }
-        let held = self.shape.is_some() && self.shape_held(id);
+        let held = self.shape.is_some() && self.shape_held(id, 0);
         if self.mp.is_none() {
             return self.control_pending()
                 || self.datagram_record_due(id)
@@ -447,10 +442,13 @@ impl SessionCore {
         // Look for ready stream data before checking for copies and
         // blocked-prefix repairs. Both wait for the pacing and shape gates.
         !held && self.data_for_pipe(id)
+            || self.copy_room(id, 0).is_some()
             || (!o.limiter_held()
                 && (self.copies_queued(id, 0)
-                    || !held && o.open() && self.next_leaving(id).is_some()
-                    || self.opp_due(id, now)))
+                    || !held
+                        && o.open()
+                        && (self.next_leaving(id, 0).is_some() || self.trial_ready(id, 0))
+                    || self.opp_due(id, 0, now)))
     }
 
     /// Whether a scheduled stream has data for this pipe and lane.
@@ -466,21 +464,7 @@ impl SessionCore {
                 .keys()
                 .any(|key| (!stalled || self.fin_only(key)) && self.writes_on_lane(o, key, lane));
         }
-        if !o.takes_new_data() {
-            return false;
-        }
-        let budget_left = self.mp().retained() < self.retransmit_budget();
-        let d = self.decision(id, Some(lane), self.gate());
-        let fresh = !self.streams.session_stalled() && budget_left;
-        self.streams.queue().keys().any(|key| {
-            (self
-                .streams
-                .send(key)
-                .is_some_and(|send| send.has_lost() || fresh)
-                || self.fin_only(key))
-                && self.stream_on_pipe(&d, key)
-                && self.writes_on_lane(o, key, lane)
-        })
+        self.scheduled_data(id, Some(lane))
     }
 
     /// Whether `key` has work for lane `lane` of `o`: it writes there, or it
@@ -527,12 +511,8 @@ impl SessionCore {
             .then(|| self.mp.as_deref().filter(|m| m.batch().has_streams()))
             .flatten()
             .and_then(|_| {
-                let a = self.att(id)?;
-                let o = a.out()?;
-                Some(estimator::Confirmation {
-                    eta: self.eta_inputs(a, o),
-                    return_flight: o.est().confirmation_return(peer_mad),
-                })
+                let o = self.out_ref(id)?;
+                Some(self.confirmed_by(o, peer_mad))
             });
         let restricted = self.batch_restricted(id);
         let marks = delivery::Marks {
@@ -560,7 +540,13 @@ impl SessionCore {
             for (idx, f) in m.txlog.drain(..) {
                 let end = ends.get(idx as usize).map_or(total, |record| record.end);
                 o.retain_frame(lane, base + end, f);
-                if let pipes::SentFrame::Stream { key, off, len, .. } = f
+                if let pipes::SentFrame::Stream {
+                    key,
+                    off,
+                    len,
+                    trial: false,
+                    ..
+                } = f
                     && let Some(send) = self.streams.send_mut(key)
                 {
                     send.mp_mut().carry(
@@ -579,7 +565,7 @@ impl SessionCore {
             if let Some(len) = shortest {
                 let wait = confirmation.map(|c| c.after(len)).filter(|_| !alone);
                 bindings.due(wait.and_then(|wait| now.checked_add(wait)));
-                repairs.look_by(wait.map(|wait| now + wait.min(opp::LEAST_MARGIN)));
+                repairs.look_by(wait.map(|wait| now + wait.min(peer_mad * 2)));
             }
             for idx in m.txactivity.drain(..) {
                 let end = ends.get(idx as usize).map_or(total, |record| record.end);
@@ -607,6 +593,13 @@ impl SessionCore {
                 l.lanes_began_after(base + total);
             }
         }
+        // While the lane is busy, others may pass a head that waits for it.
+        if lane == 0
+            && self.features.carrier_datagrams
+            && self.dgram.as_deref().is_some_and(|d| d.send.mixed())
+        {
+            self.channel_kick();
+        }
         let eliciting = eliciting.is_some();
         if !mp {
             // Pipe acknowledgement keeps the sample state of each batch
@@ -617,17 +610,18 @@ impl SessionCore {
         }
         if let Some(o) = self.out_mut(id) {
             o.mark_batch(marks);
-            o.mp_batch_sent(lane, eliciting, confirmation, now);
+            o.mp_batch_sent(lane, eliciting, confirmation, now, out.records());
             if eliciting {
                 o.record_prefixes(out.records(), domain.as_ref());
             }
+            self.relief_sent(id, lane, now);
         }
         self.batch_stream_bytes = 0;
     }
 
     fn datagram_record_due(&self, pipe: u64) -> bool {
         let route = datagram::DatagramRoute::Record(pipe);
-        (!self.shape_held(pipe) || self.record_flow_budget(pipe).is_zero())
+        (!self.shape_held(pipe, 0) || self.record_flow_budget(pipe).is_zero())
             && (self.next_datagram_flow(route).is_some() || self.datagram_replica_due(route))
     }
 
@@ -641,20 +635,20 @@ impl SessionCore {
         datagram: datagram::ReadyDatagram,
     ) -> bool {
         if let Some(shape) = &mut w.shape {
-            shape.datagram_delay_left = self.record_flow_budget(pipe);
+            let left = &mut shape.datagram_delay_left;
+            *left = left.map(|_| self.record_flow_budget(pipe));
         }
         let route = datagram::DatagramRoute::Record(pipe);
-        let i = datagram.index;
-        if datagram.replica {
-            if !self.record_replica_has_budget(i) {
+        let Some(slot) = datagram.slot else {
+            if self.refuse_datagram_replica(pipe, false) {
                 return true;
             }
             let copy = self
                 .dgram()
                 .copies
                 .as_ref()
-                .expect("selected replica")
-                .get(i);
+                .and_then(|copies| copies.head(pipe))
+                .expect("selected replica");
             let total = copy.prefix.encoded_len() + copy.data.len();
             let Some(last) = Self::reserve_datagram_record(w, total, max_frame) else {
                 return false;
@@ -664,34 +658,34 @@ impl SessionCore {
             if let Some(handoff) = copy.handoff.clone() {
                 w.out.track_handoff(handoff, splice_handoff::Medium::Record);
             }
-            self.dispatch_datagram_replica(route, i);
+            self.dispatch_datagram_replica(route);
             self.emit_datagram_record(w, last, prefix, data, false);
-        } else {
-            let packet = self.dgram().send.get(i).expect("selected flow head");
-            let prefix = self
-                .next_datagram_prefix(packet.flow)
-                .expect("selected datagram prefix");
-            let flow = self.flow_of(packet.flow);
-            let total = prefix.encoded_len() + packet.data.len();
-            let Some(last) = Self::reserve_datagram_record(w, total, max_frame) else {
-                return false;
-            };
-            if self.send_delay_drop(i) {
-                return true;
-            }
-            let packet = self.take_send_datagram(i).expect("selected flow head");
-            let len = packet.data.len() as u64;
-            #[cfg(all(feature = "tokio", not(loom)))]
-            if let Some(handoff) = packet.handoff.clone() {
-                w.out.track_handoff(handoff, splice_handoff::Medium::Record);
-            }
-            self.datagram_dispatched(route, &packet);
-            Self::spend_data_room(&mut self.pace_left, w, len);
-            self.emit_datagram_record(w, last, prefix, packet.data, true);
-            self.datagram_sent(flow, len);
-            if !self.dgram().send.is_empty() && self.features.carrier_datagrams {
-                self.channel_kick();
-            }
+            return true;
+        };
+        let packet = self.dgram().send.get(slot).expect("selected datagram");
+        let prefix = self
+            .datagram_prefix(packet)
+            .expect("selected datagram prefix");
+        let flow = self.flow_of(packet.flow);
+        let total = prefix.encoded_len() + packet.data.len();
+        let Some(last) = Self::reserve_datagram_record(w, total, max_frame) else {
+            return false;
+        };
+        if self.send_delay_drop(slot) {
+            return true;
+        }
+        let packet = self.take_send_datagram(slot).expect("selected datagram");
+        let len = packet.data.len() as u64;
+        #[cfg(all(feature = "tokio", not(loom)))]
+        if let Some(handoff) = packet.handoff.clone() {
+            w.out.track_handoff(handoff, splice_handoff::Medium::Record);
+        }
+        self.datagram_dispatched(route, &packet);
+        Self::spend_data_room(&mut self.pace_left, w, len);
+        self.emit_datagram_record(w, last, prefix, packet.data, true);
+        self.datagram_sent(flow, len);
+        if !self.dgram().send.is_empty() && self.features.carrier_datagrams {
+            self.channel_kick();
         }
         true
     }
@@ -704,11 +698,17 @@ impl SessionCore {
         let with_len = 1 + varint::len(total as u64) + total;
         let last = with_len > max_frame.min(w.max_record());
         let frame_len = if last { 1 + total } else { with_len };
+        if let Some(shape) = &mut w.shape {
+            shape.opens_datagram = true;
+        }
         let room = if frame_len <= w.max_record() {
             w.ensure(frame_len)
         } else {
             w.own_record(frame_len)
         };
+        if let Some(shape) = &mut w.shape {
+            shape.opens_datagram = false;
+        }
         room.then_some(last)
     }
 
@@ -901,13 +901,16 @@ impl SessionCore {
     }
 
     pub(super) fn retire_stream(&mut self, key: StreamKey) {
-        self.end_tuning(key);
         self.release_credit(key);
+        // Both queues need the direction while unlinking it. A rejected
+        // stream can retire without ever receiving a data acknowledgement.
+        self.discard_copies(key);
+        self.cancel_leaving(key);
         let Some(mut s) = self.streams.remove(key) else {
             return;
         };
         if let Some(id) = s.id
-            && (self.shape.is_some() || self.shape_pending.is_some())
+            && self.shaped()
         {
             self.shape_stream(shaping::EventKind::StreamEnd, id, true);
         }
@@ -956,127 +959,6 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    /// A snapshot of the statistics.
-    pub fn stats(&self) -> SessionStats {
-        let cover = self.injection_counts();
-        let (record_splits, record_split_rejected_overhead_limit) = self.record_split_counts(None);
-        let mut s = SessionStats {
-            local_carrier_limit: self.local_carrier_limit(),
-            drain_outcome: self.drain_outcome,
-            record_splits,
-            record_split_rejected_overhead_limit,
-            injection_accepted_requests: cover.accepted,
-            injection_rejected_requests: cover.rejected(),
-            injection_target_met_requests: cover.target_met,
-            injection_rejected_disabled: cover.disabled,
-            injection_rejected_rate_limit: cover.rate_limit,
-            injection_rejected_clipped_room: cover.clipped_room,
-            injection_rejected_insufficient_credit: cover.insufficient_credit,
-            injection_rejected_overhead_limit: cover.overhead_limit,
-            bytes_sent: self.stats.bytes_sent,
-            bytes_received: self.stats.bytes_received,
-            records_sent: self.stats.records_sent,
-            records_received: self.stats.records_received,
-            peer_quality: self
-                .peer_quality
-                .as_deref()
-                .map_or_else(PeerQualityStats::default, |quality| quality.stats),
-            streams_opened_local: self.stats.streams_opened_local,
-            streams_opened_remote: self.stats.streams_opened_remote,
-            datagrams_sent: self.dgram().counters.sent,
-            datagrams_received: self.dgram().counters.received,
-            datagrams_dropped_recv: self.dgram().counters.dropped_recv,
-            packet_resource_refusals: self.dgram().counters.resource_refusals,
-            datagrams_dropped_resource: self.dgram().counters.dropped_resource,
-            datagrams_dropped_limit: self.dgram().counters.dropped_limit,
-            datagrams_sent_channel: self.dgram().counters.sent_channel,
-            datagrams_received_channel: self.dgram().counters.received_channel,
-            bytes_duplicate_received: self.stats.bytes_duplicate_received,
-            stream_credit_waits: self.stats.stream_credit_waits,
-            pipes_added: self.stats.pipes_added,
-            join_auth_failures: self.stats.join_auth_failures,
-            first_flight_timeouts: self.stats.first_flight_timeouts,
-            ..SessionStats::default()
-        };
-        let app = self.meter.get();
-        s.bytes_written = app.bytes_written;
-        s.bytes_read = app.bytes_read;
-        s.datagram_bytes_sent = app.datagram_bytes_sent;
-        s.datagram_bytes_received = app.datagram_bytes_received;
-        let drops = self.dgram().stats.drops;
-        s.datagrams_dropped_send = drops.without_limiter();
-        s.datagrams_dropped_limit += drops.limiter;
-        let copies = self.dgram().stats.replica_degradation;
-        s.datagram_copy_budget_dropped = copies.budget;
-        // A copy the carrier refused or cancelled after its dispatch was
-        // not delivered either: it counts as a path drop.
-        s.datagram_copy_path_dropped = copies.no_eligible_pipe
-            + copies.size
-            + copies.deadline
-            + copies.carrier_rejected
-            + copies.carrier_cancelled;
-        s.datagram_copy_independence_dropped = copies.fate;
-        s.no_effect_budget = self.budget.tokens();
-        if let Some(mp) = self.mp.as_deref() {
-            s.bytes_reinjected = mp.counters.bytes_reinjected;
-            s.bytes_opportunistic = mp.counters.bytes_opportunistic;
-            s.bytes_redundant = mp.counters.bytes_redundant;
-            s.penalties = mp.counters.penalties;
-            s.reinjections = mp.counters.reinjections;
-            s.pipe_failures = mp.counters.pipe_failures;
-            s.join_pending = mp.counters.join_pending;
-            s.join_batch_dropped = mp.counters.join_batch_dropped;
-            s.join_failures = mp.counters.join_failures;
-            s.join_replays = mp.counters.join_replays;
-            s.join_refusals = mp.counters.join_refusals;
-            s.suspensions = mp.counters.suspensions;
-            s.held_arrivals = mp.counters.held_arrivals;
-            s.suspended_time = mp.counters.suspended_time;
-            let (fallbacks, applied) = mp.picks().counts();
-            s.scheduler_fallbacks = fallbacks;
-            s.scheduler_answers = applied;
-        }
-        if self.state != State::Closed {
-            s.streams_active = self.streams.len() as u64;
-        }
-        s.smoothed_rtt = self.srtt;
-        s.send_buffered = self.streams.send_flow().buffered;
-        s.recv_buffered = self.streams.recv_flow().buffered;
-        if self.mp.is_none() {
-            // Those of pipe 0.
-            let r = self.rtt_of(self.out_ref(0));
-            s.smoothed_rtt = r.srtt;
-            s.min_rtt = r.min;
-            s.latest_rtt = r.latest;
-            s.mean_deviation = r.rttvar;
-        }
-        if let Some(mp) = self.mp.as_deref() {
-            s.retained = mp.retained() - mp.preamble_in_flight;
-            s.pipes_active = self
-                .atts
-                .outs()
-                .filter(|o| o.state() == OutState::Active)
-                .count() as u64;
-            // The primary pipe's estimates.
-            let primary = mp
-                .acks()
-                .primary()
-                .and_then(|p| self.out_ref(p))
-                .or_else(|| self.atts.outs().next());
-            if let Some(est) = primary.map(OutPipe::est).filter(|e| e.sampled) {
-                s.smoothed_rtt = Some(est.srtt);
-                s.min_rtt = est.min_rtt.get();
-                s.latest_rtt = est.latest;
-                s.mean_deviation = Some(est.rttvar);
-            }
-            if let Some(t) = mp.suspension().since() {
-                s.suspended_time += self.now.saturating_duration_since(t);
-            }
-        }
-        s.memory = self.memory_stats(&s);
-        s
-    }
-
     /// Data bytes the session holds: unread received data (reassembly
     /// included), written data not yet sent, retained unacknowledged data
     /// and queued datagrams (the listener's memory budget).
@@ -1096,7 +978,7 @@ impl SessionCore {
             + self.streams.send_flow().buffered
             + kept
             + self.dgram().index.total as u64
-            + self.dgram().held_send_bytes() as u64
+            + self.dgram().held_send().bytes as u64
     }
 
     #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
@@ -1214,7 +1096,7 @@ impl SessionCore {
     #[doc(hidden)]
     pub fn idle_send_storage(&self) -> usize {
         self.write_domain()
-            .map_or(0, |d| crate::util::usize_sat(d.session_cut().4.idle))
+            .map_or(0, |d| usize_sat(d.session_cut().4.idle))
     }
 
     /// Heap and inline bytes the core holds, for memory accounting.
@@ -1276,12 +1158,6 @@ impl SessionCore {
                 self.closed_now();
             }
             return;
-        }
-        if self.mp.is_none() {
-            self.push_event(CoreEvent::PipeSendEnded {
-                pipe: PipeId(pipe),
-                failure: Some(cause.clone()),
-            });
         }
         self.set_pacing_deadline(pipe, None);
         self.cancel_pipe_lane_open(pipe);
@@ -1372,32 +1248,6 @@ impl SessionCore {
 }
 
 impl SessionCore {
-    /// Only new positions advance delivery. Gap fills still identify a carrying pipe.
-    pub(super) fn autotune_data(
-        &mut self,
-        key: StreamKey,
-        off: u64,
-        bytes: u64,
-        advances: bool,
-        now: Instant,
-    ) {
-        if bytes == 0 {
-            return;
-        }
-        let sample = tuner::Arrival {
-            now,
-            bytes,
-            advances,
-            pipe_rtt: self.mp.as_ref().and_then(|_| self.class_rtt(self.rx)),
-        };
-        let bases = (self.autotune_rtt(Some(key)), self.autotune_rtt(None));
-        self.streams
-            .autotune_data(key, off, sample, self.tuning_path, bases);
-        self.check_trial_request();
-    }
-}
-
-impl SessionCore {
     /// The most bytes a driver hands a pipe's carrier in the write call it
     /// is about to make, of a batch (or what is left of one) of `batch`
     /// bytes: the whole of it, except while
@@ -1405,15 +1255,12 @@ impl SessionCore {
     /// `input_pending`: bytes the driver received and has not handed to the
     /// core yet), when the bound clamp(R x B / 2, 16 KiB, 64 KiB) lets a
     /// request, an acknowledgement or credit wait for at most one short
-    /// call. A `blocking` write in a multipath session also holds at most
-    /// max(4 KiB, `R_p` x 50 ms), so that no call is
-    /// expected to take much longer than 50 ms. Independent of the
-    /// carrier: any carrier works with it, whatever signals it offers.
+    /// call. Independent of the carrier: any carrier works with it, whatever
+    /// signals it offers.
     pub fn write_call_limit(
         &self,
         pipe: PipeId,
         batch: usize,
-        blocking: bool,
         input_pending: bool,
         now: Instant,
     ) -> usize {
@@ -1425,12 +1272,27 @@ impl SessionCore {
                 u64_sat(f64_of(rate) * budget / 2.0).clamp(WRITE_CALL_MIN as u64, WRITE_CALL_MAX);
             limit = limit.min(bound);
         }
-        if blocking && self.mp.is_some() {
-            let mp = u64_sat(f64_of(rate) * MP_WRITE_CALL_SPAN.as_secs_f64())
-                .clamp(MP_WRITE_CALL_MIN, (batch as u64).max(MP_WRITE_CALL_MIN));
-            limit = limit.min(mp);
-        }
         usize::try_from(limit).unwrap_or(usize::MAX).max(1)
+    }
+
+    /// The size up to which stream data fills a batch of pipe `id` in a
+    /// multipath session: what comes later waits behind all of it. Once the
+    /// pipe has shown a rate, what it serves until the batch can be reported.
+    /// Before that little, but on a carrier with lanes that bounds its own
+    /// queue: there nothing waits, and short writes leave packets partly filled.
+    pub(super) fn data_batch(&self, id: u64, now: Instant) -> usize {
+        let Some(o) = self.out_ref(id).filter(|_| self.mp.is_some()) else {
+            return usize::MAX;
+        };
+        let rate = o.est().service(now).sure();
+        if rate > 0.0 {
+            let interval = o.est().confirmation_at(0, rate, now);
+            usize_sat(served(rate, interval)).max(UNMEASURED_BATCH)
+        } else if o.low_water() && o.lanes_offered() {
+            usize::MAX
+        } else {
+            UNMEASURED_BATCH
+        }
     }
 }
 
@@ -1452,7 +1314,7 @@ impl SessionCore {
         } else {
             let mut activity = false;
             if let Some(p) = self.inp_mut(id) {
-                let (eliciting, act) = p.single_record(li, len);
+                let (eliciting, act) = p.single_record(li, len, now);
                 activity = act;
                 self.single_record_end(len, eliciting, now);
             }
@@ -1461,6 +1323,9 @@ impl SessionCore {
             if activity || !self.acknowledged() {
                 self.restart_idle(now);
             }
+        }
+        if self.att_mut(id).is_some_and(|a| a.record_arrived(len, now)) {
+            self.quality_measured(id, now);
         }
         Ok(())
     }
@@ -1500,6 +1365,19 @@ impl SessionCore {
             .is_some_and(|o| o.takes_new_data() || self.mp.is_none())
     }
 
+    /// Whether data waits for pipe `id`, whatever holds it back.
+    pub(super) fn awaits_pipe(&self, id: u64) -> bool {
+        if self.mp.is_none() {
+            return self.data_waiting();
+        }
+        self.copies_queued(id, 0)
+            || self
+                .copy_lane(PipeId(id))
+                .is_some_and(|n| self.copies_queued(id, n))
+            || self.scheduled_data(id, None)
+            || self.trial_waits(id)
+    }
+
     /// The end of a write opportunity of a multipath pipe: application
     /// limited when it stays writable with nothing for it, else (data waits
     /// for it, the limiter holding it or not) the pipe is the bottleneck.
@@ -1509,7 +1387,10 @@ impl SessionCore {
                 .out_ref(id)
                 .is_some_and(|o| o.stream_writable() && o.is_live())
         {
-            let waiting = self.data_for_pipe_unpaced(id);
+            let waiting = self.awaits_pipe(id);
+            if waiting && self.held_locally(id, self.now) {
+                self.held_with_data(id, self.now);
+            }
             let credit = !waiting && self.credit_holds(id);
             if let Some(o) = self.out_mut(id) {
                 o.opportunity_ended(waiting, credit);

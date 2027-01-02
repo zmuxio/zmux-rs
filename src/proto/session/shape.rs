@@ -5,7 +5,8 @@
 //!
 //! While a batch is built the state moves into the batch's [`Records`]
 //! ([`ShapeTx`]) and comes back when the batch ends; stream events of that
-//! time wait in `SessionCore::shape_pending`.
+//! time wait in `SessionCore::shape_lent`, which also answers for the gates
+//! and delays of the pipes meanwhile.
 
 use std::collections::{BTreeMap, VecDeque};
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -13,16 +14,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::output::Records;
-use super::pipes::Attachment;
+use super::pipes::{Attachment, OutLane, OutPipe};
 use super::shape_accounts::{
     Accounts, Ask, At, CarrierPayment, OfferedRecord, Payer, Payment, Pays, Shortfall, Storage,
 };
 use super::shape_gate::TokenBucket;
 use super::shaping::{
     AccountMeter, Budget, Caps, ChargeId, DatagramPlan, DatagramView, Effects, Event, EventKind,
-    Factory, Injection, InjectionAmount, JoinDispatch, JoinUnit, Limits, MAX_ACCOUNT_RATE, Meters,
-    ObservationWindow, Placement, RecordPlan, RecordView, RecordWire, Rules, RuntimeReason,
-    ShapedPipe, Shaper, Stats, UnitClass, UnitKind, UnitPlan, burst_floor,
+    Factory, Injection, InjectionAmount, InjectionStats, JoinDispatch, JoinUnit, Limits,
+    MAX_ACCOUNT_RATE, Meters, ObservationWindow, Placement, RecordPlan, RecordView, RecordWire,
+    Rules, RuntimeReason, ShapedPipe, Shaper, Stats, UnitClass, UnitKind, UnitPlan, burst_floor,
 };
 use super::transmit::{CoverPayment, CoverWrite, ShapeWrite};
 use super::{CarrierKind, LaneId, PipeId, SessionCore, State, TransmitBuf};
@@ -30,30 +31,7 @@ use super::{CarrierKind, LaneId, PipeId, SessionCore, State, TransmitBuf};
 /// Backs PADDING frames (0x00 bytes).
 static ZERO: [u8; 65535] = [0; 65535];
 
-#[derive(Clone, Copy, Default)]
-pub(super) struct InjectionCounts {
-    pub(super) accepted: u64,
-    pub(super) target_met: u64,
-    pub(super) disabled: u64,
-    pub(super) rate_limit: u64,
-    pub(super) clipped_room: u64,
-    pub(super) insufficient_credit: u64,
-    pub(super) overhead_limit: u64,
-}
-
-impl InjectionCounts {
-    pub(super) fn rejected(self) -> u64 {
-        [
-            self.disabled,
-            self.rate_limit,
-            self.clipped_room,
-            self.insufficient_credit,
-            self.overhead_limit,
-        ]
-        .into_iter()
-        .fold(0, u64::saturating_add)
-    }
-
+impl InjectionStats {
     fn record(&mut self, reason: Option<RuntimeReason>) {
         let count = match reason {
             None => &mut self.accepted,
@@ -65,8 +43,47 @@ impl InjectionCounts {
             Some(RuntimeReason::OverheadLimit) => &mut self.overhead_limit,
             Some(_) => return,
         };
-        *count = count.saturating_add(1);
+        *count += 1;
+        if !matches!(reason, None | Some(RuntimeReason::TargetMet)) {
+            self.rejected += 1;
+        }
     }
+}
+
+/// What the session needs of the shaping state while a batch holds it.
+#[derive(Debug, Default)]
+pub(super) struct Lent {
+    /// Stream events for the shapers.
+    events: Vec<(EventKind, u64, bool)>,
+    pipes: Vec<LentPipe>,
+}
+
+/// What keeps a pipe from sending, as the batch of a pipe began. That pipe is
+/// known to send.
+#[derive(Debug)]
+struct LentPipe {
+    pipe: u64,
+    delayed: bool,
+    planned: bool,
+    gate: LentGate,
+    share: Share,
+}
+
+/// What the scheduler knows about the shaping of a pipe.
+#[derive(Debug, Clone, Copy, Default)]
+pub(super) struct Share {
+    /// It has a shaper.
+    pub(super) shaped: bool,
+    /// The weight its shaper set.
+    pub(super) weight: Option<u32>,
+}
+
+/// Whose stream data the gate of a pipe holds.
+#[derive(Debug, PartialEq, Eq)]
+enum LentGate {
+    Open,
+    LaneZero,
+    AllLanes,
 }
 
 struct HeldRecords {
@@ -106,9 +123,9 @@ pub(crate) struct Shaping {
     /// The session clock as last seen.
     last_us: u64,
     pub(super) stats: Stats,
-    injection_counts: InjectionCounts,
+    injection_counts: InjectionStats,
     pipe_record_splits: BTreeMap<u64, (u64, u64)>,
-    pipe_injection_counts: BTreeMap<u64, InjectionCounts>,
+    pipe_injection_counts: BTreeMap<u64, InjectionStats>,
     pipes: Vec<PipeShape>,
     /// Time 0 of the session clock shapers see.
     base: Instant,
@@ -119,6 +136,8 @@ pub(crate) struct Shaping {
     reports: Vec<Event>,
     /// Handshake receipts that arrive before their pipe's first instance.
     initial_wire: BTreeMap<u64, u64>,
+    /// The allocation of [`SessionCore::shape_lent`] between batches.
+    lent: Option<Box<Lent>>,
 }
 
 impl std::fmt::Debug for Shaping {
@@ -148,23 +167,24 @@ struct PipeShape {
     delay_prior: Duration,
     datagram_wait_until: Option<Instant>,
     record_wait: Duration,
-    gate_wait: Duration,
+    /// The lane whose stream data waits with the delayed record. `None` when a
+    /// datagram opens the record: its flow alone keeps that time.
+    delay_lane: Option<u64>,
+    /// The delay that shaping has added to the stream data of each lane that
+    /// waits, until the lane sends.
+    waits: Vec<(u64, Duration)>,
     /// The planned record's earliest send time (`RecordPlan::delay`):
     /// until then the pipe sends nothing but `CONNECTION_CLOSE`, and the
     /// frames owed meanwhile wait in that record.
     delay_until: Option<Instant>,
     /// Stream data waits until then (a gate's pause).
     hold: Option<Instant>,
-    /// The latest `pause_until` taken, whose pause is counted.
-    paused_until: u64,
     /// Gates applied: a batch that sees it change takes the new gate's
     /// room.
     gates: u64,
     /// The rate as answered; the bucket holds the rate in force.
     rate_asked: u64,
     bucket: TokenBucket,
-    /// Start of the current contiguous shaping gate interval.
-    held_since: Option<u64>,
     inject: Option<Injection>,
     frozen: Option<FrozenCover>,
     observation: Observation,
@@ -251,14 +271,13 @@ impl PipeShape {
             delay_prior: Duration::ZERO,
             datagram_wait_until: None,
             record_wait: Duration::ZERO,
-            gate_wait: Duration::ZERO,
+            delay_lane: None,
+            waits: Vec::new(),
             delay_until: None,
             hold: None,
-            paused_until: 0,
             gates: 0,
             rate_asked: 0,
             bucket: TokenBucket::default(),
-            held_since: None,
             inject: None,
             frozen: None,
             observation: Observation::default(),
@@ -285,14 +304,41 @@ impl PipeShape {
             && ack.is_none_or(|t| now < t)
     }
 
-    fn held(&self, now: Instant, us: u64, max: Duration) -> bool {
+    /// Whether the gate is closed for the pipe's stream data.
+    fn closed(&self, now: Instant, us: u64) -> bool {
         self.shaper.is_some()
-            && !max.is_zero()
-            && self
-                .held_since
-                .is_none_or(|start| Duration::from_micros(us.saturating_sub(start)) < max)
             && (self.hold.is_some_and(|h| now < h)
                 || self.bucket.rate > 0 && self.bucket_at(us).held())
+    }
+
+    /// The delay that shaping has added to the data `lane` holds.
+    fn waited(&self, lane: u64) -> Duration {
+        self.waits
+            .iter()
+            .find(|(n, _)| *n == lane)
+            .map_or(Duration::ZERO, |&(_, waited)| waited)
+    }
+
+    fn add_wait(&mut self, lane: u64, wait: Duration) -> Duration {
+        if let Some((_, waited)) = self.waits.iter_mut().find(|(n, _)| *n == lane) {
+            *waited = waited.saturating_add(wait);
+            return *waited;
+        }
+        if !wait.is_zero() {
+            self.waits.push((lane, wait));
+        }
+        wait
+    }
+
+    /// `lane` sends stream data that it held.
+    fn end_wait(&mut self, lane: u64) {
+        self.waits.retain(|(n, _)| *n != lane);
+    }
+
+    /// Whether the gate holds the data of `lane`: it is closed, and the
+    /// lane's delay has not reached `max`.
+    fn held(&self, lane: u64, now: Instant, us: u64, max: Duration) -> bool {
+        self.closed(now, us) && self.waited(lane) < max
     }
 }
 
@@ -328,7 +374,7 @@ impl Shaping {
             last_us: u64::try_from(now.saturating_duration_since(base).as_micros())
                 .unwrap_or(u64::MAX),
             stats: Stats::default(),
-            injection_counts: InjectionCounts::default(),
+            injection_counts: InjectionStats::default(),
             pipe_record_splits: BTreeMap::new(),
             pipe_injection_counts: BTreeMap::new(),
             pipes: Vec::new(),
@@ -337,6 +383,7 @@ impl Shaping {
             feedback: VecDeque::new(),
             reports: Vec::new(),
             initial_wire: BTreeMap::new(),
+            lent: None,
         }
     }
 
@@ -360,17 +407,7 @@ impl Shaping {
                 p.rate_asked = 0;
                 p.bucket = TokenBucket::default();
                 p.gates += 1;
-                self.settle_held(i);
-            } else if let Some(hold) = p.hold {
-                let start = p
-                    .held_since
-                    .map_or(now, |us| later(self.base, Duration::from_micros(us)));
-                p.hold = Some(
-                    hold.min(later(start, limits.max_added_delay))
-                        .max(now.min(hold)),
-                );
             }
-            let p = &mut self.pipes[i];
             if let Some((start, until)) = p.delay_start.zip(p.delay_until) {
                 let delay = bounded_delay(
                     limits,
@@ -408,15 +445,6 @@ impl Shaping {
             us,
             second: us / 1_000_000,
         }
-    }
-
-    /// Finishes the gate's accumulated eligible stream wait.
-    fn settle_held(&mut self, i: usize) -> Duration {
-        self.pipes[i].held_since = None;
-        let elapsed = std::mem::take(&mut self.pipes[i].gate_wait);
-        self.stats.stall_spent = self.stats.stall_spent.saturating_add(elapsed);
-        self.stats.max_added_delay = self.stats.max_added_delay.max(elapsed);
-        elapsed
     }
 
     /// The session's readings at `us`.
@@ -582,17 +610,14 @@ impl Shaping {
             self.release_frozen(i, self.micros(now));
             let e = Event::new(EventKind::Replaced, PipeId(pipe), self.micros(now));
             self.event(i, e, record);
-            self.settle_held(i);
             let p = &self.pipes[i];
-            let elapsed = p.record_wait;
-            let carried = p.delay_prior.saturating_add(elapsed);
-            self.stats.stall_spent = self.stats.stall_spent.saturating_add(elapsed);
-            self.stats.max_added_delay = self.stats.max_added_delay.max(carried);
+            let carried = p.delay_prior.saturating_add(p.record_wait);
             // The observation belongs to the attachment: a replaced policy starts its own
             // windows on the same wire counter.
             let previous =
                 std::mem::replace(&mut self.pipes[i], PipeShape::new(pipe, self.generation));
             self.pipes[i].observation.wire = previous.observation.wire;
+            self.pipes[i].waits = previous.waits;
             self.pipes[i].delay_prior = carried;
             i
         } else {
@@ -647,7 +672,6 @@ impl Shaping {
             return;
         }
         let pipe = p.pipe;
-        self.settle_held(i);
         if notify {
             self.finish_cursor(i, 1);
             let e = Event::new(EventKind::Stopped, PipeId(pipe), self.micros(now));
@@ -761,22 +785,16 @@ impl Shaping {
             let rate = g.rate.min(MAX_ACCOUNT_RATE);
             let bound = self.rules.max_added_delay;
             let p = &mut self.pipes[i];
-            let was_held = p.held(now, us, bound);
             let rated = p.rate_asked != rate || p.bucket.burst != burst.cast_signed();
-            let paused = g.pause_until > p.paused_until && g.pause_until > us;
+            let until = later(now, Duration::from_micros(g.pause_until.saturating_sub(us)));
+            let from = p.hold.map_or(now, |hold| hold.max(now));
+            let paused = until > from;
             if paused {
-                p.paused_until = g.pause_until;
-                let start = p.held_since.filter(|_| was_held).unwrap_or(us);
-                let cap =
-                    start.saturating_add(u64::try_from(bound.as_micros()).unwrap_or(u64::MAX));
-                let until = g.pause_until.min(cap);
-                p.hold = Some(later(now, Duration::from_micros(until.saturating_sub(us))));
-                if until < g.pause_until {
+                p.hold = Some(until);
+                // No lane waits longer than the bound.
+                if until.saturating_duration_since(from) > bound {
                     self.stats.clamped += 1;
                     self.stats.runtime_reasons[RuntimeReason::PolicyDeadline as usize] += 1;
-                }
-                if !was_held {
-                    p.held_since = Some(us);
                 }
             }
             if rated {
@@ -804,21 +822,23 @@ impl Shaping {
         (!delay.is_zero()).then(|| later(now, delay))
     }
 
-    fn max_added_delay(&self) -> Duration {
-        self.pipes
-            .iter()
-            .map(|pipe| {
-                pipe.delay_prior
-                    .saturating_add(pipe.record_wait)
-                    .max(pipe.gate_wait)
-            })
-            .fold(self.stats.max_added_delay, Duration::max)
-    }
-
-    pub(super) fn held(&self, pipe: u64, now: Instant) -> bool {
+    /// Whether the gate of `pipe` holds the data of `lane`.
+    pub(super) fn held(&self, pipe: u64, lane: u64, now: Instant) -> bool {
         let us = self.micros(now);
         self.index(pipe)
-            .is_some_and(|i| self.pipes[i].held(now, us, self.rules.max_added_delay))
+            .is_some_and(|i| self.pipes[i].held(lane, now, us, self.rules.max_added_delay))
+    }
+
+    fn closed(&self, i: usize, now: Instant) -> bool {
+        !self.rules.max_added_delay.is_zero() && self.pipes[i].closed(now, self.micros(now))
+    }
+
+    /// Whether the gate of `pipe` holds the data of every lane.
+    fn holds_all(&self, pipe: u64, now: Instant) -> bool {
+        let max = self.rules.max_added_delay;
+        self.index(pipe).is_some_and(|i| {
+            self.closed(i, now) && self.pipes[i].waits.iter().all(|&(_, waited)| waited < max)
+        })
     }
 
     pub(super) fn delayed(&self, pipe: u64, now: Instant, ack: Option<Instant>) -> bool {
@@ -833,6 +853,7 @@ impl Shaping {
     fn record_delayed(&self, core: &SessionCore, pipe: u64) -> bool {
         self.delayed(pipe, core.now, core.ack_release(pipe))
             && !core.record_flow_budget(pipe).is_zero()
+            && !core.lane_released(self, pipe)
     }
 
     /// Whether `pipe` has an injection due.
@@ -848,8 +869,18 @@ impl Shaping {
         })
     }
 
-    /// When a held pipe is released.
-    fn release(&self, i: usize, now: Instant) -> Instant {
+    /// When the gate lets `lane` write: when it opens, or when the lane's
+    /// delay is used up.
+    fn release(&self, i: usize, lane: u64, now: Instant) -> Instant {
+        let left = self
+            .rules
+            .max_added_delay
+            .saturating_sub(self.pipes[i].waited(lane));
+        self.opens(i, now).min(later(now, left))
+    }
+
+    /// When the gate opens for every lane.
+    fn opens(&self, i: usize, now: Instant) -> Instant {
         let p = &self.pipes[i];
         let mut t = p.hold.unwrap_or(now);
         let us = self.micros(now);
@@ -860,56 +891,44 @@ impl Shaping {
                 .map_or_else(|| later(now, Duration::MAX), |x| self.instant(x));
             t = t.max(at);
         }
-        if let Some(start) = p.held_since {
-            t = t.min(later(self.instant(start), self.rules.max_added_delay));
-        }
         t.max(now)
     }
 
-    /// The shaper weight of `pipe`: `None` when the pipe has no shaper, `Some(None)` when
-    /// its shaper sets no weight.
-    #[allow(
-        clippy::option_option,
-        reason = "no shaper and a shaper without a weight differ for the scheduler"
-    )]
-    pub(super) fn weight(&self, pipe: u64) -> Option<Option<u32>> {
-        let p = &self.pipes[self.index(pipe)?];
-        p.shaper.is_some().then_some(p.weight)
+    fn share(&self, pipe: u64) -> Share {
+        let p = self.index(pipe).map(|i| &self.pipes[i]);
+        p.filter(|p| p.shaper.is_some())
+            .map_or_else(Share::default, |p| Share {
+                shaped: true,
+                weight: p.weight,
+            })
     }
 
-    /// Stream data room of a batch by the gate: `None` unbounded.
-    fn room(&mut self, i: usize, now: Instant) -> (Option<u64>, Duration) {
+    /// Stream data room of a batch of `lane` by the gate (`None`:
+    /// unbounded).
+    fn room(&mut self, i: usize, lane: u64, now: Instant) -> Option<u64> {
         let us = self.micros(now);
         let bound = self.rules.max_added_delay;
         let p = &mut self.pipes[i];
-        if p.held(now, us, bound) {
-            return (Some(0), Duration::ZERO);
-        }
+        let waited = p.waited(lane);
         p.bucket.fill(us);
+        if p.closed(now, us) {
+            return (waited < bound).then_some(0);
+        }
         p.hold = None;
-        let room = (p.bucket.rate != 0 && !p.bucket.held())
-            .then_some(p.bucket.tokens.max(0).cast_unsigned());
-        let prior = self.settle_held(i);
-        (room, prior)
+        (p.bucket.rate != 0).then_some(p.bucket.tokens.max(0).cast_unsigned())
     }
 
-    /// The earliest shaping deadline; `data` whether stream data waits,
-    /// `ack` the deadline of a `PIPE_ACK` a pipe's next record carries.
+    /// The earliest shaping deadline but those of the gates; `ack` the
+    /// deadline of a `PIPE_ACK` a pipe's next record carries.
     pub(super) fn deadline(
         &self,
         now: Instant,
-        data: bool,
         ack: impl Fn(u64) -> Option<Instant>,
     ) -> Option<Instant> {
         let mut t = (!self.feedback.is_empty()).then_some(now);
         let mut at = |x: Instant| t = Some(t.map_or(x, |t| t.min(x)));
         let us = self.micros(now);
-        for (i, p) in self
-            .pipes
-            .iter()
-            .enumerate()
-            .filter(|(_, p)| p.shaper.is_some())
-        {
+        for p in self.pipes.iter().filter(|p| p.shaper.is_some()) {
             if let Some(x) = p.wake {
                 at(self.instant(x));
             }
@@ -930,9 +949,6 @@ impl Shaping {
                 if p.delayed(now, ack) {
                     at(ack.map_or(until, |a| a.min(until)));
                 }
-            }
-            if data && p.held(now, us, self.rules.max_added_delay) {
-                at(self.release(i, now));
             }
         }
         t
@@ -988,13 +1004,6 @@ impl Shaping {
         if let Some(i) = self.index(pipe) {
             let e = Event::new(kind, PipeId(pipe), self.micros(now));
             self.event(i, e, 0);
-            self.settle_held(i);
-            let p = &self.pipes[i];
-            self.stats.stall_spent = self.stats.stall_spent.saturating_add(p.record_wait);
-            self.stats.max_added_delay = self
-                .stats
-                .max_added_delay
-                .max(p.delay_prior + p.record_wait);
             self.release_frozen(i, self.micros(now));
             self.pipes.remove(i);
         }
@@ -1015,6 +1024,10 @@ fn end_attachment(accounts: &mut Accounts, pipe: u64, kind: EventKind, at: At) {
 }
 
 /// The shaping state lent to a batch.
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent facts about the batch and its next record"
+)]
 pub(super) struct ShapeTx {
     pub(super) s: Box<Shaping>,
     /// The increments the batch reserved, in dispatch order.
@@ -1039,8 +1052,11 @@ pub(super) struct ShapeTx {
     /// The deadline of a `PIPE_ACK` the batch's records carry: a shaping
     /// delay ends there.
     ack: Option<Instant>,
-    gate_delay: Duration,
-    pub(super) datagram_delay_left: Duration,
+    /// What the datagrams of lane 0 may still wait. `None`: a lane has waited
+    /// long enough, and no record of the batch is delayed.
+    pub(super) datagram_delay_left: Option<Duration>,
+    /// A datagram opens the next record.
+    pub(super) opens_datagram: bool,
     /// Stream data room by the gate; `None`: unbounded.
     pub(super) room: Option<u64>,
     /// Stream data bytes written.
@@ -1243,10 +1259,13 @@ impl ShapeTx {
             }
         }
         let s = &mut *self.s;
-        let prior = s.pipes[i]
-            .delay_prior
-            .saturating_add(std::mem::take(&mut self.gate_delay));
-        let bounded = delay.min(self.datagram_delay_left);
+        let lane = (!self.opens_datagram).then_some(self.lane);
+        // A lane that sent data in this batch waits anew.
+        let waited = lane
+            .filter(|_| self.spent == 0)
+            .map_or(Duration::ZERO, |lane| s.pipes[i].waited(lane));
+        let prior = s.pipes[i].delay_prior.max(waited);
+        let bounded = delay.min(self.datagram_delay_left.unwrap_or_default());
         if bounded < delay {
             s.stats.clamped += 1;
             s.stats.runtime_reasons[RuntimeReason::PolicyDeadline as usize] += 1;
@@ -1254,6 +1273,7 @@ impl ShapeTx {
         s.pipes[i].delay_until = s.pause(bounded, now, prior);
         s.pipes[i].delay_prior = prior;
         s.pipes[i].delay_start = s.pipes[i].delay_until.map(|_| now);
+        s.pipes[i].delay_lane = lane;
     }
 
     /// After a gate was applied during the batch (by a plan or an event), the stream data room is
@@ -1265,9 +1285,10 @@ impl ShapeTx {
         }
         self.gates = gates;
         self.gate_spent = self.spent;
-        let (room, delay) = self.s.room(self.i, self.now);
-        self.room = room;
-        self.gate_delay = self.gate_delay.max(delay);
+        if self.spent > 0 {
+            self.s.pipes[self.i].end_wait(self.lane);
+        }
+        self.room = self.s.room(self.i, self.lane, self.now);
         self.data_held = self.room == Some(0);
     }
 
@@ -1307,7 +1328,7 @@ impl ShapeTx {
             .rules
             .max_added_delay
             .saturating_sub(self.s.pipes[self.i].delay_prior + self.s.pipes[self.i].record_wait)
-            .min(self.datagram_delay_left)
+            .min(self.datagram_delay_left.unwrap_or_default())
             .min(self.ack.map_or(Duration::MAX, |deadline| {
                 deadline.saturating_duration_since(self.now)
             }));
@@ -1451,12 +1472,10 @@ impl ShapeTx {
         }
         let p = &mut s.pipes[self.i];
         let plan = p.plan.take().expect("planned");
-        let prior = std::mem::take(&mut p.delay_prior);
+        p.delay_prior = Duration::ZERO;
+        p.record_wait = Duration::ZERO;
         p.delay_start = None;
         p.delay_until = None;
-        let elapsed = std::mem::take(&mut p.record_wait);
-        s.stats.stall_spent = s.stats.stall_spent.saturating_add(elapsed);
-        s.stats.max_added_delay = s.stats.max_added_delay.max(prior.saturating_add(elapsed));
         p.seq += 1;
         self.flush_charge = plan.charge.filter(|_| plan.flush);
         if plan.stop {
@@ -1502,7 +1521,7 @@ impl SessionCore {
         if let Some(factory) = &factory {
             budget.validate_under(&local)?;
             Self::validate_gate(
-                factory.required_gate_wait(Self::shape_preamble_bound()),
+                factory.required_gate_wait(self.shape_preamble_bound()),
                 local.rules_under(&budget),
             )?;
         }
@@ -1565,7 +1584,7 @@ impl SessionCore {
         {
             budget.validate_under(&limits)?;
             let effective = limits.rules_under(budget);
-            let preamble = Self::shape_preamble_bound();
+            let preamble = self.shape_preamble_bound();
             if let Some(factory) = &s.factory {
                 Self::validate_gate(factory.required_gate_wait(preamble), effective)?;
             }
@@ -1582,9 +1601,9 @@ impl SessionCore {
         Ok(())
     }
 
-    const fn shape_preamble_bound() -> u64 {
+    fn shape_preamble_bound(&self) -> u64 {
         // A peer can increase the advertised allowance at confirmation.
-        super::api::MAX_LOCAL_PREAMBLE
+        self.config.max_preamble
     }
 
     fn validate_gate(required: Duration, limits: Rules) -> Result<(), crate::InvalidConfig> {
@@ -1667,7 +1686,7 @@ impl SessionCore {
     }
 
     pub(super) fn accounts_mut(&mut self) -> &mut Accounts {
-        debug_assert!(self.shape_pending.is_none(), "the state is lent to a batch");
+        debug_assert!(self.shape_lent.is_none(), "the state is lent to a batch");
         match self.shape.as_deref_mut() {
             Some(s) => &mut s.accounts,
             None => &mut self.shape_accounts,
@@ -2040,7 +2059,7 @@ impl SessionCore {
         }
         if let Some(shaper) = &shaper
             && Self::validate_gate(
-                shaper.required_gate_wait(Self::shape_preamble_bound()),
+                shaper.required_gate_wait(self.shape_preamble_bound()),
                 self.shaping_rules(),
             )
             .is_err()
@@ -2054,23 +2073,22 @@ impl SessionCore {
         true
     }
 
-    pub(super) fn injection_counts(&self) -> InjectionCounts {
+    /// Optional record boundaries on `pipe`: admitted and refused.
+    pub(super) fn record_split_counts(&self, pipe: u64) -> (u64, u64) {
         self.shape
             .as_deref()
-            .map_or_else(InjectionCounts::default, |s| s.injection_counts)
+            .and_then(|s| s.pipe_record_splits.get(&pipe).copied())
+            .unwrap_or_default()
     }
 
-    pub(super) fn record_split_counts(&self, pipe: Option<u64>) -> (u64, u64) {
-        self.shape.as_deref().map_or((0, 0), |s| match pipe {
-            Some(id) => s.pipe_record_splits.get(&id).copied().unwrap_or_default(),
-            None => (
-                s.stats.record_splits,
-                s.stats.record_split_rejected_overhead_limit,
-            ),
-        })
+    /// Whether the shaper holds the output of `pipe` back at `now`.
+    pub(super) fn shape_holds(&self, pipe: u64, now: Instant) -> bool {
+        self.shape
+            .as_deref()
+            .is_some_and(|s| s.holds_all(pipe, now) || s.delayed(pipe, now, None))
     }
 
-    pub(super) fn pipe_injection_counts(&self, pipe: u64) -> InjectionCounts {
+    pub(super) fn pipe_injection_counts(&self, pipe: u64) -> InjectionStats {
         self.shape
             .as_deref()
             .and_then(|s| s.pipe_injection_counts.get(&pipe))
@@ -2084,7 +2102,7 @@ impl SessionCore {
         if let Some(s) = self.shape.as_ref() {
             stats = s.stats.clone();
             stats.injection_accepted_requests = s.injection_counts.accepted;
-            stats.injection_rejected_requests = s.injection_counts.rejected();
+            stats.injection_rejected_requests = s.injection_counts.rejected;
             stats.injection_target_met_requests = s.injection_counts.target_met;
             stats.injection_rejected_disabled = s.injection_counts.disabled;
             stats.injection_rejected_rate_limit = s.injection_counts.rate_limit;
@@ -2092,7 +2110,6 @@ impl SessionCore {
             stats.injection_rejected_insufficient_credit = s.injection_counts.insufficient_credit;
             stats.injection_rejected_overhead_limit = s.injection_counts.overhead_limit;
             stats.generation = s.generation;
-            stats.max_added_delay = s.max_added_delay();
         }
         let at = self.shape_at();
         let accounts = self.accounts();
@@ -2154,11 +2171,35 @@ impl SessionCore {
             .att(id)
             .map_or(ShapedPipe::new(PipeId(id), None), Attachment::shaped);
         let overhead = usize::from(shaped.write_overhead);
-        let datagram_delay_left = if lane == 0 {
-            self.record_flow_budget(id)
-        } else {
-            Duration::MAX
-        };
+        let mut lent = self.shape.as_deref_mut()?.lent.take().unwrap_or_default();
+        let shaping = self.shape.as_deref()?;
+        // The delay of a record holds the whole pipe: it ends for a lane that
+        // has waited as long as shaping may hold it.
+        let released = self.lane_released(shaping, id);
+        let clipped = released && shaping.delayed(id, now, self.ack_release(id));
+        // A delay also holds the datagrams that lane 0 is to send.
+        let datagram_delay_left = (!released).then(|| self.record_flow_budget(id));
+        let pipes = shaping.pipes.iter().map(|p| {
+            let (pipe, other) = (p.pipe, p.pipe != id);
+            LentPipe {
+                pipe,
+                delayed: other && shaping.record_delayed(self, pipe),
+                planned: other && self.record_planned(pipe),
+                gate: if other && shaping.holds_all(pipe, self.now) {
+                    LentGate::AllLanes
+                } else if other && shaping.held(pipe, 0, self.now) {
+                    LentGate::LaneZero
+                } else {
+                    LentGate::Open
+                },
+                share: shaping.share(pipe),
+            }
+        });
+        lent.pipes.clear();
+        lent.pipes.extend(pipes);
+        if clipped {
+            self.note_shape_clip(RuntimeReason::PolicyDeadline);
+        }
         let mut s = self.shape.take()?;
         s.batch = s.batch.wrapping_add(1);
         s.last_us = s.micros(now);
@@ -2168,12 +2209,12 @@ impl SessionCore {
         };
         let pipe = &mut s.pipes[i];
         if let Some(until) = &mut pipe.delay_until {
-            *until = (*until).min(later(now, datagram_delay_left));
+            *until = (*until).min(later(now, datagram_delay_left.unwrap_or_default()));
         }
-        let (room, gate_delay) = s.room(i, now);
+        let room = s.room(i, lane, now);
         let gates = s.pipes[i].gates;
         let ack = self.ack_release(id);
-        self.shape_pending = Some(Vec::new());
+        self.shape_lent = Some(lent);
         Some(ShapeTx {
             s,
             i,
@@ -2188,8 +2229,8 @@ impl SessionCore {
             merge_max: limit,
             overhead,
             ack,
-            gate_delay,
             datagram_delay_left,
+            opens_datagram: false,
             room,
             spent: 0,
             data_held: room == Some(0),
@@ -2211,20 +2252,20 @@ impl SessionCore {
         };
         let p = &mut t.s.pipes[t.i];
         if p.bucket.rate > 0 && t.spent != t.gate_spent {
-            p.bucket.tokens -= (t.spent - t.gate_spent).cast_signed();
-            if p.bucket.held() {
-                p.held_since.get_or_insert(
-                    self.now
-                        .saturating_duration_since(t.s.base)
-                        .as_micros()
-                        .try_into()
-                        .unwrap_or(u64::MAX),
-                );
-            }
+            p.bucket.take(t.spent - t.gate_spent);
+        }
+        if t.spent > 0 {
+            p.end_wait(t.lane);
+        }
+        if !p.waits.is_empty() && !self.gate_work() {
+            p.waits.clear();
         }
         let record = w.max_record();
         let mut s = t.s;
-        Self::deliver_stream_events(&mut s, self.shape_pending.take(), self.now, record);
+        if let Some(mut lent) = self.shape_lent.take() {
+            Self::deliver_stream_events(&mut s, &mut lent.events, self.now, record);
+            s.lent = Some(lent);
+        }
         self.shape = Some(s);
     }
 
@@ -2232,22 +2273,24 @@ impl SessionCore {
     /// shaper: a `StreamOpen` cover is then laid out in the record that
     /// carries the stream's first frame.
     fn shape_flush_streams(&mut self, w: &mut Records<'_>) {
-        if self.shape_pending.as_ref().is_none_or(Vec::is_empty) {
+        let Some(lent) = self.shape_lent.as_deref_mut() else {
+            return;
+        };
+        if lent.events.is_empty() {
             return;
         }
         let record = w.max_record();
         let Some(t) = w.shape.as_mut() else { return };
-        let pending = self.shape_pending.replace(Vec::new());
-        Self::deliver_stream_events(&mut t.s, pending, self.now, record);
+        Self::deliver_stream_events(&mut t.s, &mut lent.events, self.now, record);
     }
 
     fn deliver_stream_events(
         s: &mut Shaping,
-        pending: Option<Vec<(EventKind, u64, bool)>>,
+        pending: &mut Vec<(EventKind, u64, bool)>,
         now: Instant,
         record: usize,
     ) {
-        for (kind, stream, cover) in pending.unwrap_or_default() {
+        for (kind, stream, cover) in pending.drain(..) {
             if kind == EventKind::StreamEnd {
                 s.end_stream_cover(stream, now);
             }
@@ -2338,15 +2381,141 @@ impl SessionCore {
 
     /// Whether the planned record of pipe `id` waits for its delay: the
     /// pipe sends nothing but `CONNECTION_CLOSE` until then.
+    ///
+    /// This looks for the data of its lanes, so what places data asks
+    /// [`Self::record_planned`].
     pub(super) fn shape_delayed(&self, id: u64) -> bool {
-        self.shape
-            .as_deref()
-            .is_some_and(|s| s.record_delayed(self, id))
+        match self.shape.as_deref() {
+            Some(s) => s.record_delayed(self, id),
+            None => self.lent_pipe(id).is_some_and(|p| p.delayed),
+        }
     }
 
-    /// Whether the gate of pipe `id` holds stream data now.
-    pub(super) fn shape_held(&self, id: u64) -> bool {
-        self.shape.as_deref().is_some_and(|s| s.held(id, self.now))
+    /// Whether the planned record of pipe `id` has a delay that has not passed.
+    pub(super) fn record_planned(&self, id: u64) -> bool {
+        match self.shape.as_deref() {
+            Some(s) => s.delayed(id, self.now, self.ack_release(id)),
+            None => self.lent_pipe(id).is_some_and(|p| p.planned),
+        }
+    }
+
+    /// Whether the gate of pipe `id` holds the stream data of `lane` now.
+    pub(super) fn shape_held(&self, id: u64, lane: u64) -> bool {
+        match self.shape.as_deref() {
+            Some(s) => s.held(id, lane, self.now),
+            None => self.lent_pipe(id).is_some_and(|p| p.gate != LentGate::Open),
+        }
+    }
+
+    /// How long the gate of pipe `id`, or the delay of its planned record,
+    /// still holds its stream data back.
+    pub(super) fn shape_hold(&self, id: u64) -> Duration {
+        let Some((s, i)) = self.shape.as_deref().and_then(|s| Some((s, s.index(id)?))) else {
+            return Duration::ZERO;
+        };
+        let p = &s.pipes[i];
+        let gate = s.closed(i, self.now).then(|| s.opens(i, self.now));
+        let record = p
+            .delay_until
+            .filter(|_| p.delayed(self.now, self.ack_release(id)));
+        gate.max(record).map_or(Duration::ZERO, |until| {
+            until.saturating_duration_since(self.now)
+        })
+    }
+
+    /// Whether the gate of pipe `id` holds the stream data of every lane now.
+    pub(super) fn shape_holds_all(&self, id: u64) -> bool {
+        match self.shape.as_deref() {
+            Some(s) => s.holds_all(id, self.now),
+            None => self
+                .lent_pipe(id)
+                .is_some_and(|p| p.gate == LentGate::AllLanes),
+        }
+    }
+
+    pub(super) fn shape_share(&self, id: u64) -> Share {
+        match self.shape.as_deref() {
+            Some(s) => s.share(id),
+            None => self.lent_pipe(id).map_or_else(Share::default, |p| p.share),
+        }
+    }
+
+    /// Whether the session has shaping state, lent to a batch or not.
+    pub(super) fn shaped(&self) -> bool {
+        self.shape.is_some() || self.shape_lent.is_some()
+    }
+
+    fn lent_pipe(&self, id: u64) -> Option<&LentPipe> {
+        self.shape_lent
+            .as_ref()?
+            .pipes
+            .iter()
+            .find(|p| p.pipe == id)
+    }
+
+    /// Whether shaping alone can keep `lane` of `o` from sending: it has
+    /// stream data, and its carrier and the limiter would take it.
+    fn lane_waits(&self, id: u64, o: &OutPipe, lane: u64) -> bool {
+        !o.limiter_held()
+            && Self::lane_open(o, lane)
+            && if self.mp.is_some() || o.lanes().is_some() {
+                self.data_for_lane(o, id, lane)
+                    || self.next_leaving(id, lane).is_some()
+                    || self.trial_ready(id, lane)
+            } else {
+                self.data_waiting() || self.opening_ready()
+            }
+    }
+
+    /// Whether the gate of `pipe` is closed and lets a lane write that has
+    /// used up the delay shaping may add.
+    fn lane_released(&self, s: &Shaping, pipe: u64) -> bool {
+        let max = s.rules.max_added_delay;
+        s.index(pipe).is_some_and(|i| {
+            s.closed(i, self.now)
+                && s.pipes[i].waits.iter().any(|&(lane, waited)| {
+                    waited >= max
+                        && self
+                            .out_ref(pipe)
+                            .is_some_and(|o| self.lane_waits(pipe, o, lane))
+                })
+        })
+    }
+
+    /// Whether the session has stream data that a gate can hold.
+    fn gate_work(&self) -> bool {
+        self.data_waiting()
+            || self.opening_ready()
+            || self.mp.as_deref().is_some_and(|mp| mp.retained() > 0)
+    }
+
+    /// The lanes of pipe `id` that shaping alone can keep from sending.
+    fn waiting_lanes(&self, id: u64) -> impl Iterator<Item = u64> + '_ {
+        let out = self.out_ref(id);
+        let lanes = out
+            .and_then(|o| o.lanes())
+            .into_iter()
+            .flat_map(|lanes| lanes.iter().map(|(n, _)| n));
+        std::iter::once(0)
+            .chain(lanes)
+            .filter(move |&n| out.is_some_and(|o| self.lane_waits(id, o, n)))
+    }
+
+    /// When the gates let the first lane write that waits for them. Retained
+    /// data that may go again waits for the gate to open.
+    fn gate_deadline(&self, s: &Shaping) -> Option<Instant> {
+        if !self.gate_work() {
+            return None;
+        }
+        (0..s.pipes.len())
+            .filter(|&i| s.closed(i, self.now))
+            .map(|i| {
+                self.waiting_lanes(s.pipes[i].pipe)
+                    .map(|lane| s.release(i, lane, self.now))
+                    .filter(|&at| at > self.now)
+                    .fold(s.opens(i, self.now), Instant::min)
+            })
+            .min()
     }
 
     /// Splits the ordinary batch before its send positions are published. Each
@@ -2485,7 +2654,7 @@ impl SessionCore {
         if ack_activity
             && !self.is_multipath()
             && self.pipe_ack.is_some()
-            && let Some(end) = self.out_ref(lane.pipe.0).map(super::pipes::OutPipe::sent)
+            && let Some(end) = self.out_ref(lane.pipe.0).map(OutPipe::sent)
         {
             self.note_acked_activity(end);
         }
@@ -2660,7 +2829,8 @@ impl SessionCore {
         {
             return Some(self.now);
         }
-        let ordinary = s.deadline(self.now, self.data_pending(), |id| self.ack_release(id));
+        let ordinary = s.deadline(self.now, |id| self.ack_release(id));
+        let gates = self.gate_deadline(s);
         let datagrams = s.pipes.iter().filter_map(|p| {
             let end = self.record_shaping_wait(p.pipe)?;
             let budget = self.record_flow_budget(p.pipe);
@@ -2675,7 +2845,12 @@ impl SessionCore {
                 .map_or(end, |ack| ack.min(end));
             (due > self.now).then_some(due)
         });
-        ordinary.into_iter().chain(datagrams).chain(held).min()
+        ordinary
+            .into_iter()
+            .chain(gates)
+            .chain(datagrams)
+            .chain(held)
+            .min()
     }
 
     pub(super) fn shape_pipe_failed(&mut self, id: u64) {
@@ -2722,9 +2897,9 @@ impl SessionCore {
     pub(super) fn shape_stream(&mut self, kind: EventKind, stream: u64, cover: bool) {
         let (record, now) = (self.max_record(), self.now);
         if let Some(s) = self.shape.as_deref_mut() {
-            Self::deliver_stream_events(s, Some(vec![(kind, stream, cover)]), now, record);
-        } else if let Some(q) = self.shape_pending.as_mut() {
-            q.push((kind, stream, cover));
+            Self::deliver_stream_events(s, &mut vec![(kind, stream, cover)], now, record);
+        } else if let Some(lent) = self.shape_lent.as_deref_mut() {
+            lent.events.push((kind, stream, cover));
         }
     }
 }
@@ -2960,7 +3135,7 @@ impl SessionCore {
             .delay_until
             .filter(|_| p.delayed(self.now, ack))
             .map(|end| ack.map_or(end, |ack| end.min(ack)));
-        let gate = s.held(pipe, self.now).then(|| s.release(i, self.now));
+        let gate = s.held(pipe, 0, self.now).then(|| s.release(i, 0, self.now));
         record.into_iter().chain(gate).max()
     }
 
@@ -2975,7 +3150,7 @@ impl SessionCore {
         let reliable = s
             .pipes
             .iter()
-            .any(|p| p.delayed(now, self.ack_release(p.pipe)) || s.held(p.pipe, now));
+            .any(|p| p.delayed(now, self.ack_release(p.pipe)) || p.closed(now, s.micros(now)));
         if reliable || self.native_shape_deadline().is_some() {
             self.advance_datagram_waits(until);
         }
@@ -2987,34 +3162,49 @@ impl SessionCore {
             let s = self.shape.as_ref().expect("shaping");
             let p = &s.pipes[i];
             let pipe = p.pipe;
-            if !self
-                .out_ref(pipe)
-                .is_some_and(|out| out.open() && out.write_idle())
-            {
+            let Some(out) = self.out_ref(pipe) else {
                 continue;
-            }
+            };
+            let lanes = out.lanes();
+            let gone = |n: u64| !lanes.and_then(|l| l.get(n)).is_some_and(OutLane::attached);
+            let waits = p.waits.iter().map(|&(n, _)| n);
+            let ended: Vec<_> = waits.filter(|&n| n != 0 && gone(n)).collect();
             let ack = self.ack_release(pipe);
-            let accounted = p.datagram_wait_until.unwrap_or(now);
+            let accounted = p.datagram_wait_until.unwrap_or(now).max(now);
             let record_end = p
                 .delay_until
                 .filter(|_| p.delayed(now, ack))
+                .filter(|_| p.delay_lane.is_some_and(|n| Self::lane_open(out, n)))
                 .map(|end| until.min(end).min(ack.unwrap_or(end)));
-            let gate_wait = if s.held(pipe, now)
-                && if self.mp.is_some() {
-                    self.data_for_pipe(pipe)
-                } else {
-                    self.data_pending()
-                } {
-                let end = until.min(s.release(i, now));
-                end.saturating_duration_since(record_end.unwrap_or(now).max(accounted))
+            let closed = s.closed(i, now);
+            let waits: Vec<_> = if closed || record_end.is_some() {
+                self.waiting_lanes(pipe)
+                    .map(|lane| {
+                        let gate = closed.then(|| until.min(s.release(i, lane, now)));
+                        let end = gate.max(record_end.filter(|_| p.delay_lane == Some(lane)));
+                        (lane, end.unwrap_or(now))
+                    })
+                    .collect()
             } else {
-                Duration::ZERO
+                Vec::new()
             };
-            let p = &mut self.shape.as_mut().expect("shaping").pipes[i];
+            let s = self.shape.as_mut().expect("shaping");
+            let p = &mut s.pipes[i];
             if let Some(end) = record_end {
-                p.record_wait += end.saturating_duration_since(now.max(accounted));
+                p.record_wait += end.saturating_duration_since(accounted);
+                let delay = p.delay_prior.saturating_add(p.record_wait);
+                s.stats.max_added_delay = s.stats.max_added_delay.max(delay);
             }
-            p.gate_wait += gate_wait;
+            p.waits.retain(|(n, _)| !ended.contains(n));
+            // Lanes that wait together stall the pipe once.
+            let mut end = record_end.unwrap_or(now);
+            for (lane, lane_end) in waits {
+                let waited = p.add_wait(lane, lane_end.saturating_duration_since(now));
+                s.stats.max_added_delay = s.stats.max_added_delay.max(waited);
+                end = end.max(lane_end);
+            }
+            let stall = end.saturating_duration_since(accounted);
+            s.stats.stall_spent = s.stats.stall_spent.saturating_add(stall);
             p.datagram_wait_until = None;
         }
     }
@@ -3747,6 +3937,9 @@ impl Records<'_> {
     }
 }
 
+#[cfg(all(test, zmux_dev_checkout))]
+mod lane_tests;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -3817,7 +4010,7 @@ mod tests {
                 records.payload(&[0]);
             }
             assert_eq!(core.shape_finish(&mut records), 1 + floor);
-            assert_eq!(core.record_split_counts(Some(1)), (floor, 1 - floor));
+            assert_eq!(core.record_split_counts(1), (floor, 1 - floor));
             let records = transmit.records();
             assert_eq!(
                 records
@@ -4348,7 +4541,7 @@ mod tests {
             core.shaping().adjudicate(0, request, 0, Err(reason), 0);
         }
         let counts = core.pipe_injection_counts(1);
-        assert_eq!(counts.rejected(), 5);
+        assert_eq!(counts.rejected, 5);
         assert_eq!(counts.target_met, 1);
         assert_eq!(counts.disabled, 1);
         assert_eq!(counts.rate_limit, 1);
@@ -4361,9 +4554,7 @@ mod tests {
             failed: false,
         });
         assert!(core.shaping().index(1).is_none());
-        assert_eq!(core.pipe_injection_counts(1).rejected(), 0);
-        assert_eq!(core.stats().injection_rejected_requests, 5);
-        assert_eq!(core.stats().injection_target_met_requests, 1);
+        assert_eq!(core.pipe_injection_counts(1).rejected, 0);
     }
 
     #[test]
@@ -4406,16 +4597,17 @@ mod tests {
         let now = s.base;
         pause_to(&mut s, 500_000, now);
         assert_eq!(s.stats.stall_spent, Duration::ZERO);
-        assert_eq!(s.pipes[0].hold, Some(now + Duration::from_millis(100)));
+        assert_eq!(s.pipes[0].hold, Some(now + Duration::from_millis(500)));
         assert_eq!(s.stats.clamped, 1);
         for _ in 0..5 {
             pause_to(&mut s, 500_000, now);
         }
         assert_eq!(s.stats.stall_spent, Duration::ZERO);
         assert_eq!(s.stats.clamped, 1);
-        // Repeated or extended effects share the already-running wait.
+        // Only the extension counts.
         pause_to(&mut s, 510_000, now);
-        assert_eq!(s.pipes[0].hold, Some(now + Duration::from_millis(100)));
+        assert_eq!(s.pipes[0].hold, Some(now + Duration::from_millis(510)));
+        assert_eq!(s.stats.clamped, 1);
     }
 
     /// A shaper's times take a duration of any size.

@@ -60,10 +60,9 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
         let active = client
             .pipe(bootstrap)
             .unwrap()
-            .stats()
+            .accounting()
             .unwrap()
-            .accounting
-            .unwrap();
+            .snapshot();
         let mut send_source = source("client-send");
         let mut receive_source = source("client-receive");
         send_source.connection = active.send[0].source.connection.clone();
@@ -74,7 +73,7 @@ async fn the_bootstrap_ticket_outlives_the_session_and_matches_the_peer_records(
         assert_eq!(active.send[0].source, send_source);
         assert_eq!(active.receive[0].source, receive_source);
         assert!(active.send[0].records > 0 && active.receive[0].records > 0);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         server.closed().await;
         drop((client, server));
 

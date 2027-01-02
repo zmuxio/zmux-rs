@@ -456,7 +456,7 @@ impl HealthObserver {
 mod tests {
     use super::*;
     use crate::CandidateOutcome::{Failed, TimedOut, Usable};
-    use crate::proto::session::PrioritySource;
+    use crate::proto::session::SettingSource;
 
     fn added(pipe: u64) -> SessionEvent {
         SessionEvent::PipeAdded {
@@ -506,12 +506,8 @@ mod tests {
         SessionEvent::JoinAuthFailed { reason, count: 1 }
     }
 
-    fn quality(pipe: u64, ms: u64) -> SessionEvent {
-        SessionEvent::PipeQualityChanged {
-            pipe: PipeId(pipe),
-            smoothed_rtt: Some(std::time::Duration::from_millis(ms)),
-            delivery_rate: None,
-        }
+    fn quality(pipe: u64) -> SessionEvent {
+        SessionEvent::PipeQualityChanged { pipe: PipeId(pipe) }
     }
 
     fn tier(priority: u64, saturated: bool) -> SessionEvent {
@@ -558,15 +554,12 @@ mod tests {
                 SessionEvent::SessionResumed
             ]
         );
-        q.push(quality(2, 10));
+        q.push(quality(2));
         q.push(tier(1, true));
-        q.push(quality(4, 10));
-        q.push(quality(2, 30));
+        q.push(quality(4));
+        q.push(quality(2));
         q.push(tier(1, false));
-        assert_eq!(
-            drain(&mut q),
-            [quality(4, 10), quality(2, 30), tier(1, false)]
-        );
+        assert_eq!(drain(&mut q), [quality(4), quality(2), tier(1, false)]);
     }
 
     /// The event key table, kind by kind.
@@ -599,7 +592,7 @@ mod tests {
             send_priority: 1,
             standby,
             weight: 1,
-            source: PrioritySource::Local,
+            source: SettingSource::Local,
         };
         q.push(prio(2, false));
         q.push(prio(2, true));
@@ -743,17 +736,17 @@ mod tests {
     #[test]
     fn a_pipes_keys_leave_with_it() {
         let mut q = EventQueue::new();
-        q.push(quality(2, 10));
+        q.push(quality(2));
         q.push(SessionEvent::CapacityBelow { rate: 1 });
-        q.push(quality(4, 10));
-        q.push(quality(2, 30));
+        q.push(quality(4));
+        q.push(quality(2));
         q.push(SessionEvent::CapacityRestored { rate: 9 });
         q.retire(4, false);
         assert_eq!(
             drain(&mut q),
             [
                 SessionEvent::CapacityBelow { rate: 1 },
-                quality(2, 30),
+                quality(2),
                 SessionEvent::CapacityRestored { rate: 9 },
                 retired(1, 0, 1, &[4]),
             ]

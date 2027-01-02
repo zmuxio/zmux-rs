@@ -51,7 +51,7 @@ async fn connect_and_serve() {
     assert_kind([&client, &server], zmux::CarrierKind::WebTransport);
     transfer(&client, &server, 2, 256 << 10).await;
     transfer(&server, &client, 2, 256 << 10).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closing())
         .await
         .expect("closed");
@@ -95,15 +95,12 @@ async fn lanes_without_a_listener() {
     let ss = accept.await.unwrap();
     drop((client, server));
     transfer(&cs, &ss, 8, 1 << 20).await;
+    assert!(cs.pipes()[0].lanes().send.len() > 1, "no lane was opened");
     assert!(
-        cs.observation().pipe_stats()[0].lanes_out > 1,
-        "no lane was opened"
-    );
-    assert!(
-        ss.observation().pipe_stats()[0].lanes_in > 1,
+        ss.pipes()[0].lanes().receive.len() > 1,
         "no lane was accepted"
     );
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// The exporter gives the connection's value while it lives, the same at
@@ -143,7 +140,7 @@ async fn the_exporter_does_not_keep_the_connection() {
             .export_keying_material("app", b"", 16)
             .unwrap()
     );
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     for s in [&client, &server] {
         resource_wait::wait_for_resources(
             "the exporter kept the connection",
@@ -182,15 +179,12 @@ async fn lanes_through_a_listener() {
     let ss = listener.accept().await.unwrap();
     assert_eq!(cs.info().multipath, zmux::Multipath::InUse);
     transfer(&cs, &ss, 8, 1 << 20).await;
+    assert!(cs.pipes()[0].lanes().send.len() > 1, "no lane was opened");
     assert!(
-        cs.observation().pipe_stats()[0].lanes_out > 1,
-        "no lane was opened"
-    );
-    assert!(
-        ss.observation().pipe_stats()[0].lanes_in > 1,
+        ss.pipes()[0].lanes().receive.len() > 1,
         "no lane was accepted"
     );
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A Bound join on a further stream of the WebTransport session: the carrier declares the
@@ -232,7 +226,7 @@ async fn a_bound_join_on_a_further_stream() {
         .expect("joined in time")
         .unwrap();
     transfer(&ss, &cs, 4, 256 << 10).await;
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A WebTransport session that ends under the zmux session is a failure of
@@ -326,7 +320,7 @@ async fn an_admission_decides_on_the_session_request() {
     assert!(wt.client.connect(other).await.is_err());
     let a = listener.stats().admission;
     assert_eq!((a.accepted, a.fallback, a.stalled), (1, 0, 1));
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -404,7 +398,7 @@ async fn deferred_first_stream(explicit_takeover: bool) {
         .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 2, 64 << 10).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
 
         let session = wt.client.connect(wt.url.clone()).await.unwrap();
         let (mut send, mut recv) = session.open_bi().await.unwrap();
@@ -525,7 +519,7 @@ async fn a_bound_token_in_the_session_request() {
             .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 1, 64 << 10).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     };
     tokio::time::timeout(limit, body).await.unwrap();
     listener.close();
@@ -561,7 +555,7 @@ async fn dial_presents_an_encrypted_bearer_ticket() {
             .unwrap();
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 1, 1 << 10).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     })
@@ -651,16 +645,18 @@ async fn datagrams_ride_webtransport_datagrams() {
                 .unwrap();
             assert_eq!(client.receive_datagram().await.unwrap()[..], [i; 30]);
         }
-        let (c, s) = (client.stats(), server.stats());
-        assert_eq!(
-            (c.datagrams_sent_channel, s.datagrams_sent_channel),
-            (20, 20)
-        );
-        assert_eq!(
-            (c.datagrams_received_channel, s.datagrams_received_channel),
-            (20, 20)
-        );
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let large = bytes::Bytes::from(vec![42; 4096]);
+        for (tx, rx) in [(&client, &server), (&server, &client)] {
+            tx.try_send_datagram(large.clone(), zmux::DatagramSendOptions::default())
+                .unwrap();
+            assert_eq!(rx.receive_datagram().await.unwrap(), large);
+            assert_eq!(tx.stats().datagrams.dropped_sending, 0);
+        }
+        for session in [&client, &server] {
+            let details = session.diagnostics().datagrams;
+            assert_eq!((details.sent_natively, details.received_natively), (20, 20));
+        }
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         let _ = server.closing().await;
         listener.close();
         serving.await.unwrap();
@@ -679,7 +675,7 @@ fn admitted(admission: Option<zmux::Admission>) -> ListenerConfig {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }
 
@@ -910,9 +906,9 @@ async fn detached_takeover_retains_the_native_datagram_channel() {
             client.receive_datagram().await.unwrap().as_ref(),
             b"to client"
         );
-        assert_eq!(client.stats().datagrams_received_channel, 1);
-        assert_eq!(server.stats().datagrams_received_channel, 1);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        assert_eq!(client.diagnostics().datagrams.received_natively, 1);
+        assert_eq!(server.diagnostics().datagrams.received_natively, 1);
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -971,7 +967,7 @@ async fn selection_sees_the_server_name() {
                 Some(Arc::from("localhost"))
             ))
         );
-        session.close(zmux::VarInt::ZERO, b"").await;
+        let _ = session.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
         serving.await.unwrap();
     }
@@ -1037,7 +1033,7 @@ async fn the_server_name_is_the_url_host_unless_set() {
                 .await
                 .unwrap();
             listener.accept().await.unwrap();
-            session.close(zmux::VarInt::ZERO, b"").await;
+            let _ = session.close(zmux::VarInt::ZERO, b"").await;
         }
         // An IP address is verified but never sent as a server name.
         let sent = Some(certificate).filter(|c| *c != "::1").map(Arc::from);
@@ -1103,6 +1099,6 @@ async fn leased_request_credentials() {
         );
         let (client, peer) = (client.unwrap(), peer.unwrap());
         transfer(&client, &peer, 1, 1024).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     }
 }

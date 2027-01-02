@@ -30,6 +30,8 @@ proxies and load balancers that forward HTTP/3 requests.
   `zmux::CarrierCredential`, such as a `zmux::PrefixAuth` token, first on every
   request body, its pipes' and its lanes', given the QUIC connection's
   exporter for bound tokens.
+- `Options::headers` adds fields to every request the client sends, such as
+  those a gateway on the path asks for.
 - `dial(&endpoint, addr, uri, &options)` opens a pipe on a new connection
   for `Session::start`. `candidate(endpoint, addr, uri, &options)` is a
   `zmux::control::Candidate` for carrier modes. Both verify the server for
@@ -38,8 +40,8 @@ proxies and load balancers that forward HTTP/3 requests.
 The carriers wire the TLS 1.3 exporter of the QUIC connection (for
 `config.multipath.pipe_auth` with `exporter: true` and Bound joins, declared secure with a Binding of the
 connection, not the request; behind a front end that
-terminates TLS, use a PSK), a connection receive window sized for the lanes
-and charged to the memory budget, and failure signalling: a sent body dropped
+terminates TLS, use a PSK), a connection receive window that grows while it
+holds the peer back and is charged to the memory budget, and failure signalling: a sent body dropped
 without its end is reset with `ZMUX_CARRIER_FAILED`; dropping a received
 body cancels it with the transport's STOP_SENDING(0). A request or
 connection that fails under a pipe is a failure of the pipe. At most one
@@ -51,7 +53,7 @@ connection's configured receive window with `LaneWindows::with_established_recei
 ```rust,no_run
 # async fn example(endpoint: quinn::Endpoint) -> Result<(), Box<dyn std::error::Error>> {
 let uri: http::Uri = "https://example.com/zmux".parse()?;
-let addr = "192.0.2.1:443".parse()?;
+let addr = "192.0.2.1:443";
 let options = zmux_h3::Options::default();
 let pipe = zmux_h3::dial(&endpoint, addr, uri, &options).await?;
 let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;

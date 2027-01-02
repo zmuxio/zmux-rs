@@ -127,7 +127,7 @@ async fn echoed_with(
     config: Config,
     first: Link,
     joined: Link,
-) -> (usize, zmux::SessionStats, u64) {
+) -> (usize, zmux::SessionDiagnostics, u64) {
     let config = || config.clone();
     let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
     let serve = |p: PipeIo| {
@@ -177,14 +177,14 @@ async fn echoed_with(
     }
     writer.abort();
     echo.abort();
-    let stats = client.stats();
+    let stats = client.diagnostics();
     let slow_sent = client
-        .observation()
-        .pipe_stats()
+        .snapshot()
+        .pipes
         .iter()
         .find(|p| p.pipe.get() == 0)
-        .map_or(0, |p| p.bytes_sent);
-    client.close(zmux::VarInt::ZERO, b"").await;
+        .map_or(0, |p| p.send.as_ref().unwrap().bytes_sent);
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     (got, stats, slow_sent)
 }
 

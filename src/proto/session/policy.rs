@@ -59,20 +59,22 @@ impl PartialEq for Scheduler {
 /// policy outside every lock and gives the answers back
 /// ([`SessionCore::answer_pick`](super::SessionCore::answer_pick)), which are applied if the view's
 /// generation is still current; otherwise, and for an invalid answer or a panic, the chunk
-/// takes the `affinity` choice and the miss is counted. The policy must not
-/// block: the drivers call it on the
-/// thread or task that drives the session, where a blocking zmux call fails
-/// at once.
+/// takes the `affinity` choice and the miss is counted.
+///
+/// The session driver calls [`Pick::pick`] synchronously. Blocking in this
+/// callback stalls the session. A blocking zmux call made from the driver
+/// thread or task fails immediately.
 ///
 /// A pipe answer is sticky: the direction keeps using the pipe for its
 /// chunks until the answer's bytes are used (0: until it is invalidated, by
 /// a change of the pipe set, a pipe's state or eligibility, or a pipe's
-/// ability to carry data). A [`PickAnswer::Wait`] holds only until the
+/// ability to carry data). A positive grant smaller than the remaining
+/// stream preamble is invalid. A [`PickAnswer::Wait`] holds only until the
 /// core's next input; the direction is then asked again.
 ///
 /// The built-in policies choose only among the eligible pipes of tier
 /// gating; a custom policy sees every pipe that
-/// may carry new data, with the gate's view in [`PipeSnapshot::eligible`],
+/// may carry new data, with the gate's view in [`PipeSnapshot::accepts_new_data`],
 /// and may override the gate.
 ///
 /// # Example
@@ -91,9 +93,11 @@ impl PartialEq for Scheduler {
 ///         let usable = || pipes.iter().enumerate().filter(|(_, p)| p.writable);
 ///         for (frame, answer) in reqs.iter().zip(out) {
 ///             let choice = if frame.urgency <= 2 {
-///                 usable().min_by_key(|(_, p)| p.srtt)
+///                 usable().min_by_key(|(_, p)| p.rtt)
 ///             } else {
-///                 usable().filter(|(_, p)| p.eligible).min_by_key(|(_, p)| p.unsent)
+///                 usable()
+///                     .filter(|(_, p)| p.accepts_new_data)
+///                     .min_by_key(|(_, p)| p.bytes_ahead)
 ///             };
 ///             if let Some((index, _)) = choice {
 ///                 *answer = PickAnswer::Pipe { index, bytes: 256 * 1024 };
@@ -190,8 +194,8 @@ pub(crate) enum Picked {
     },
     /// Until the next input.
     Wait { generation: u64, epoch: u64 },
-    /// The `affinity` choice for one chunk (a miss).
-    Affinity,
+    /// Bytes left of the one chunk assigned by affinity after a miss.
+    Affinity { left: u64 },
 }
 
 /// A stream direction waiting for a custom decision.
@@ -211,63 +215,47 @@ pub struct FrameInfo {
     pub eligible_tier: Option<u64>,
 }
 
-/// A read-only view of an outbound pipe for a custom policy.
+/// A pipe as a custom scheduler sees it. Names and meanings are those of
+/// [`PipeStats`](super::PipeStats). A new pipe has no measurements yet: a scheduler that never
+/// picks such a pipe never learns what it can do.
+#[derive(Debug, Clone, Copy, PartialEq)]
+#[non_exhaustive]
 #[allow(
     clippy::struct_excessive_bools,
-    reason = "independent facts about the pipe a policy reads"
+    reason = "each reports an independent condition"
 )]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[non_exhaustive]
 pub struct PipeSnapshot {
     /// The pipe.
     pub pipe: PipeId,
-    /// Its state.
+    /// [`PipeSend::state`](super::PipeSend::state).
     pub state: OutboundState,
-    /// Smoothed RTT.
-    pub srtt: Option<Duration>,
-    /// RTT variation.
-    pub rttvar: Option<Duration>,
-    /// Delivery rate in bytes per second.
-    pub rate: u64,
-    /// `Q_p`: bytes committed to the pipe and not yet transmitted, those of
-    /// the write calls in progress plus the carrier's unsent count where
-    /// the adapter reports one.
-    pub unsent: u64,
-    /// Unacknowledged bytes.
-    pub in_flight: u64,
-    /// The carrier takes bytes now.
-    pub writable: bool,
-    /// The effective priority (lower preferred) and standby flag.
+    /// [`PipeRtt::smoothed`](super::PipeRtt::smoothed).
+    pub rtt: Option<Duration>,
+    /// [`PipeRtt::variation`](super::PipeRtt::variation).
+    pub rtt_variation: Option<Duration>,
+    /// [`PipeSend::capacity`](super::PipeSend::capacity).
+    pub capacity: Option<u64>,
+    /// [`PipeSend::bytes_in_flight`](super::PipeSend::bytes_in_flight).
+    pub bytes_in_flight: u64,
+    /// What already waits on this pipe in front of newly placed data: bytes
+    /// being written and bytes queued in the carrier.
+    pub bytes_ahead: u64,
+    /// Lower is preferred.
     pub priority: u64,
-    /// Standby: used only on failover.
-    pub standby: bool,
-    /// The pipe's tier is saturated.
-    pub saturated: bool,
-    /// In probation.
-    pub probation: bool,
-    /// Eligible under tier gating: the built-in policies choose only
-    /// among these.
-    pub eligible: bool,
-    /// The weight.
+    /// Share among pipes of equal `priority`.
     pub weight: u64,
-    /// The pipe's shaper, when one is active: the weight it set, if any.
-    #[allow(
-        clippy::option_option,
-        reason = "no shaper and a shaper without a weight differ"
-    )]
-    pub(crate) shaping: Option<Option<u32>>,
-}
-
-impl PipeSnapshot {
+    /// The built-in schedulers choose only among pipes where this is true.
+    pub accepts_new_data: bool,
+    /// The carrier takes bytes at this moment.
+    pub writable: bool,
+    /// The pipe is kept in reserve.
+    pub standby: bool,
+    /// The pipe must prove itself before it is used normally.
+    pub on_probation: bool,
+    /// All pipes of this priority are full.
+    pub tier_saturated: bool,
     /// A shaper is active on the pipe.
-    #[must_use]
-    pub fn shaping_active(&self) -> bool {
-        self.shaping.is_some()
-    }
-
-    /// The weight the pipe's shaper set; `None`: none.
-    #[must_use]
-    pub fn shaping_weight(&self) -> Option<u32> {
-        self.shaping.flatten()
-    }
+    pub shaping_active: bool,
+    /// The weight the shaper set.
+    pub shaping_weight: Option<u32>,
 }

@@ -659,7 +659,7 @@ async fn run_flows(loss: f64, lanes: bool, seed: u64, secs: f64) {
 
 /// Closes a run's sessions, then its endpoints.
 async fn end(cs: Session, ss: Session, quic: Quic) {
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     let _ = tokio::time::timeout(Duration::from_secs(2), ss.closing()).await;
     drop((cs, ss));
     quic.client.close(0u32.into(), b"");
@@ -687,17 +687,17 @@ async fn run_bulk(loss: f64, lanes: bool, seed: u64, secs: f64) {
                         st.path.sent_packets
                     );
                 }
-                for p in cs.observation().pipe_stats() {
+                for p in cs.snapshot().pipes {
                     eprintln!(
                         "TRACE t={:.1} pipe={} queued={:?} qdelay={:?} rate={:?} srtt={:?} inflight={:?} writable={}",
                         t0.elapsed().as_secs_f64(),
                         p.pipe.get(),
-                        p.queued_bytes,
-                        p.queue_delay,
-                        p.delivery_rate,
-                        p.smoothed_rtt,
-                        p.bytes_in_flight,
-                        p.writable
+                        p.send.as_ref().unwrap().bytes_queued.get(),
+                        p.send.as_ref().unwrap().queue_delay.get(),
+                        p.send.as_ref().unwrap().capacity.get(),
+                        p.rtt.smoothed.get(),
+                        p.send.as_ref().unwrap().bytes_in_flight.get(),
+                        p.send.as_ref().unwrap().writable
                     );
                 }
             }
@@ -781,7 +781,7 @@ async fn run_failover(loss: f64, seed: u64, secs: f64) {
         )
         .unwrap();
     let deadline = Instant::now() + Duration::from_secs(10);
-    while pipe.stats().and_then(|i| i.outbound) != Some(OutboundState::Active) {
+    while pipe.stats().send.map(|s| s.state) != Some(OutboundState::Active) {
         assert!(
             Instant::now() < deadline,
             "the carrier-bound QUIC join failed"
@@ -824,7 +824,7 @@ async fn run_failover(loss: f64, seed: u64, secs: f64) {
             .filter(|&&(s, _)| s < cut)
             .map(|&(_, l)| l * 1e3)
             .collect();
-        let quic_state = pipe.stats().and_then(|i| i.outbound);
+        let quic_state = pipe.stats().send.map(|s| s.state);
         println!(
             "RESULT scen=failover loss_pct={} seed={seed} goodput_before_mbit={:.1} goodput_after_mbit={:.1} urgent_p99_before_ms={:.1} urgent_p99_after_ms={:.1} urgent_max_gap_ms={:.0} urgent_n={} quic_pipe={quic_state:?}",
             loss * 100.0,

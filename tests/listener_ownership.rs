@@ -1,6 +1,6 @@
 //! `Listener::handle_pipe` owns the carrier from the call: every failure
 //! releases it inside the library, and closing the listener does not touch
-//! sessions already handed over (nps lock 7). Paused clock, no wall time.
+//! sessions already handed over. Paused clock, no wall time.
 
 use std::io;
 use std::pin::Pin;
@@ -11,8 +11,8 @@ use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, DuplexStream, ReadBuf};
 use zmux::{
-    Admission, AdmissionVerdict, Config, HandleError, Listener, ListenerConfig, PipeHint, PipeIo,
-    Session,
+    Admission, AdmissionVerdict, Config, HandleError, InboundTransform, Listener, ListenerConfig,
+    PipeHint, PipeIo, Session,
 };
 
 /// A carrier that counts its live instances.
@@ -99,9 +99,9 @@ async fn fails(config: ListenerConfig, sent: &[u8], closed: bool) -> HandleError
 #[tokio::test(start_paused = true)]
 async fn handle_pipe_releases_the_carrier_on_every_failure() {
     tokio::time::timeout(Duration::from_secs(60), async {
-        // Source quota: two carriers of the source wait for a first record.
+        // Every slot taken: two carriers wait for a first record.
         let mut config = ListenerConfig::default();
-        config.limits.max_pending_per_source = 2;
+        config.limits.max_pending = Some(2);
         let listener = Listener::new(Config::default(), config).unwrap();
         let held = Arc::new(AtomicUsize::new(0));
         let mut far_ends = Vec::new();
@@ -269,4 +269,101 @@ async fn handle_pipe_releases_an_unknown_suite_join() {
     })
     .await
     .unwrap();
+}
+
+/// A source holds every slot, its two carriers at one step of the setup: a
+/// carrier of another source ends the newer one there, refused, and the
+/// older one goes on.
+#[tokio::test(start_paused = true)]
+async fn another_source_displaces_a_carrier_at_any_step() {
+    #[derive(Debug, Clone, Copy, PartialEq)]
+    enum Step {
+        FirstRecord,
+        Transform,
+        Half,
+        Admission,
+    }
+    tokio::time::timeout(Duration::from_secs(60), async {
+        for step in [
+            Step::FirstRecord,
+            Step::Transform,
+            Step::Half,
+            Step::Admission,
+        ] {
+            let mut config = ListenerConfig::default();
+            config.limits.max_pending = Some(2);
+            if step == Step::Transform {
+                config.inbound_transform =
+                    Some(InboundTransform::new(|pipe, _: &PipeHint| async move {
+                        let _held = pipe;
+                        std::future::pending().await
+                    }));
+            }
+            if step == Step::Admission {
+                config.admission = Some(Admission::new(1, |_, _| AdmissionVerdict::Close));
+            }
+            let listener = Listener::new(Config::default(), config).unwrap();
+            let live = Arc::new(AtomicUsize::new(0));
+            let mut held = Vec::new();
+            for token in ["AQIDBAUGBwgJCgsMDQ4PEA", "AgIDBAUGBwgJCgsMDQ4PEA"] {
+                let (io, far) = tokio::io::duplex(64);
+                live.fetch_add(1, Ordering::SeqCst);
+                let io = Counted {
+                    io,
+                    live: live.clone(),
+                };
+                let (pipe, hint) = if step == Step::Half {
+                    (PipeIo::reader(io), hint().with_pair_header(token))
+                } else {
+                    (PipeIo::new(io), hint())
+                };
+                let setup = tokio::spawn(listener.clone().handle_pipe(pipe, hint));
+                tokio::task::yield_now().await;
+                held.push((setup, far));
+            }
+            let other = ([198, 51, 100, 1], 7000).into();
+            let entry = listener.adapter().enter(other, None);
+            assert!(entry.is_some(), "{step:?}");
+            let (newer, _far) = held.pop().unwrap();
+            assert_eq!(newer.await.unwrap(), Err(HandleError::Refused), "{step:?}");
+            // A sleep, so that the test's own timeout can pass.
+            while live.load(Ordering::SeqCst) != 1 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+            assert!(!held[0].0.is_finished(), "{step:?}");
+            // Each source holds one now: the oldest carrier gives way.
+            let (older, _far) = held.pop().unwrap();
+            let third = ([203, 0, 113, 1], 7000).into();
+            assert!(listener.adapter().enter(third, None).is_some());
+            assert_eq!(older.await.unwrap(), Err(HandleError::Refused), "{step:?}");
+            listener.close();
+            released(&live).await;
+        }
+    })
+    .await
+    .unwrap();
+}
+
+/// A host's own accept loop learns during its outer handshake that the
+/// carrier was displaced, and the entry is counted once, as refused.
+#[tokio::test]
+async fn a_displaced_entry_stops_its_outer_handshake() {
+    let mut config = ListenerConfig::default();
+    config.limits.max_pending = Some(2);
+    let listener = Listener::new(Config::default(), config).unwrap();
+    let enter = |host: u8| {
+        let source = ([192, 0, 2, host], 7000).into();
+        listener.adapter().enter(source, None)
+    };
+    let older = enter(1).unwrap();
+    let newer = enter(1).unwrap();
+    assert!(futures_poll_once(Box::pin(newer.stopped())).await.is_none());
+    let _other = enter(2).unwrap();
+    newer.stopped().await;
+    assert!(futures_poll_once(Box::pin(older.stopped())).await.is_none());
+    drop(newer);
+    assert_eq!(listener.stats().refused, 1);
+    assert_eq!(listener.stats().setup_failures, 0);
+    listener.close();
+    older.stopped().await;
 }

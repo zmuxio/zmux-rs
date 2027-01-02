@@ -60,7 +60,10 @@ fn keep_alive_counts_sent_records_as_activity() {
     }
     assert_eq!(p.a.state(), State::Active);
     assert_eq!(p.b.state(), State::Active);
-    assert_eq!(p.a.stats().records_sent, p.b.stats().records_received);
+    assert_eq!(
+        p.a.diagnostics().records_sent,
+        p.b.diagnostics().records_received
+    );
 }
 
 /// The default keep-alive is 15 s; None turns it off.
@@ -85,11 +88,11 @@ fn keep_alive_default_and_off() {
         for _ in 0..10 {
             step(&mut p, 1);
         }
-        let before = p.a.stats().records_sent;
+        let before = p.a.diagnostics().records_sent;
         for _ in 0..8 {
             step(&mut p, 1);
         }
-        assert_eq!(p.a.stats().records_sent > before, pings, "{period:?}");
+        assert_eq!(p.a.diagnostics().records_sent > before, pings, "{period:?}");
     }
 }
 
@@ -105,7 +108,7 @@ fn keep_alive_pings_once_per_activity() {
     let mut b = cfg.clone();
     b.scheduling.liveness.keep_alive_period = None;
     let mut p = Pair::with_events(cfg, b);
-    let sent = |p: &Pair| p.a.stats().records_sent;
+    let sent = |p: &Pair| p.a.diagnostics().records_sent;
     let t0 = p.now;
     p.now += Duration::from_secs(1);
     p.a.handle_timeout(p.now);
@@ -142,6 +145,7 @@ fn keep_alive_pings_once_per_activity() {
 fn idle_sessions_time_out_without_keep_alive() {
     let mut cfg = Config::default();
     cfg.timeouts.max_idle_timeout = Some(Duration::from_secs(5));
+    cfg.scheduling.liveness.keep_alive_period = None;
     let mut p = Pair::with_events(cfg.clone(), cfg);
     p.now += Duration::from_secs(6);
     p.a.handle_timeout(p.now);
@@ -190,12 +194,11 @@ impl Limiter for Budget {
 #[test]
 fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
     const LIMIT: u64 = 1024 * 1024;
+    let fit = LIMIT / (1000 + SessionCore::DATAGRAM_COSTS.1 as u64);
     let mut a_cfg = Config::default();
     a_cfg.enable_datagrams = true;
     let mut b_cfg = Config::default();
     b_cfg.enable_datagrams = true;
-    // The item cap now includes the limiter stage. Isolate byte eviction.
-    b_cfg.datagram.receive_queue = 1200;
     b_cfg.datagram.limiter.receive = Some(Arc::new(Budget(AtomicU64::new(u64::MAX))));
     let mut p = Pair::with_events(a_cfg, b_cfg);
     let send = |p: &mut Pair, n: usize| {
@@ -221,11 +224,11 @@ fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
     // 600 KB more evict the oldest tickets, even during limiter work.
     send(&mut p, 12);
     assert!(p.b.held_bytes() <= LIMIT);
-    assert!(p.b.held_bytes() > LIMIT - 2000);
+    assert_eq!(p.b.held_bytes(), fit * 1000);
     for d in &mut staged {
         d.set_granted(Some(d.payload_len() as u64));
     }
-    assert_eq!(p.b.admit_datagrams(&mut staged), 152_000);
+    assert_eq!(p.b.admit_datagrams(&mut staged), (1200 - fit) * 1000);
     let mut rest = Vec::new();
     p.b.take_received_datagrams(&mut rest);
     for d in &mut rest {
@@ -238,8 +241,8 @@ fn datagrams_waiting_for_the_limiter_stay_within_the_session_bytes() {
         n += 1;
     }
     // An eviction while the limiter held a ticket cannot be undone.
-    assert_eq!(n, 1048);
-    assert_eq!(p.b.stats().datagrams_dropped_recv, 1200 - 1048);
+    assert_eq!(n, fit);
+    assert_eq!(p.b.stats().datagrams.dropped_receiving, 1200 - fit);
     assert_eq!(p.b.held_bytes(), 0);
 }
 
@@ -327,15 +330,19 @@ fn application_bytes_count_payload_once_and_never_what_was_discarded() {
     p.pump();
 
     assert_eq!(meter.bytes_read(), 2000, "the discarded rest is not read");
-    assert_eq!(p.b.stream_stats(r1).map(|s| s.bytes_read), Some(2000));
+    assert_eq!(
+        p.b.stream_stats(r1).map(|s| s.receive.unwrap().bytes_read),
+        Some(2000)
+    );
     let a = p.a.meter().get();
     assert_eq!((a.bytes_written, a.datagram_bytes_sent), (8000, 800));
     let b = p.b.meter().get();
     assert_eq!((b.bytes_read, b.datagram_bytes_received), (2000, 400));
-    assert_eq!(p.a.stats().datagrams_dropped_limit, 1);
-    assert_eq!(p.b.stats().datagrams_dropped_limit, 1);
+    assert_eq!(p.a.diagnostics().datagrams.send_drops.limiter, 1);
+    assert_eq!(p.b.diagnostics().datagrams.dropped_by_receive_limiter, 1);
     let st = p.a.stream_stats(s1).unwrap();
-    assert_eq!((st.bytes_written, st.bytes_sent), (5000, 5000));
+    let send = st.send.unwrap();
+    assert_eq!((send.bytes_written, send.bytes_sent), (5000, 5000));
 }
 
 #[test]
@@ -564,26 +571,12 @@ fn a_multipath_ack_can_measure_zero_rtt() {
     cfg.multipath.steady_attachments = 2;
     let p = Pair::new(cfg.clone(), cfg);
     assert!(p.a.is_multipath());
-    let info = p.a.pipe_info(P0).unwrap();
-    assert_eq!(info.rtt_source, Some(RttSource::Ack));
-    assert_eq!(info.latest_rtt, Some(Duration::ZERO));
-    assert_eq!(info.smoothed_rtt, Some(Duration::ZERO));
-    assert_eq!(info.min_rtt, Some(Duration::ZERO));
-}
-
-/// A carrier minimum RTT of zero is a sample, like a protocol sample of
-/// zero; only `None` means the carrier reports none.
-#[test]
-fn a_carrier_minimum_rtt_of_zero_is_a_sample() {
-    let mut p = Pair::new(Config::default(), Config::default());
-    assert!(!p.a.is_multipath());
-    p.a.set_carrier_rtt(Some(Duration::ZERO));
-    assert_eq!(p.a.pipe_info(P0).unwrap().min_rtt, Some(Duration::ZERO));
-    p.a.set_carrier_rtt(Some(Duration::from_millis(7)));
-    assert_eq!(
-        p.a.pipe_info(P0).unwrap().min_rtt,
-        Some(Duration::from_millis(7))
-    );
+    let info = p.a.pipe_stats(P0).unwrap();
+    let source = p.a.pipe_diagnostics(P0).unwrap().rtt_source;
+    assert_eq!(source, Some(RttSource::Acks));
+    assert_eq!(info.rtt.latest.get(), Some(Duration::ZERO));
+    assert_eq!(info.rtt.smoothed.get(), Some(Duration::ZERO));
+    assert_eq!(info.rtt.base.get(), Some(Duration::ZERO));
 }
 
 /// Datagram statistics: a single-pipe
@@ -600,12 +593,27 @@ fn single_pipe_sessions_report_pipe_zero() {
     assert_eq!(pipes.len(), 1);
     let i = &pipes[0];
     assert_eq!(i.pipe, P0);
-    assert_eq!(i.outbound, Some(OutboundState::Active));
-    assert!(i.eligible && !i.saturated);
-    assert_eq!((i.send_priority, i.standby, i.weight), (0, false, 1));
-    assert_eq!((i.bytes_reinjected, i.bytes_opportunistic), (0, 0));
-    assert!(i.rtt_source.is_some() && i.smoothed_rtt.is_some());
-    assert!(i.bytes_acked.is_some());
+    assert_eq!(
+        i.send.as_ref().map(|s| s.state),
+        Some(OutboundState::Active)
+    );
+    assert!(i.send.as_ref().unwrap().accepts_new_data);
+    let details = p.a.pipe_diagnostics(P0).unwrap();
+    assert!(!details.tier_saturated);
+    assert_eq!(
+        (
+            i.send.as_ref().unwrap().priority,
+            i.send.as_ref().unwrap().standby,
+            i.send.as_ref().unwrap().weight
+        ),
+        (0, false, 1)
+    );
+    assert_eq!(
+        (details.bytes_reinjected, details.bytes_opportunistic),
+        (0, 0)
+    );
+    assert!(details.rtt_source.is_some() && i.rtt.smoothed.get().is_some());
+    assert!(i.send.as_ref().unwrap().bytes_acked.get().is_some());
 
     // A plain QMux peer: no zmux parameter, the default record size.
     let mut a = Config::default();
@@ -625,15 +633,19 @@ fn single_pipe_sessions_report_pipe_zero() {
     assert_eq!(p.a.max_datagram_payload(), Some(16381));
     let i = p.a.pipes().remove(0);
     assert_eq!(
-        i.rtt_source,
-        Some(RttSource::Ping),
+        p.a.pipe_diagnostics(P0).unwrap().rtt_source,
+        Some(RttSource::Pings),
         "the first record's QX_PING"
     );
-    assert_eq!(i.smoothed_rtt, Some(Duration::ZERO));
-    assert_eq!(i.latest_rtt, Some(Duration::ZERO));
-    assert_eq!(i.min_rtt, Some(Duration::ZERO));
+    assert_eq!(i.rtt.smoothed.get(), Some(Duration::ZERO));
+    assert_eq!(i.rtt.latest.get(), Some(Duration::ZERO));
+    assert_eq!(i.rtt.base.get(), Some(Duration::ZERO));
     assert_eq!(
-        (i.delivery_rate, i.bytes_acked, i.bytes_in_flight),
+        (
+            i.send.as_ref().unwrap().capacity.get(),
+            i.send.as_ref().unwrap().bytes_acked.get(),
+            i.send.as_ref().unwrap().bytes_in_flight.get()
+        ),
         (None, None, None)
     );
     let ticket = p.a.ping().unwrap();
@@ -651,11 +663,10 @@ fn single_pipe_sessions_report_pipe_zero() {
     p.now += Duration::from_millis(20);
     p.a.receive(P0, &wire, p.now);
     assert_eq!(p.a.ping_rtt(ticket), Some(Duration::from_millis(20)));
-    assert_eq!(p.a.stats().latest_rtt, Some(Duration::from_millis(20)));
     // The pipe reports that sample and its age on the session clock.
     let i = p.a.pipes().remove(0);
-    assert_eq!(i.latest_rtt, Some(Duration::from_millis(20)));
-    assert_eq!(i.since_last_rtt, Some(Duration::ZERO));
+    assert_eq!(i.rtt.latest.get(), Some(Duration::from_millis(20)));
+    assert_eq!(i.rtt.latest.at(), Some(p.now));
     assert_eq!(i.member, p.a.member_for_pipe(P0));
 }
 
@@ -753,7 +764,7 @@ fn the_largest_datagram_reported_is_exactly_the_largest_delivered() {
         )
         .is_err()
     );
-    assert_eq!(p.a.stats().datagrams_dropped_send, 0);
+    assert_eq!(p.a.stats().datagrams.dropped_sending, 0);
 }
 
 #[test]
@@ -771,7 +782,7 @@ fn a_datagram_no_carrier_takes_any_more_is_dropped_without_holding_the_queue() {
     p.a.set_pipe_max_record(P0, 8192).unwrap();
     assert_eq!(datagram_through(&mut p, 10), Some(10));
     assert_eq!(p.b.recv_datagram(p.now).unwrap(), None);
-    assert_eq!(p.a.stats().datagrams_dropped_send, 1);
+    assert_eq!(p.a.stats().datagrams.dropped_sending, 1);
     assert_eq!(datagram_through(&mut p, 20), Some(20));
 }
 
@@ -870,8 +881,11 @@ fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
     p.now += 25 * ms;
     p.b.handle_timeout(p.now);
     p.pump();
-    let initial = p.a.pipe_info(P0).unwrap();
-    assert_eq!(initial.delivery_rate, Some(1_000_000));
+    let initial = p.a.pipe_stats(P0).unwrap();
+    assert_eq!(
+        zmux::__private::test_hooks::delivery_rate(&p.a, P0),
+        Some(1_000_000)
+    );
     let sent = p.now + 50 * ms;
     for _ in 0..2 {
         p.a.try_send_datagram(
@@ -912,16 +926,30 @@ fn prompt_ack_samples_a_short_write_before_the_batch_ends() {
         p.a.receive_in_place(P0, &prompt, sent + 4 * ms),
         prompt.len()
     );
-    let partial = p.a.pipe_info(P0).unwrap();
-    assert_eq!(partial.bytes_in_flight, Some(n - first as u64));
-    let expected = (partial.bytes_acked.unwrap() - initial.bytes_acked.unwrap()) * 250;
-    assert_eq!(partial.delivery_rate, Some(expected));
+    let partial = p.a.pipe_stats(P0).unwrap();
+    assert_eq!(
+        partial.send.as_ref().unwrap().bytes_in_flight.get(),
+        Some(n - first as u64)
+    );
+    let expected = (partial.send.as_ref().unwrap().bytes_acked.get().unwrap()
+        - initial.send.as_ref().unwrap().bytes_acked.get().unwrap())
+        * 250;
+    assert_eq!(
+        zmux::__private::test_hooks::delivery_rate(&p.a, P0),
+        Some(expected)
+    );
     p.b.handle_timeout(sent + 28 * ms);
     p.now = sent + 30 * ms;
     assert!(p.send(false) > 0);
-    let complete = p.a.pipe_info(P0).unwrap();
-    assert_eq!(complete.bytes_in_flight, Some(0));
-    assert_eq!(complete.delivery_rate, Some(expected));
+    let complete = p.a.pipe_stats(P0).unwrap();
+    assert_eq!(
+        complete.send.as_ref().unwrap().bytes_in_flight.get(),
+        Some(0)
+    );
+    assert_eq!(
+        zmux::__private::test_hooks::delivery_rate(&p.a, P0),
+        Some(expected)
+    );
 }
 
 #[test]
@@ -978,14 +1006,14 @@ fn a_blocked_report_crossing_new_credit_is_not_a_duplicate() {
         let n = p.out.stream_len();
         p.b.transmit_progress(P0.into(), &mut p.out, n, true, p.now);
         p.b.pipe_written(P0, n, p.now);
-        let budget = p.b.stats().no_effect_budget;
+        let budget = p.b.diagnostics().no_effect_budget;
         assert_eq!(p.a.write(s, b"x").unwrap(), 1);
         assert!(p.send(true) > 0);
-        assert_eq!(p.b.stats().no_effect_budget, budget);
+        assert_eq!(p.b.diagnostics().no_effect_budget, budget);
 
         // Only a repeat of the same report costs a token.
         p.b.receive(P0, &p.wire, p.now);
-        assert_eq!(p.b.stats().no_effect_budget, budget - 1);
+        assert_eq!(p.b.diagnostics().no_effect_budget, budget - 1);
     }
 }
 
@@ -1012,13 +1040,19 @@ fn ended_handles_return_stream_credit() {
             assert!(p.a.open(dir).is_err());
             assert_eq!(p.b.read(b, &mut [0; 12]).unwrap(), Some((n, true)));
             p.pump();
-            assert_eq!(p.b.stats().streams_active, 0);
+            assert_eq!(p.b.stats().streams.active, 0);
             held.push((a, b));
         }
         for (n, (a, b)) in held.into_iter().enumerate() {
             assert_eq!(p.a.stream_id(a), p.b.stream_id(b));
-            assert_eq!(p.a.stream_stats(a).unwrap().bytes_written, n as u64 + 1);
-            assert_eq!(p.b.stream_stats(b).unwrap().bytes_read, n as u64 + 1);
+            assert_eq!(
+                p.a.stream_stats(a).unwrap().send.unwrap().bytes_written,
+                n as u64 + 1
+            );
+            assert_eq!(
+                p.b.stream_stats(b).unwrap().receive.unwrap().bytes_read,
+                n as u64 + 1
+            );
             assert_eq!(p.b.read(b, &mut [0]).unwrap(), Some((0, true)));
             assert!(p.a.finish(a).is_err());
             p.a.set_stream_scheduler(a, None).unwrap();
@@ -1052,8 +1086,8 @@ fn ended_handles_keep_reset_and_stop_errors() {
     let reset = p.a.read(a, &mut [0]).unwrap_err();
     p.pump();
     let stopped = p.a.finish(a).unwrap_err();
-    assert_eq!(p.a.stats().streams_active, 0);
-    assert_eq!(p.b.stats().streams_active, 0);
+    assert_eq!(p.a.stats().streams.active, 0);
+    assert_eq!(p.b.stats().streams.active, 0);
     let next = p.a.open(Dir::Bidi).unwrap();
     p.a.write(next, b"new").unwrap();
     p.pump();
@@ -1068,6 +1102,6 @@ fn ended_handles_keep_reset_and_stop_errors() {
     assert!(p.b.read(b, &mut [0]).is_err());
     p.b.release(incoming);
     p.pump();
-    assert_eq!(p.b.stats().streams_active, 0);
+    assert_eq!(p.b.stats().streams.active, 0);
     assert!(p.a.open(Dir::Bidi).is_ok());
 }

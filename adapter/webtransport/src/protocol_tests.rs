@@ -1,6 +1,7 @@
 use super::*;
 use crate::Options;
 use crate::tests::common::{Wt, adopted_options};
+use std::net::SocketAddr;
 use std::time::Duration;
 
 #[path = "protocol_host_tests.rs"]
@@ -535,4 +536,20 @@ async fn close_capsule_without_fin_times_out() {
         .await
         .unwrap();
     assert!(matches!(end, SessionEnd::Failed(_)));
+}
+
+#[tokio::test]
+async fn quic_skips_incompatible_and_immediately_rejected_addresses() {
+    use std::task::{Context, Waker};
+
+    let wt = Wt::new(&Options::default());
+    let addresses = [
+        SocketAddr::from(([0; 8], 443)),
+        SocketAddr::from(([127, 0, 0, 1], 0)),
+        wt.server.as_ref().unwrap().local_addr().unwrap(),
+    ];
+    let mut attempt = std::pin::pin!(wt.client.connect_quic(&addresses[..], "127.0.0.1"));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(attempt.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(wt.client_ep.open_connections(), 1);
 }

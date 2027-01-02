@@ -135,7 +135,7 @@ impl<D: Driver> Controller<D> {
             if !named.insert(id) {
                 return refused("claims name a pipe twice");
             }
-            let Some(pipe) = state.core.pipe_info(id) else {
+            let Some(pipe) = state.core.pipe_stats(id) else {
                 return Err(ControllerError::Pipe(PipeError::UnknownPipe));
             };
             if pipe.carrier != Some(candidate.kind())
@@ -143,8 +143,7 @@ impl<D: Driver> Controller<D> {
             {
                 return refused("claimed pipe has another carrier");
             }
-            let directions =
-                Directions::from_halves(pipe.outbound.is_some(), pipe.inbound.is_some());
+            let directions = Directions::from_halves(pipe.send.is_some(), pipe.receive.is_some());
             let Some(part) = layout.iter().position(|&part| part == directions) else {
                 return refused("claimed pipes do not match the candidate layout");
             };
@@ -180,7 +179,11 @@ impl<D: Driver> Controller<D> {
         } else {
             for member in &claimed {
                 let joined_by_peer = |&pipe: &PipeId| {
-                    pipe != PipeId(0) && state.core.pipe_info(pipe).is_some_and(|p| !p.local)
+                    pipe != PipeId(0)
+                        && state
+                            .core
+                            .pipe_stats(pipe)
+                            .is_some_and(|p| !p.joined_locally)
                 };
                 if member.pipes.iter().any(joined_by_peer) {
                     return refused("claimed pipe was joined by the peer");

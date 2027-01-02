@@ -2,7 +2,7 @@
 name = "zmux-fuzz"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 description = "cargo-fuzz targets for the wire parsers of zmux"
 

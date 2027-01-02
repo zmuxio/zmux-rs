@@ -1,12 +1,11 @@
-//! Quality events: an optional band around the last
-//! reported smoothed RTT and delivery rate of each outbound pipe, and an
-//! optional floor under the session's outbound capacity.
+//! Quality events: a pipe has new measurements, narrowed by an optional band
+//! around the last reported values, and an optional floor under the session's
+//! outbound capacity.
 //!
-//! Both are off until the application sets them, and cost nothing then: a
-//! session without either holds no state for them (one empty pointer), and
-//! the paths that update the estimates test that pointer and nothing else.
-//! Once set, each estimate change is judged in O(1): the pipe's band
-//! against its last report, and the floor's sum, which keeps each counted
+//! A session whose events nobody reads and that has no floor holds no state
+//! for them (one empty pointer), and the paths that measure test that pointer
+//! and nothing else. Otherwise each measurement is judged in O(1): the pipe's
+//! band against its last report, and the floor's sum, which keeps each counted
 //! pipe's contribution and is rebuilt only when the set of usable pipes
 //! changes (when the scheduler's pipe views are rebuilt anyway). They never
 //! influence scheduling.
@@ -15,33 +14,33 @@ use std::collections::HashMap;
 use std::time::{Duration, Instant};
 
 use super::pipes::OutPipe;
+use super::reading::after;
+use super::snapshot::PipeLinks;
 use super::{CoreEvent, Inherit, PipeError, PipeId, SessionCore};
-use crate::util::f64_of;
+use crate::util::{f64_of, u64_sat};
 
-/// The band of [`SessionCore::set_quality_band`] (`QualityBand`):
-/// `PipeQualityChanged` is reported for an outbound pipe
-/// when its smoothed RTT leaves ±`rtt` around the last reported value, or
-/// its delivery rate `R_p` leaves [last / `rate_ratio`, last × `rate_ratio`];
-/// the band then recentres on the reported values. The first estimates
-/// measured after the band is set are the first report, without an event.
+/// Narrows `PipeQualityChanged`. With `rtt` set, an event needs a
+/// [`smoothed`](super::PipeRtt::smoothed) round trip more than `rtt` away from
+/// that of the last event; with `rate_ratio` set, a
+/// [`capacity`](super::PipeSend::capacity) outside [last / `rate_ratio`,
+/// last × `rate_ratio`]; with both, either of them. With neither, every new
+/// measurement counts. The first measurement is always reported.
 ///
 /// A band is checked where it is set (the setters and the `PipeUpdate` or
 /// `PipeOptions` that carry it), before anything changes: a zero `rtt` or
-/// `min_interval`, a `rate_ratio` that is not finite and at least 1, and a
-/// band with both halves off are [`InvalidConfig`](crate::InvalidConfig).
-/// Clearing a band is `None` of the setter or `Change::Clear`, not an
-/// empty band.
+/// `min_interval` and a `rate_ratio` that is not finite and at least 1 are
+/// [`InvalidConfig`](crate::InvalidConfig).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct QualityBand {
-    /// The half-width of the RTT band, a positive duration; `None`: the
-    /// RTT half off (the default).
+    /// The change of the round trip that counts, a positive duration; `None`:
+    /// not compared (the default).
     pub rtt: Option<Duration>,
     /// The ratio of the rate band, finite and at least 1 (1 reports every
-    /// change of the rate); `None`: the rate half off (the default).
+    /// change of the rate); `None`: not compared (the default).
     pub rate_ratio: Option<f64>,
-    /// At most one event per pipe in this interval, the latest values
-    /// winning, a positive duration (default
-    /// [`QualityBand::DEFAULT_MIN_INTERVAL`], 1 s); `None`: no minimum.
+    /// At most one event per pipe in this interval, a positive duration
+    /// (default [`QualityBand::DEFAULT_MIN_INTERVAL`], 1 s); an event that
+    /// comes too early is delivered when it ends. `None`: no minimum.
     pub min_interval: Option<Duration>,
 }
 
@@ -50,7 +49,7 @@ impl QualityBand {
     pub const DEFAULT_MIN_INTERVAL: Duration = Duration::from_secs(1);
 
     /// A band of ±`rtt` and [last / `rate_ratio`, last × `rate_ratio`]
-    /// (`None`: that half off), with the default minimum interval.
+    /// (`None`: not compared), with the default minimum interval.
     #[must_use]
     pub fn new(rtt: Option<Duration>, rate_ratio: Option<f64>) -> Self {
         Self {
@@ -61,8 +60,7 @@ impl QualityBand {
     }
 
     /// Whether the band is valid: a positive `rtt` and `min_interval` when
-    /// set, a `rate_ratio` finite and at least 1 when set, and at least one
-    /// half on.
+    /// set, and a `rate_ratio` finite and at least 1 when set.
     ///
     /// # Errors
     ///
@@ -70,7 +68,7 @@ impl QualityBand {
     pub fn validate(&self) -> Result<(), crate::InvalidConfig> {
         let e = |f, r| Err(crate::InvalidConfig::new(f, r));
         if self.rtt == Some(Duration::ZERO) {
-            return e("QualityBand::rtt", "zero: turn the RTT half off with None");
+            return e("QualityBand::rtt", "zero: leave it out with None");
         }
         // NaN is not finite.
         if self
@@ -85,28 +83,26 @@ impl QualityBand {
                 "zero: set no minimum with None",
             );
         }
-        if self.rtt.is_none() && self.rate_ratio.is_none() {
-            return e("QualityBand", "both halves off: clear the band instead");
-        }
         Ok(())
     }
 }
 
 impl Default for QualityBand {
-    /// Both halves off, the default minimum interval: set at least one
-    /// half before using it.
+    /// Every new measurement, at most one event per pipe per second.
     fn default() -> Self {
         Self::new(None, None)
     }
 }
 
 /// The floor of [`SessionCore::set_capacity_floor`] (`CapacityFloor`):
-/// `CapacityBelow` is reported once when the sum of the
+/// `CapacityBelow` is reported once when, while data is sent, the sum of the
 /// delivery rates of the usable, non-standby outbound pipes falls below
 /// `rate`, and `CapacityRestored` once when it rises to `rate` ×
-/// `recovery_ratio` or more again. A pipe counts 0 until its rate has been
-/// measured (the initial value is not a measurement). zmux only reports:
-/// the application decides. A floor is checked by the setter, before
+/// `recovery_ratio` or more again. An idle pipe without a current rate does
+/// not count, and while data shows no more than a lower bound of a pipe, the
+/// sum can only meet the floor. A little data does not prove a recovery: the
+/// shortage stays until enough is sent to show the higher rate, or until the
+/// floor is set again. zmux only reports: the application decides. A floor is checked by the setter, before
 /// anything changes ([`CapacityFloor::validate`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct CapacityFloor {
@@ -156,44 +152,38 @@ impl CapacityFloor {
     }
 }
 
-/// The state of quality events, boxed in a session that set any.
+/// The state of quality events, boxed in a session that needs any.
 #[derive(Debug, Default)]
 pub(super) struct Quality {
+    /// Something reads the events.
+    observed: bool,
     /// The band of the pipes that have none of their own.
     default: Option<QualityBand>,
-    /// Per outbound pipe (retired pipes leave).
+    /// Per pipe (retired pipes leave).
     pipes: HashMap<u64, PipeQuality>,
     floor: Option<Floor>,
     /// The earliest moment a held-back report is due.
     due: Option<Instant>,
-    /// Reused for the held-back reports and the floor's members.
+    /// Reused for the pipes to report and the floor's members.
     scratch: Vec<(u64, u64)>,
 }
 
 #[derive(Debug, Default)]
 struct PipeQuality {
-    /// The pipe's own setting: the default (`Session`), its own band, or
-    /// off (`Set(None)`).
-    own: Inherit<Option<QualityBand>>,
-    /// The last reported smoothed RTT, the band's centre.
+    /// The pipe's own setting, if it does not follow the session.
+    own: Inherit<QualityBand>,
+    /// The application was told of measurements that still stand.
+    reported: bool,
+    /// The smoothed round trip at the last report.
     rtt: Option<Duration>,
-    /// The last reported delivery rate.
+    /// The capacity at the last report.
     rate: Option<u64>,
     /// When the last event was reported.
     at: Option<Instant>,
-    /// A report waits for the minimum interval.
-    held: bool,
+    /// When the report held back by the minimum interval is due.
+    held: Option<Instant>,
     /// The pipe's contribution to the floor's sum while it counts.
     counted: Option<u64>,
-}
-
-impl PipeQuality {
-    /// The band changed: the next estimates are the first report.
-    fn recentre(&mut self) {
-        self.rtt = None;
-        self.rate = None;
-        self.held = false;
-    }
 }
 
 #[derive(Debug)]
@@ -209,17 +199,38 @@ struct Floor {
     pub(super) generation: Option<u64>,
 }
 
+/// What one pipe adds to the floor's sum.
+#[derive(Debug, Clone, Copy)]
+enum FloorShare {
+    /// It is idle and nothing current is known of it.
+    None,
+    Measured(u64),
+    /// Data shows no more than a lower bound.
+    AtLeast(u64),
+}
+
+impl FloorShare {
+    fn rate(self) -> u64 {
+        match self {
+            Self::None => 0,
+            Self::Measured(rate) | Self::AtLeast(rate) => rate,
+        }
+    }
+}
+
 impl Quality {
-    fn band(&self, id: u64) -> Option<QualityBand> {
+    /// The band in force on pipe `id`.
+    fn band(&self, id: u64) -> QualityBand {
         match self.pipes.get(&id).map_or(Inherit::Session, |p| p.own) {
-            Inherit::Session => self.default,
+            Inherit::Session => self.default.unwrap_or_default(),
             Inherit::Set(own) => own,
         }
     }
 
-    /// Whether nothing is set any more.
+    /// Whether nothing needs it any more.
     fn unused(&self) -> bool {
-        self.default.is_none()
+        !self.observed
+            && self.default.is_none()
             && self.floor.is_none()
             && self.pipes.values().all(|p| p.own == Inherit::Session)
     }
@@ -231,7 +242,6 @@ impl Quality {
     }
 }
 
-/// `k` as a ratio of at least 1.
 fn check_band(band: Option<&QualityBand>) -> Result<(), PipeError> {
     match band {
         Some(b) => b.validate().map_err(PipeError::InvalidOptions),
@@ -239,28 +249,90 @@ fn check_band(band: Option<&QualityBand>) -> Result<(), PipeError> {
     }
 }
 
+/// Whether `now` is beyond `band` around `last`. A value that the last report
+/// did not have is.
+fn beyond(
+    band: &QualityBand,
+    last: (Option<Duration>, Option<u64>),
+    now: (Option<Duration>, Option<u64>),
+) -> bool {
+    let rtt = band
+        .rtt
+        .zip(now.0)
+        .is_some_and(|(width, rtt)| last.0.is_none_or(|last| rtt.abs_diff(last) > width));
+    let rate = band.rate_ratio.zip(now.1).is_some_and(|(k, rate)| {
+        last.1.is_none_or(|last| {
+            let (rate, last) = (f64_of(rate), f64_of(last));
+            rate > last * k || rate * k < last
+        })
+    });
+    rtt || rate
+}
+
 impl SessionCore {
-    /// Sets the quality band of the session's outbound pipes that have
-    /// none of their own (`None`: none), pipe 0 of a session without
-    /// multipath included: see [`QualityBand`] and
-    /// [`CoreEvent::PipeQualityChanged`]. Off until set; inbound directions
-    /// have no sender estimates (the peer reports its own), and the rate
-    /// of a session without multipath needs pipe acknowledgement. A band
-    /// that is not [valid](QualityBand::validate) changes nothing:
+    /// Something started or stopped reading the events. Who starts is told
+    /// once about every pipe that already has measurements. Returns whether
+    /// this changed anything.
+    pub fn observe_quality(&mut self, on: bool) -> bool {
+        if self.quality.as_deref().is_some_and(|q| q.observed) == on {
+            return false;
+        }
+        let q = self.quality.get_or_insert_default();
+        q.observed = on;
+        q.due = None;
+        for p in q.pipes.values_mut() {
+            p.reported = false;
+            p.held = None;
+        }
+        if on {
+            let now = self.now;
+            let measured: Vec<u64> = self
+                .atts
+                .iter()
+                .map(super::pipes::Attachment::id)
+                .filter(|&id| self.has_measurement(PipeId(id), now))
+                .collect();
+            for id in measured {
+                self.quality_measured(id, now);
+            }
+        } else {
+            self.quality_settled();
+        }
+        true
+    }
+
+    /// Whether pipe `id` has any reading.
+    fn has_measurement(&self, id: PipeId, now: Instant) -> bool {
+        let Some(x) = self.pipe_stats_at(id, now, &PipeLinks::default()) else {
+            return false;
+        };
+        x.rtt.smoothed.at().is_some()
+            || x.send.is_some_and(|s| s.throughput.at().is_some())
+            || x.receive.is_some_and(|r| {
+                r.throughput.at().is_some()
+                    || r.extra_delay.at().is_some()
+                    || r.loss.at().is_some()
+                    || r.peer_throughput.at().is_some()
+            })
+            || self
+                .att(id.0)
+                .is_some_and(super::pipes::Attachment::loss_known)
+    }
+
+    /// Sets the quality band of the session's pipes that have none of their
+    /// own (`None`: every new measurement counts): see [`QualityBand`] and
+    /// [`CoreEvent::PipeQualityChanged`]. A band that is not
+    /// [valid](QualityBand::validate) changes nothing:
     /// [`PipeError::InvalidOptions`].
     pub fn set_quality_band(&mut self, band: Option<QualityBand>) -> Result<(), PipeError> {
         check_band(band.as_ref())?;
-        let q = self.quality.get_or_insert_default();
-        q.default = band;
-        for p in q.pipes.values_mut().filter(|p| p.own == Inherit::Session) {
-            p.recentre();
-        }
+        self.quality.get_or_insert_default().default = band;
         self.quality_settled();
         Ok(())
     }
 
-    /// The quality band of the session's outbound pipes that have none of
-    /// their own; `None`: none.
+    /// The quality band of the session's pipes that have none of their own;
+    /// `None`: every new measurement counts.
     pub fn quality_band(&self) -> Option<QualityBand> {
         self.quality.as_deref()?.default
     }
@@ -270,25 +342,19 @@ impl SessionCore {
         self.quality.as_deref()?.floor.as_ref().map(|f| f.asked)
     }
 
-    pub(super) fn apply_pipe_quality_band(
-        &mut self,
-        pipe: PipeId,
-        band: Inherit<Option<QualityBand>>,
-    ) {
-        let p = self
-            .quality
+    pub(super) fn apply_pipe_quality_band(&mut self, pipe: PipeId, band: Inherit<QualityBand>) {
+        self.quality
             .get_or_insert_default()
             .pipes
             .entry(pipe.0)
-            .or_default();
-        p.own = band;
-        p.recentre();
+            .or_default()
+            .own = band;
         self.quality_settled();
     }
 
     /// The band setting the pipe holds: [`Inherit::Session`] follows the
-    /// session's, `Set(None)` is off for the pipe.
-    pub(crate) fn pipe_band_setting(&self, pipe: PipeId) -> Inherit<Option<QualityBand>> {
+    /// session's.
+    pub(crate) fn pipe_band_setting(&self, pipe: PipeId) -> Inherit<QualityBand> {
         self.quality
             .as_ref()
             .and_then(|q| q.pipes.get(&pipe.0))
@@ -330,7 +396,7 @@ impl SessionCore {
             self.quality = None;
             return;
         }
-        if q.default.is_none() && q.floor.is_none() {
+        if !q.observed && q.floor.is_none() {
             q.pipes.retain(|_, p| p.own != Inherit::Session);
         }
     }
@@ -342,97 +408,180 @@ impl SessionCore {
         }
     }
 
-    /// The estimates of outbound pipe `id` may have changed: its band and
-    /// the floor are judged. Free when neither is set.
+    /// The estimates of outbound pipe `id` may have changed: the floor is
+    /// judged, and what was measured just now is reported. Free when nothing
+    /// needs either.
     #[inline]
     pub(super) fn quality_sample(&mut self, id: u64, now: Instant) {
         if self.quality.is_some() {
-            self.band_check(id, now);
             self.floor_update(id);
-        }
-    }
-
-    /// The smoothed RTT and the measured delivery rate of an outbound
-    /// pipe, as its statistics report them.
-    fn quality_estimates(&self, o: &OutPipe) -> (Option<Duration>, Option<u64>) {
-        let rtt = self.rtt_of(Some(o)).srtt;
-        let acked = self.acknowledged();
-        let est = o.est();
-        (rtt, (acked && est.rate_sampled).then_some(est.rate))
-    }
-
-    /// Judges pipe `id`'s estimates against its band.
-    #[allow(
-        clippy::many_single_char_names,
-        reason = "o the pipe, q the quality state, p its pipe entry, r a sample, w and k the band"
-    )]
-    fn band_check(&mut self, id: u64, now: Instant) {
-        let Some(band) = self.quality.as_deref().and_then(|q| q.band(id)) else {
-            return;
-        };
-        let Some(o) = self.out_ref(id) else {
-            return;
-        };
-        let (rtt, rate) = self.quality_estimates(o);
-        let Some(q) = self.quality.as_deref_mut() else {
-            return;
-        };
-        let p = q.pipes.entry(id).or_default();
-        let mut out = false;
-        match (p.rtt, rtt) {
-            (None, Some(r)) => p.rtt = Some(r),
-            (Some(last), Some(r)) => {
-                if let Some(w) = band.rtt {
-                    out |= r.abs_diff(last) > w;
-                }
+            if self.estimated_at(id, now) {
+                self.quality_measured(id, now);
             }
-            _ => {}
-        }
-        match (p.rate, rate) {
-            (None, Some(r)) => p.rate = Some(r),
-            (Some(last), Some(r)) if band.rate_ratio.is_some() => {
-                let k = band.rate_ratio.unwrap_or(1.0);
-                let (r, last) = (f64_of(r), f64_of(last));
-                out |= r < last / k || r > last * k;
-            }
-            _ => {}
-        }
-        if !out {
-            // Back within the band: a held report lapses.
-            p.held = false;
-            return;
-        }
-        let due = match p.at {
-            None => Some(now),
-            // A deadline beyond the clock never comes.
-            Some(t) => band.min_interval.map_or(Some(t), |m| t.checked_add(m)),
-        };
-        if due.is_some_and(|d| now >= d) {
-            p.rtt = rtt.or(p.rtt);
-            p.rate = rate.or(p.rate);
-            p.at = Some(now);
-            p.held = false;
-            self.events.push_back(CoreEvent::PipeQualityChanged {
-                pipe: PipeId(id),
-                smoothed_rtt: rtt,
-                delivery_rate: rate,
-            });
-        } else if let Some(d) = due {
-            p.held = true;
-            q.due = Some(q.due.map_or(d, |e| e.min(d)));
         }
     }
 
-    /// What an outbound pipe adds to the floor's sum: its rate once
-    /// measured.
-    pub(super) fn floor_rate(&self, o: &OutPipe) -> u64 {
-        let est = o.est();
-        let acked = self.acknowledged();
-        if acked && est.rate_sampled {
-            est.rate
+    /// Whether the round trip or the capacity of pipe `id` was measured at
+    /// `now`.
+    fn estimated_at(&self, id: u64, now: Instant) -> bool {
+        self.att(id).is_some_and(|a| {
+            self.smoothed_rtt(a, now).at() == Some(now)
+                || a.out()
+                    .is_some_and(|o| o.est().capacity(now).at() == Some(now))
+        })
+    }
+
+    /// The driver read the carrier's loss of pipe `id` anew.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn loss_measured(&mut self, id: PipeId, now: Instant) {
+        if let Some(a) = self.att_mut(id.0) {
+            a.note_loss();
+            self.quality_measured(id.0, now);
+        }
+    }
+
+    /// What was measured of pipe `id` is gone. That is told at once if it was
+    /// reported, and the next measurement is a first one again.
+    pub(super) fn quality_dropped(&mut self, id: u64) {
+        let Some(p) = self
+            .quality
+            .as_deref_mut()
+            .filter(|q| q.observed)
+            .and_then(|q| q.pipes.get_mut(&id))
+            .filter(|p| p.reported)
+        else {
+            return;
+        };
+        p.reported = false;
+        p.held = None;
+        self.events
+            .push_back(CoreEvent::PipeQualityChanged { pipe: PipeId(id) });
+    }
+
+    /// The values a band compares.
+    fn banded_values(&self, id: u64, now: Instant) -> (Option<Duration>, Option<u64>) {
+        let Some((a, o)) = self.att(id).and_then(|a| Some((a, a.out()?))) else {
+            return (None, None);
+        };
+        (
+            self.smoothed_rtt(a, now).get(),
+            self.capacity_of(o, now).get(),
+        )
+    }
+
+    /// Pipe `id` has a new measurement: whatever measures one calls it. It is
+    /// reported, now or once the minimum interval allows, if the band in
+    /// force lets it through.
+    #[inline]
+    pub(super) fn quality_measured(&mut self, id: u64, now: Instant) {
+        if self.quality.as_deref().is_some_and(|q| q.observed) {
+            self.judge_measurement(id, now);
+        }
+    }
+
+    fn judge_measurement(&mut self, id: u64, now: Instant) {
+        if self.att(id).is_none() {
+            return;
+        }
+        let q = self.quality.as_deref().expect("observed");
+        let band = q.band(id);
+        if let Some(p) = q.pipes.get(&id).filter(|p| p.reported) {
+            if p.held.is_some() {
+                return;
+            }
+            if (band.rtt.is_some() || band.rate_ratio.is_some())
+                && !beyond(&band, (p.rtt, p.rate), self.banded_values(id, now))
+            {
+                return;
+            }
+            let due = p.at.zip(band.min_interval).map(|(at, min)| after(at, min));
+            if let Some(due) = due.filter(|&due| now < due) {
+                let q = self.quality.as_deref_mut().expect("observed");
+                q.pipes.get_mut(&id).expect("reported").held = Some(due);
+                q.due = Some(q.due.map_or(due, |d| d.min(due)));
+                return;
+            }
+        }
+        self.report_quality(id, now);
+    }
+
+    fn report_quality(&mut self, id: u64, now: Instant) {
+        let (rtt, rate) = self.banded_values(id, now);
+        let p = self
+            .quality
+            .get_or_insert_default()
+            .pipes
+            .entry(id)
+            .or_default();
+        *p = PipeQuality {
+            reported: true,
+            rtt,
+            rate,
+            at: Some(now),
+            held: None,
+            own: p.own,
+            counted: p.counted,
+        };
+        self.events
+            .push_back(CoreEvent::PipeQualityChanged { pipe: PipeId(id) });
+    }
+
+    /// What an outbound pipe adds to the floor's sum: the measured capacity of
+    /// its path, or what the path delivered while nothing else held the data
+    /// back.
+    fn floor_share(&self, o: &OutPipe) -> FloorShare {
+        if !self.acknowledged() {
+            return FloorShare::None;
+        }
+        let (est, now) = (o.est(), self.now);
+        let service = est.service(now);
+        if service.known {
+            return FloorShare::Measured(u64_sat(service.rate));
+        }
+        // A carrier that tells its backlog need not be probed for a slope.
+        if let Some(d) = est
+            .ack_delivery()
+            .filter(|d| d.load == super::DeliveryLoad::Backlogged && d.current(now, None))
+        {
+            return FloorShare::Measured(d.bytes_per_second);
+        }
+        let of_data = service.low > 0.0
+            && service
+                .valid
+                .is_some_and(|v| est.carried_at().is_some_and(|at| v.at <= at));
+        if of_data || o.sends_data(now) {
+            FloorShare::AtLeast(u64_sat(service.low))
         } else {
-            0
+            FloorShare::None
         }
+    }
+
+    /// The sum of the counted pipes' rates now, and whether it shows a
+    /// shortage where it does not meet the floor.
+    fn floor_now(&self) -> (u64, bool) {
+        let pipes = self.quality.as_deref().into_iter().flat_map(|q| &q.pipes);
+        let (mut sum, mut usable, mut measured, mut unknown) = (0u64, false, false, false);
+        for (&id, _) in pipes.filter(|(_, p)| p.counted.is_some()) {
+            usable = true;
+            let share = self
+                .out_ref(id)
+                .map_or(FloorShare::None, |o| self.floor_share(o));
+            measured |= matches!(share, FloorShare::Measured(_));
+            unknown |= matches!(share, FloorShare::AtLeast(_));
+            sum = sum.saturating_add(share.rate());
+        }
+        let sending = || {
+            let mut out = self.atts.iter().filter_map(|a| a.out());
+            out.any(|o| o.sends_data(self.now))
+        };
+        let short = if usable {
+            measured && !unknown && sending()
+        } else {
+            // An established session without a usable pipe has no capacity,
+            // which nothing has to measure.
+            self.is_established() && (self.streams.send_flow().buffered > 0 || sending())
+        };
+        (sum, short)
     }
 
     /// Takes the counted pipes and their sum afresh: the usable,
@@ -460,11 +609,11 @@ impl SessionCore {
             if v.class().is_some_and(|c| !c.standby()) {
                 members.extend(v.usable().iter().map(|&i| {
                     let a = self.atts.at(i);
-                    (a.id(), a.out().map_or(0, |o| self.floor_rate(o)))
+                    (a.id(), a.out().map_or(0, |o| self.floor_share(o).rate()))
                 }));
             }
         } else if let Some(o) = self.out_ref(0).filter(|o| o.usable(true)) {
-            members.push((0, self.floor_rate(o)));
+            members.push((0, self.floor_share(o).rate()));
         }
         let Some(q) = self.quality.as_deref_mut() else {
             return;
@@ -485,18 +634,31 @@ impl SessionCore {
         self.floor_report();
     }
 
-    /// Reports a crossing of the floor.
+    /// Reports a crossing of the floor. Only data being sent shows a shortage.
     pub(super) fn floor_report(&mut self) {
+        let crosses = |f: &Floor, sum: u64| {
+            if f.below {
+                f64_of(sum) >= f64_of(f.asked.rate) * f.asked.recovery_ratio
+            } else {
+                sum < f.asked.rate
+            }
+        };
+        let floor = self.quality.as_deref().and_then(|q| q.floor.as_ref());
+        if !floor.is_some_and(|f| crosses(f, f.sum)) {
+            return;
+        }
+        // The sum kept can contain a rate that expired since.
+        let (rate, short) = self.floor_now();
         let Some(f) = self.quality.as_deref_mut().and_then(|q| q.floor.as_mut()) else {
             return;
         };
-        let rate = f.sum;
-        let event = if !f.below && rate < f.asked.rate {
-            CoreEvent::CapacityBelow { rate }
-        } else if f.below && f64_of(rate) >= f64_of(f.asked.rate) * f.asked.recovery_ratio {
+        if !crosses(f, rate) || !f.below && !short {
+            return;
+        }
+        let event = if f.below {
             CoreEvent::CapacityRestored { rate }
         } else {
-            return;
+            CoreEvent::CapacityBelow { rate }
         };
         f.below = !f.below;
         self.events.push_back(event);
@@ -513,35 +675,32 @@ impl SessionCore {
         }
     }
 
-    /// Timers: held-back reports that are due are judged again with the
-    /// latest estimates, and the floor follows changes of the usable
-    /// pipes.
+    /// Timers: the held-back reports that are due, and the floor follows
+    /// changes of the usable pipes.
     pub(super) fn quality_timeout(&mut self, now: Instant) {
         let Some(q) = self.quality.as_deref_mut() else {
             return;
         };
         if q.due.is_some_and(|d| d <= now) {
-            q.due = None;
-            let mut held = std::mem::take(&mut q.scratch);
-            held.clear();
-            held.extend(
+            let mut due = std::mem::take(&mut q.scratch);
+            due.clear();
+            due.extend(
                 q.pipes
                     .iter()
-                    .filter(|(_, p)| p.held)
+                    .filter(|(_, p)| p.held.is_some_and(|d| d <= now))
                     .map(|(&id, _)| (id, 0)),
             );
-            for &(id, _) in &held {
-                if let Some(p) = self
-                    .quality
-                    .as_deref_mut()
-                    .and_then(|q| q.pipes.get_mut(&id))
-                {
-                    p.held = false;
-                }
-                self.band_check(id, now);
+            q.due = q
+                .pipes
+                .values()
+                .filter_map(|p| p.held)
+                .filter(|&d| d > now)
+                .min();
+            for &(id, _) in &due {
+                self.report_quality(id, now);
             }
             if let Some(q) = self.quality.as_deref_mut() {
-                q.scratch = held;
+                q.scratch = due;
             }
         }
         if self.floor_stale() {
@@ -567,7 +726,7 @@ impl SessionCore {
             // where the pipe views are current.
             return;
         }
-        let rate = self.out_ref(id).map_or(0, |o| self.floor_rate(o));
+        let rate = self.out_ref(id).map_or(0, |o| self.floor_share(o).rate());
         let Some(q) = self.quality.as_deref_mut() else {
             return;
         };
@@ -578,10 +737,8 @@ impl SessionCore {
             return;
         };
         let old = std::mem::replace(counted, rate);
-        if old != rate {
-            f.sum = f.sum.saturating_sub(old).saturating_add(rate);
-            self.floor_report();
-        }
+        f.sum = f.sum.saturating_sub(old).saturating_add(rate);
+        self.floor_report();
     }
 
     /// The usable pipes may have changed since the floor took them.
@@ -619,23 +776,41 @@ mod tests {
     }
 
     fn set_srtt(a: &mut SessionCore, id: u64, srtt: Duration) {
-        let i = a.att_index(id).unwrap();
-        a.atts.at_mut(i).out_mut().unwrap().est_mut().srtt = srtt;
+        a.out_mut(id).unwrap().est_mut().srtt = srtt;
+    }
+
+    /// Pipe `id` has a new round trip `at`, the one set before.
+    fn sample(a: &mut SessionCore, id: u64, at: Instant) {
+        a.out_mut(id).unwrap().est_mut().last_sample = Some(at);
+        a.quality_sample(id, at);
+    }
+
+    /// A moment at which the rates of [`two_pipes`] are known.
+    fn settled(a: &SessionCore) -> Instant {
+        a.now + MS
     }
 
     fn set_rate(a: &mut SessionCore, id: u64, rate: u64) {
-        let i = a.att_index(id).unwrap();
-        let est = a.atts.at_mut(i).out_mut().unwrap().est_mut();
-        est.rate = rate;
-        est.rate_sampled = true;
+        let now = a.now;
+        let est = a.out_mut(id).unwrap().est_mut();
+        est.serve(rate, now);
     }
 
-    fn quality(pipe: u64, rtt: Duration, rate: u64) -> CoreEvent {
-        CoreEvent::PipeQualityChanged {
-            pipe: PipeId(pipe),
-            smoothed_rtt: Some(rtt),
-            delivery_rate: Some(rate),
-        }
+    /// Stream data is under way on pipe 2: an idle session is short of nothing.
+    fn send_data(a: &mut SessionCore) {
+        let now = a.now;
+        let o = a.out_mut(2).unwrap();
+        o.mark_batch(crate::proto::session::delivery::Marks {
+            stream: true,
+            restricted: false,
+            paced: true,
+        });
+        o.batch_sent(0, 1000, 1, Some(1000), 0);
+        o.mp_batch_sent(0, true, None, now, &[]);
+    }
+
+    fn quality(pipe: u64) -> CoreEvent {
+        CoreEvent::PipeQualityChanged { pipe: PipeId(pipe) }
     }
 
     #[test]
@@ -661,8 +836,8 @@ mod tests {
             ..QualityBand::new(Some(MS), None)
         };
         assert!(no_minimum.validate().is_ok());
+        assert!(QualityBand::default().validate().is_ok());
         for bad in [
-            QualityBand::default(),
             QualityBand::new(Some(Duration::ZERO), None),
             QualityBand {
                 min_interval: Some(Duration::ZERO),
@@ -703,7 +878,10 @@ mod tests {
         let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
         let good = QualityBand::new(Some(MS), None);
         a.set_quality_band(Some(good)).unwrap();
-        for bad in [QualityBand::default(), QualityBand::new(None, Some(0.0))] {
+        for bad in [
+            QualityBand::new(Some(Duration::ZERO), None),
+            QualityBand::new(None, Some(0.0)),
+        ] {
             assert!(matches!(
                 a.set_quality_band(Some(bad)),
                 Err(PipeError::InvalidOptions(_))
@@ -712,7 +890,7 @@ mod tests {
                 a.update_pipe(
                     PipeId(2),
                     &crate::PipeUpdate {
-                        quality_band: crate::Change::Set(Some(bad)),
+                        quality_band: crate::Change::Set(bad),
                         ..Default::default()
                     }
                 ),
@@ -740,7 +918,7 @@ mod tests {
         a.update_pipe(
             PipeId(2),
             &crate::PipeUpdate {
-                quality_band: crate::Change::Set(Some(QualityBand::new(None, Some(2.0)))),
+                quality_band: crate::Change::Set(QualityBand::new(None, Some(2.0))),
                 ..Default::default()
             },
         )
@@ -772,62 +950,63 @@ mod tests {
         ));
     }
 
-    /// The first estimates after the band is set are the first report; an
-    /// event when the RTT leaves ±RTT or the rate leaves [last / k, last ×
-    /// k], and the band recentres on what was reported.
+    /// The first measurement is reported; then an event when the RTT leaves
+    /// ±RTT or the rate leaves [last / k, last × k], and the band recentres
+    /// on what was reported.
     #[test]
     fn a_band_reports_leaving_it_and_recentres() {
         let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
-        let now = a.now;
+        let now = settled(&a);
+        a.observe_quality(true);
+        assert_eq!(events(&mut a), [quality(0), quality(2)]);
         a.set_quality_band(Some(QualityBand {
             min_interval: None,
             ..QualityBand::new(Some(5 * MS), Some(2.0))
         }))
         .unwrap();
-        a.quality_sample(0, now);
-        a.quality_sample(2, now);
-        assert!(events(&mut a).is_empty(), "the first report has no event");
         // Within the band: 10 ± 5 ms, FAST / 2 to FAST x 2.
         set_srtt(&mut a, 0, 15 * MS);
         set_rate(&mut a, 0, FAST * 2);
-        a.quality_sample(0, now);
+        sample(&mut a, 0, now);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         set_srtt(&mut a, 0, 16 * MS);
-        a.quality_sample(0, now);
-        assert_eq!(events(&mut a), [quality(0, 16 * MS, FAST * 2)]);
+        sample(&mut a, 0, now);
+        assert_eq!(events(&mut a), [quality(0)]);
         // Recentred on 16 ms and 2 x FAST: 20 ms is within, half of FAST
         // below.
         set_srtt(&mut a, 0, 20 * MS);
-        a.quality_sample(0, now);
+        sample(&mut a, 0, now);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         set_rate(&mut a, 0, FAST / 2);
-        a.quality_sample(0, now);
-        assert_eq!(events(&mut a), [quality(0, 20 * MS, FAST / 2)]);
+        sample(&mut a, 0, now);
+        assert_eq!(events(&mut a), [quality(0)]);
         // A pipe's own band wins: one with the RTT half off reports no RTT.
         a.update_pipe(
             PipeId(2),
             &crate::PipeUpdate {
-                quality_band: crate::Change::Set(Some(QualityBand::new(None, Some(1e300)))),
+                quality_band: crate::Change::Set(QualityBand::new(None, Some(1e300))),
                 ..Default::default()
             },
         )
         .unwrap();
         set_srtt(&mut a, 2, 500 * MS);
-        a.quality_sample(2, now);
+        sample(&mut a, 2, now);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
-        // Off for pipe 0 under the session's band: no report, whatever
-        // its estimates do; following the session again reports anew.
+        // An empty band for pipe 0 under the session's: every measurement counts,
+        // at the default interval.
         a.update_pipe(
             PipeId(0),
             &crate::PipeUpdate {
-                quality_band: crate::Change::Set(None),
+                quality_band: crate::Change::Set(QualityBand::default()),
                 ..Default::default()
             },
         )
         .unwrap();
-        set_srtt(&mut a, 0, 500 * MS);
-        a.quality_sample(0, now);
+        sample(&mut a, 0, now + MS);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
+        let now = now + Duration::from_secs(1);
+        a.handle_timeout(now);
+        assert_eq!(events(&mut a), [quality(0)]);
         a.update_pipe(
             PipeId(0),
             &crate::PipeUpdate {
@@ -836,75 +1015,85 @@ mod tests {
             },
         )
         .unwrap();
-        a.quality_sample(0, now);
+        sample(&mut a, 0, now);
+        assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         set_srtt(&mut a, 0, 900 * MS);
-        a.quality_sample(0, now);
-        assert_eq!(events(&mut a), [quality(0, 900 * MS, FAST / 2)]);
+        sample(&mut a, 0, now);
+        assert_eq!(events(&mut a), [quality(0)]);
     }
 
     /// At most one event per pipe per `MinInterval`, with the latest values
-    /// when the interval ends; a pipe that went back into its band by
-    /// then reports nothing.
+    /// when the interval ends.
     #[test]
     fn min_interval_holds_reports_back_with_the_latest_values() {
         let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
-        let t0 = a.now;
+        let t0 = settled(&a);
+        a.now = t0;
         a.set_quality_band(Some(QualityBand::new(Some(5 * MS), None)))
             .unwrap();
-        a.quality_sample(0, t0);
-        set_srtt(&mut a, 0, 30 * MS);
-        a.quality_sample(0, t0);
-        assert_eq!(events(&mut a), [quality(0, 30 * MS, FAST)]);
-        // Out again 100 ms later: held until t0 + 1 s.
+        sample(&mut a, 0, t0);
+        assert_eq!(
+            events(&mut a),
+            Vec::<CoreEvent>::new(),
+            "nothing reads them"
+        );
+        a.observe_quality(true);
+        events(&mut a);
+        sample(&mut a, 0, t0);
+        let first = a.quality.as_deref().unwrap().pipes[&0].at.unwrap();
+        // Out 100 ms later: held until a second after the first.
         let t1 = t0 + 100 * MS;
         set_srtt(&mut a, 0, 50 * MS);
-        a.quality_sample(0, t1);
+        sample(&mut a, 0, t1);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
-        let due = t0 + Duration::from_secs(1);
+        let due = first + Duration::from_secs(1);
         assert!(a.poll_timeout().is_some_and(|t| t <= due));
         set_srtt(&mut a, 0, 60 * MS);
-        a.quality_sample(0, t1 + MS);
+        sample(&mut a, 0, t1 + MS);
         a.handle_timeout(due);
-        assert_eq!(events(&mut a), [quality(0, 60 * MS, FAST)]);
-        // Out and back within the interval: nothing at its end.
-        set_srtt(&mut a, 0, 90 * MS);
-        a.quality_sample(0, due + MS);
+        assert_eq!(events(&mut a), [quality(0)]);
+        // Centred on the 60 ms it had then.
         set_srtt(&mut a, 0, 62 * MS);
-        a.quality_sample(0, due + 2 * MS);
+        sample(&mut a, 0, due + 2 * MS);
         a.handle_timeout(due + Duration::from_secs(1));
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         assert!(a.quality.as_deref().unwrap().due.is_none());
     }
 
-    /// The floor: reported at once when set below it, the initial rate of
-    /// an unmeasured pipe counts 0, standby pipes do not count, and the
-    /// restore needs the ratio above the floor.
+    /// The floor: a sum below it is reported once, and not while a counted
+    /// pipe has an unknown rate; standby pipes do not count, and the restore
+    /// needs the ratio above the floor.
     #[test]
     fn the_capacity_floor_reports_crossings_once() {
-        // Pipe 2 has not measured its rate: only pipe 0 counts.
+        // Pipe 2 has not measured its rate.
         let (mut a, _) = two_pipes(Scheduler::SpreadEta, None, 0);
-        a.set_capacity_floor(Some(CapacityFloor::new(FAST + 1)))
+        a.now = settled(&a);
+        send_data(&mut a);
+        a.set_capacity_floor(Some(CapacityFloor::new(2 * FAST)))
             .unwrap();
-        assert_eq!(events(&mut a), [CoreEvent::CapacityBelow { rate: FAST }]);
+        assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
         let now = a.now;
-        // Measured, but not 1.25 x the floor yet: no event, and none again
-        // for the same state.
-        set_rate(&mut a, 2, FAST / 8);
+        set_rate(&mut a, 2, FAST / 2);
+        a.quality_sample(2, now);
+        let rate = FAST + FAST / 2;
+        assert_eq!(events(&mut a), [CoreEvent::CapacityBelow { rate }]);
+        // At the floor, but not 1.25 x it: no event, and none again for the
+        // same state.
+        set_rate(&mut a, 2, FAST);
         a.quality_sample(2, now);
         a.quality_sample(0, now);
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
-        set_rate(&mut a, 2, FAST / 2);
+        set_rate(&mut a, 2, FAST + FAST / 2);
         a.quality_sample(2, now);
-        assert_eq!(
-            events(&mut a),
-            [CoreEvent::CapacityRestored {
-                rate: FAST + FAST / 2
-            }]
-        );
+        let rate = 2 * FAST + FAST / 2;
+        assert_eq!(events(&mut a), [CoreEvent::CapacityRestored { rate }]);
 
         // Above the floor when set: nothing; a pipe becoming standby
         // leaves the sum, reported at the next timer, which is due at once.
         let (mut a, _) = two_pipes(Scheduler::SpreadEta, Some(FAST), 0);
+        a.handle_timeout(settled(&a));
+        send_data(&mut a);
+        events(&mut a);
         a.set_capacity_floor(Some(CapacityFloor::new(FAST + FAST / 2)))
             .unwrap();
         assert_eq!(events(&mut a), Vec::<CoreEvent>::new());
@@ -917,10 +1106,10 @@ mod tests {
         )
         .unwrap();
         let now = a.now;
-        assert_eq!(a.poll_timeout(), Some(now));
+        assert!(a.poll_timeout().is_some_and(|at| at <= now));
         a.handle_timeout(now);
         assert_eq!(events(&mut a), [CoreEvent::CapacityBelow { rate: FAST }]);
-        assert_ne!(a.poll_timeout(), Some(now));
+        assert!(a.quality_deadline().is_none_or(|at| at > now));
         // Back to two pipes: restored.
         a.update_pipe(
             PipeId(2),

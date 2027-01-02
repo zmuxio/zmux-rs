@@ -280,8 +280,8 @@ async fn race_once(kind: Kind, race: Race, seed: u64, grace: Duration) {
         Err(e) if e.is_cancelled() => assert_eq!(race, Race::Cancel, "seed {seed}"),
         Err(e) => panic!("seed {seed}: {kind:?} raced with {race:?}: the wait panicked: {e}"),
     }
-    local.close(VarInt::ZERO, b"").await;
-    peer.close(VarInt::ZERO, b"").await;
+    let _ = local.close(VarInt::ZERO, b"").await;
+    let _ = peer.close(VarInt::ZERO, b"").await;
     drop((l_send, l_recv, p_send, p_recv));
     watchdog(10, "closed", local.closing()).await;
     watchdog(10, "peer closed", peer.closing()).await;
@@ -398,7 +398,7 @@ fn cancelled_reads_and_writes_lose_nothing() {
         let t = (client.debug_tables(), server.debug_tables());
         assert!(t.0.waits == 0 && t.1.waits == 0, "stale waits: {t:?}");
         drop((recv, r_end, s_end));
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         drop((client, server));
         settle(base, 10, "end").await;
     });
@@ -464,7 +464,7 @@ fn cancelled_accepts_and_opens_lose_nothing() {
             cancelled > 10 && o_cancelled > 10,
             "cancellations: {cancelled} accepts, {o_cancelled} opens"
         );
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         drop((client, server));
         settle(base, 10, "end").await;
     });

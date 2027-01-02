@@ -73,7 +73,7 @@ pub fn feed_join(
                     st.carrier = Some(id);
                     id
                 }
-                Entered::SourceFull | Entered::Full => {
+                Entered::Full => {
                     fed.joined = Joined::Dropped;
                     return fed;
                 }

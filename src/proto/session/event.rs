@@ -3,7 +3,8 @@
 use crate::proto::frame::Dir;
 use crate::proto::params::{Features, Role};
 
-use super::pipes::{DirectionState, OutboundState, PipeHalf, PrioritySource};
+use super::pipes::{DirectionState, OutboundState, PipeHalf};
+use super::stats::SettingSource;
 use super::stream::StreamKey;
 use super::{LaneId, PipeFailure, PipeId, SessionError};
 
@@ -14,15 +15,6 @@ use super::{LaneId, PipeFailure, PipeId, SessionError};
 #[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum CoreEvent {
-    /// The sending direction committed its first protocol RTT sample.
-    PipeFirstRtt(PipeId),
-    /// The sending direction ended permanently before any future RTT sample.
-    PipeSendEnded {
-        /// The ended attachment.
-        pipe: PipeId,
-        /// The pipe failure, if it ended abruptly.
-        failure: Option<PipeFailure>,
-    },
     /// The deferred pre-shared key derived the join keys: joins may go.
     JoinKeysReady,
     /// The Session Locators the session accepts changed with an epoch: a listener updates
@@ -96,6 +88,10 @@ pub enum CoreEvent {
     },
     /// An observed member reached its byte rotation threshold.
     MemberRotationDue,
+    /// What covers a direction, which attachment a join may replace, or the
+    /// network under a pipe changed without a change of a pipe's state, or
+    /// the session started to close.
+    CapacityChanged,
     /// A pipe direction changed state.
     PipeState {
         /// The attachment.
@@ -147,7 +143,7 @@ pub enum CoreEvent {
         /// The weight.
         weight: u64,
         /// Where the priority comes from.
-        source: PrioritySource,
+        source: SettingSource,
     },
     /// The effective hold of an attachment or its source set changed.
     PipeHold {
@@ -175,18 +171,19 @@ pub enum CoreEvent {
         /// Saturated now.
         saturated: bool,
     },
-    /// An outbound pipe's estimates left its quality band
-    /// ([`super::SessionCore::set_quality_band`]): the
-    /// band now centres on these values. At most one per pipe per
-    /// `min_interval`, the latest values winning.
+    /// A pipe has new measurements. It means only: read the pipe's statistics
+    /// again. The first measurement is reported too, and a new subscriber is
+    /// told once about every pipe that already has some. Unread events merge
+    /// into one per pipe. There is at most one per pipe per second unless its
+    /// quality band says otherwise.
     PipeQualityChanged {
-        /// The attachment.
+        /// The pipe.
         pipe: PipeId,
-        /// The smoothed RTT; `None` before the first sample.
-        smoothed_rtt: Option<std::time::Duration>,
-        /// The delivery rate `R_p` in bytes per second; `None` before it was
-        /// measured, or without pipe acknowledgement.
-        delivery_rate: Option<u64>,
+    },
+    /// The answer to a [`super::SessionCore::ping_pipe`] arrived.
+    PipePingAnswered {
+        /// The pipe.
+        pipe: PipeId,
     },
     /// The outbound capacity, the sum of the delivery rates of the usable
     /// non-standby outbound pipes, fell below the floor

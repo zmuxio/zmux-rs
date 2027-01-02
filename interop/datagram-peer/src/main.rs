@@ -36,13 +36,11 @@ fn cfg() -> Config {
 }
 
 fn stats(s: &Session) {
+    let details = s.diagnostics().datagrams;
     let s = s.stats();
     println!(
         "STATS sent={} sentch={} recv={} recvch={}",
-        s.datagrams_sent,
-        s.datagrams_sent_channel,
-        s.datagrams_received,
-        s.datagrams_received_channel
+        s.datagrams.sent, details.sent_natively, s.datagrams.received, details.received_natively
     );
 }
 

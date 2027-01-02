@@ -33,6 +33,7 @@ struct Undo {
     late: f64,
     attempts: u64,
     cooling: Option<(Cooling<Point>, Option<u64>)>,
+    prior_fault: Option<Instant>,
     recovery: Option<(RecoveryCadence, RecoveryCadence)>,
     rounds: Vec<CooldownReason>,
     /// At most one round per key: an outage stands for one failure.
@@ -105,6 +106,7 @@ impl OutageJournal {
         {
             undo.rounds.clear();
             undo.cooling = Some((entry.cooling.clone(), None));
+            undo.prior_fault = entry.last_fault;
         }
     }
 
@@ -129,6 +131,7 @@ impl OutageJournal {
             if let Some(entry) = entries.get_mut(key).filter(|entry| entry.id == undo.id)
                 && entry.cooling.local.map(|local| local.episode) == Some(episode)
             {
+                entry.last_fault = undo.prior_fault;
                 restore(cache, key, entry, prior, episode, now);
                 for reason in rounds {
                     defer(&mut undo.deferred, reason);
@@ -190,12 +193,16 @@ impl OutageJournal {
             if let Some((prior, Some(episode))) = undo.cooling
                 && entry.cooling.local.map(|local| local.episode) == Some(episode)
             {
+                entry.last_fault = undo.prior_fault;
                 restore(cache, &key, entry, prior, episode, now);
             }
             if let Some((prior, after)) = undo.recovery
-                && entry.recovery == after
+                && entry.recovery.same_round(after)
             {
                 entry.recovery = prior;
+                if let Some(at) = cache.changed_since(prior.drawn_at()) {
+                    entry.recovery.end_early(at);
+                }
             }
         }
         drop(entries);
@@ -220,16 +227,17 @@ fn restore(
     now: Clock,
 ) {
     entry.cooling = prior;
-    entry.last_fault = entry.prior_fault.take();
-    if cache.0.cooldown_events.receiver_count() != 0 {
-        let _ = cache.0.cooldown_events.send(CooldownEvent::Retracted {
-            key: key.into(),
-            episode,
-            level: entry.cooling.level.unsigned_abs(),
-            retry_at: entry.cooling.active(now.mono),
-            retracted_at: now.mono,
-        });
+    let began = entry.cooling.local.map(|local| local.at);
+    if let Some(at) = cache.changed_since(began) {
+        entry.cooling.end_early(at);
     }
+    cache.0.publish(|| CooldownEvent::Retracted {
+        key: key.into(),
+        episode,
+        level: entry.cooling.level.unsigned_abs(),
+        retry_at: entry.cooling.active(now.mono),
+        retracted_at: now.mono,
+    });
 }
 
 #[derive(Debug)]

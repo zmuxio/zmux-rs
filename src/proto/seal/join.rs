@@ -17,6 +17,7 @@ use super::crypto::session_crypto_hash;
 use super::group::{Group, GroupInitiator, SharedSecrets, combine};
 use super::payload::{
     JOIN_HELLO_KNOWN, JOIN_HELLO_REQUIRED, JOIN_REPLY_KNOWN, JOIN_REPLY_REQUIRED, KEY_SHARE_ITEM,
+    key_share_position,
 };
 use super::wire::{cut_unit, frame, message_tail, put_varint, short, shortest_varint};
 use super::{
@@ -337,12 +338,14 @@ fn outgoing_payload(
 ) -> Result<Payload, Error> {
     let append_share = || {
         let value_len = crate::proto::varint::len(group) + share.len();
+        let (before, after) = given.split_at(key_share_position(given));
         let mut out = Vec::with_capacity(given.len() + 8 + value_len);
-        out.extend_from_slice(given);
+        out.extend_from_slice(before);
         put_varint(&mut out, KEY_SHARE_ITEM);
         put_varint(&mut out, value_len as u64);
         put_varint(&mut out, group);
         out.extend_from_slice(share);
+        out.extend_from_slice(after);
         out
     };
     #[cfg(feature = "test-hooks")]

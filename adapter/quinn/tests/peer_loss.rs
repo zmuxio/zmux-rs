@@ -15,7 +15,7 @@ use zmux::__private::atomic::AtomicU64;
 
 use quinn::udp::{RecvMeta, Transmit};
 use quinn::{AsyncUdpSocket, Runtime, TokioRuntime, UdpPoller};
-use zmux::{Chunk, Config, Listener, ListenerConfig, QualitySource, Session};
+use zmux::{Chunk, Config, Listener, ListenerConfig, Session};
 use zmux_quinn::{Carrier, Options};
 
 /// Drops every eighth full-sized packet it sends.
@@ -128,11 +128,11 @@ async fn download_reports_loss(pause: Duration) {
         loop {
             assert_ne!(recv.read(&mut buf).await.unwrap(), Some(0));
             let loss = client
-                .observation()
-                .pipe_stats()
+                .snapshot()
+                .pipes
                 .into_iter()
-                .filter_map(|pipe| pipe.receive_quality?.physical_loss)
-                .find(|loss| loss.value.lost != 0);
+                .filter_map(|pipe| pipe.receive.map(|receive| receive.loss))
+                .find(|loss| loss.get().is_some_and(|loss| loss.lost != 0));
             if let Some(loss) = loss {
                 break loss;
             }
@@ -141,13 +141,9 @@ async fn download_reports_loss(pause: Duration) {
     let loss = tokio::time::timeout(Duration::from_secs(30), observed)
         .await
         .expect("the client saw no peer loss");
-    assert_eq!(loss.source, QualitySource::Peer);
-    assert!(loss.value.rate().unwrap() <= 0.5, "{loss:?}");
-    assert!(
-        loss.value.interval >= Duration::from_millis(900),
-        "{loss:?}"
-    );
-    assert!(loss.at <= Instant::now(), "{loss:?}");
+    assert!(loss.get().unwrap().rate() <= 0.5, "{loss:?}");
+    assert!(loss.interval() >= Duration::from_millis(900), "{loss:?}");
+    assert!(loss.at().unwrap() <= Instant::now(), "{loss:?}");
     download.abort();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
 }

@@ -23,7 +23,8 @@ accepted).
 - `candidate(connect, url, options)` and `candidate_tls(url, tls, options)`:
   `zmux::control::Candidate`s for carrier modes, over a connection of the
   application's or over TLS by rustls. `connect` yields each connection
-  with its `zmux::CarrierInfo`, as `dial_over` takes them.
+  with its `zmux::CarrierInfo`, as `dial_over` takes them, and is given the
+  origin to connect to, which a redirect may upgrade from `ws` to `wss`.
 
 A request head ends with an empty line after CRLF or bare LF line endings,
 as HTTP/1.1 parsers accept.
@@ -64,6 +65,11 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::defau
 # Ok(())
 # }
 ```
+
+With the feature `blocking`, `zmux_websocket::blocking` has the carriers of
+`zmux::blocking` sessions on threads: `dial`, `dial_tls`, `serve` and
+`serve_tls`, and `client` and `upgrade` for the handshake on a carrier of the
+application's. `Options`, redirects and answers are the same.
 
 An HTTP/2 server embedding `accept_request` takes the optional
 `UpgradeFlush::take(&mut response)` receipt and sends it after flushing

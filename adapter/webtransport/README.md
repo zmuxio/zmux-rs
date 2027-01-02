@@ -53,10 +53,11 @@ The carrier wires:
   `config.multipath.pipe_auth` with `exporter: true` and Bound joins, declared secure with a Binding of the
   connection, not the stream (behind a front end that
   terminates TLS, use a PSK);
-- flow control for lanes: the peer may open `LaneWindows::lanes` lanes at once,
-  and the connection's receive window covers that many stream windows and a
-  pipe's own, charged to the listener's memory budget, or to the zmux
-  session's own without a listener; `Options::transport_config` gives the
+- flow control: the peer may open `LaneWindows::lanes` lanes at once. The
+  connection's receive window starts small and grows while it holds the peer
+  back, up to `LaneWindows::max_receive_window`, charged to the listener's
+  memory budget, or to the zmux session's own without a listener;
+  `Options::transport_config` gives the
   endpoints the matching transport parameters;
 - failure signalling: a stream zmux drops without ending it is reset (or
   stopped) with `ZMUX_CARRIER_FAILED`, and a session that ends under a pipe

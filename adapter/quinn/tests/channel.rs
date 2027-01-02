@@ -135,7 +135,7 @@ async fn borrowed_connections_share_routing_and_leave_close_to_the_host() {
         let (_send, mut recv) = host.accept_bi().await.unwrap();
         assert_eq!(recv.read_to_end(64).await.unwrap(), b"host stream");
 
-        tokio::join!(
+        let _ = tokio::join!(
             client_a.close(zmux::VarInt::ZERO, b""),
             client_b.close(zmux::VarInt::ZERO, b"")
         );
@@ -176,18 +176,14 @@ async fn native_datagram_capacity_routing_and_cancellation() {
             let _ = arrived.send(frame);
         }));
 
-        let (limit, room) = outbound.datagram_capacity();
-        assert_eq!(limit, room);
+        let (hard, room) = outbound.datagram_capacity();
+        assert_eq!(hard, Some(1452 - 38));
+        assert!(room <= hard.unwrap());
         assert_eq!(Some(room), cc.max_datagram_size());
-        let payload = vec![0xa5; limit - 3];
+        let payload = vec![0xa5; room - 3];
         let frame = Bytes::from(zmux::__private::frame::channel::encode(Some(64), &payload));
-        assert_eq!(frame.len(), limit);
-        assert!(
-            outbound
-                .send(Bytes::from(vec![0; limit + 1]))
-                .await
-                .is_err()
-        );
+        assert_eq!(frame.len(), room);
+        assert!(outbound.send(Bytes::from(vec![0; room + 1])).await.is_err());
         outbound.send(frame.clone()).await.unwrap();
         let received = received.recv().await.unwrap();
         assert_eq!(&received[..], &frame[2..]);
@@ -196,7 +192,7 @@ async fn native_datagram_capacity_routing_and_cancellation() {
 
         // This runtime has one thread. No background task can drain the
         // transport queue while we fill it and poll the waiting send.
-        while cc.datagram_send_buffer_space() >= limit {
+        while cc.datagram_send_buffer_space() >= room {
             cc.send_datagram(frame.clone()).unwrap();
         }
         let space = cc.datagram_send_buffer_space();
@@ -268,17 +264,9 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
             .await
             .unwrap();
         pipe.wait_attached().await.unwrap();
+        assert_eq!(pipe.stats().record_mode, Some(zmux::RecordMode::Bound));
         assert_eq!(
-            pipe.stats().unwrap().record_mode,
-            Some(zmux::RecordMode::Bound)
-        );
-        assert_eq!(
-            receiver
-                .pipe(pipe.id())
-                .unwrap()
-                .stats()
-                .unwrap()
-                .record_mode,
+            receiver.pipe(pipe.id()).unwrap().stats().record_mode,
             Some(zmux::RecordMode::Bound)
         );
         let bootstrap = sender.pipe(zmux::PipeId::new(0)).unwrap();
@@ -289,12 +277,12 @@ async fn bound_pipe_datagrams_use_its_physical_quic_connection() {
             .try_send_datagram(data.clone(), zmux::DatagramSendOptions::default())
             .unwrap();
         assert_eq!(receiver.receive_datagram().await.unwrap(), data);
-        assert_eq!(sender.stats().datagrams_sent_channel, 1);
-        assert_eq!(receiver.stats().datagrams_received_channel, 1);
+        assert_eq!(sender.diagnostics().datagrams.sent_natively, 1);
+        assert_eq!(receiver.diagnostics().datagrams.received_natively, 1);
         assert_eq!(initial.stats().frame_tx.datagram, 0);
         assert_eq!(bound.stats().frame_tx.datagram, 1);
         assert_eq!(bound_peer.stats().frame_rx.datagram, 1);
-        sender.close(zmux::VarInt::ZERO, b"").await;
+        let _ = sender.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -326,14 +314,13 @@ async fn quic_datagrams_disabled_locally_fall_back_to_records() {
         // client's connection takes none, so the server's go in records.
         // quinn sends no QUIC datagrams where its own configuration takes
         // none: both directions go in records.
-        assert_eq!((c.datagrams_sent_channel, s.datagrams_sent_channel), (0, 0));
-        assert_eq!(
-            (s.datagrams_received_channel, c.datagrams_received_channel),
-            (0, 0)
-        );
-        assert!(c.datagrams_dropped_send == 0 && s.datagrams_dropped_send == 0);
-        assert_eq!((c.datagrams_received, s.datagrams_received), (20, 20));
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        for session in [&cs, &ss] {
+            let details = session.diagnostics().datagrams;
+            assert_eq!((details.sent_natively, details.received_natively), (0, 0));
+        }
+        assert!(c.datagrams.dropped_sending == 0 && s.datagrams.dropped_sending == 0);
+        assert_eq!((c.datagrams.received, s.datagrams.received), (20, 20));
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("deadline");
@@ -390,8 +377,8 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
             }
         }
         for (cs, ss) in &pairs {
-            assert_eq!(cs.stats().datagrams_received_channel, 10);
-            assert_eq!(ss.stats().datagrams_received_channel, 10);
+            assert_eq!(cs.diagnostics().datagrams.received_natively, 10);
+            assert_eq!(ss.diagnostics().datagrams.received_natively, 10);
         }
         assert_eq!(client.datagrams().dropped(), 0);
         assert_eq!(server.datagrams().dropped(), 0);
@@ -400,7 +387,7 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         // owns the registration.
         let (cs, ss) = pairs.remove(0);
         let retired_pipe = ss.pipe(zmux::PipeId::new(0)).unwrap();
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         assert!(matches!(
             ss.closed().await,
             zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -427,9 +414,116 @@ async fn sessions_sharing_a_connection_get_their_own_channel_datagrams() {
         )
         .unwrap();
         assert_eq!(&ss.receive_datagram().await.unwrap()[..], b"still");
-        assert_eq!(ss.stats().datagrams_received_channel, 11);
+        assert_eq!(ss.diagnostics().datagrams.received_natively, 11);
         assert_eq!(server.datagrams().dropped(), 1);
     })
     .await
     .expect("deadline");
+}
+
+#[test]
+fn stale_first_mtu_does_not_cap_later_datagrams() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use zmux_quinn::parts::{DatagramConn, Datagrams};
+
+    struct Path(AtomicUsize, Option<usize>);
+    impl DatagramConn for Path {
+        fn datagram_limit(&self) -> Option<usize> {
+            self.1
+        }
+        fn max_datagram_size(&self) -> Option<usize> {
+            Some(self.0.load(Ordering::Relaxed))
+        }
+        fn send_datagram(&self, _: Bytes) -> impl Future<Output = std::io::Result<()>> + Send {
+            std::future::pending()
+        }
+        fn deliver(
+            &self,
+            _: zmux::adapter::ChannelDemux,
+        ) -> impl Future<Output = ()> + Send + 'static {
+            std::future::pending()
+        }
+    }
+    for limit in [None, Some(1300)] {
+        let paths = Datagrams::with(Path(AtomicUsize::new(1200), limit));
+        let channel = paths.channel(0);
+        let sibling = paths.channel(4);
+        for (mtu, bound) in [
+            (1200, 1300),
+            (900, 1300),
+            (0, 1300),
+            (1350, 1350),
+            (900, 1300),
+        ] {
+            paths.conn().0.store(mtu, Ordering::Relaxed);
+            assert_eq!(channel.datagram_capacity(), (limit.map(|_| bound), mtu));
+            assert_eq!(sibling.datagram_capacity(), (limit.map(|_| bound), mtu));
+        }
+    }
+}
+
+#[tokio::test]
+async fn large_datagrams_reach_the_peer_in_records() {
+    tokio::time::timeout(Duration::from_secs(5), async {
+        let quic = Quic::new(true);
+        let (cc, sc) = quic.connect(quic.server.local_addr().unwrap()).await;
+        let (client, server, _carrier) = sessions(cc, sc).await;
+        for (tx, rx) in [(&client, &server), (&server, &client)] {
+            let data = Bytes::from(vec![42; 4096]);
+            tx.try_send_datagram(data.clone(), zmux::DatagramSendOptions::default())
+                .unwrap();
+            assert_eq!(rx.receive_datagram().await.unwrap(), data);
+            assert_eq!(tx.diagnostics().datagrams.sent_natively, 0);
+            assert_eq!(rx.diagnostics().datagrams.received_natively, 0);
+            assert_eq!(tx.stats().datagrams.dropped_sending, 0);
+        }
+    })
+    .await
+    .expect("large datagram delivery");
+}
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+#[tokio::test]
+async fn peer_udp_and_frame_limits_bound_native_datagrams() {
+    use std::sync::Arc;
+    tokio::time::timeout(DEADLINE, async {
+        let (client, server) = common::tls_configs("localhost", zmux::next_protos(b""));
+        let opts = Options::default();
+        let server = zmux_quinn::server_config(server, &opts).unwrap();
+        let mut endpoint = quinn::EndpointConfig::default();
+        endpoint.max_udp_payload_size(1250).unwrap();
+        let server = quinn::Endpoint::new(
+            endpoint,
+            Some(server),
+            std::net::UdpSocket::bind("127.0.0.1:0").unwrap(),
+            Arc::new(quinn::TokioRuntime),
+        )
+        .unwrap();
+        let mut client = zmux_quinn::client_config(client, &opts).unwrap();
+        let mut transport = opts.transport_config();
+        transport.datagram_receive_buffer_size(Some(1000));
+        client.transport_config(Arc::new(transport));
+        let quic = Quic {
+            server,
+            client: common::client_endpoint(client),
+        };
+        let (cc, sc) = quic.connect(quic.server.local_addr().unwrap()).await;
+        for (conn, expected) in [(&cc, 1250 - 38), (&sc, 1000 - 9)] {
+            let channel = zmux_quinn::ConnectionDatagrams::new(conn.clone(), 1452).channel(0);
+            let (hard, room) = channel.datagram_capacity();
+            assert_eq!(hard, Some(expected));
+            assert_eq!(Some(room), conn.max_datagram_size());
+            assert!(room <= expected);
+        }
+        let (client, server, _carrier) = sessions(cc, sc).await;
+        for (tx, rx) in [(&client, &server), (&server, &client)] {
+            let data = Bytes::from(vec![7; 1300]);
+            tx.try_send_datagram(data.clone(), zmux::DatagramSendOptions::default())
+                .unwrap();
+            assert_eq!(rx.receive_datagram().await.unwrap(), data);
+            assert_eq!(tx.diagnostics().datagrams.sent_natively, 0);
+        }
+    })
+    .await
+    .expect("peer-limited delivery");
 }

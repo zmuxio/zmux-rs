@@ -317,13 +317,13 @@ async fn the_peer_close_and_the_carrier_end_do_not_abort_the_local_close() {
         .unwrap();
 
         let local = tokio::spawn(async move {
-            client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1).await;
+            let _ = client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1).await;
             client.closed().await;
         });
         let (close, should_close) = oneshot::channel();
         let peer = tokio::spawn(async move {
             should_close.await.unwrap();
-            server.close(PEER_CLOSE.0, PEER_CLOSE.1).await;
+            let _ = server.close(PEER_CLOSE.0, PEER_CLOSE.1).await;
         });
         scenario
             .check(|| close.send(()).unwrap(), async { local.await.unwrap() })
@@ -356,7 +356,7 @@ async fn blocking_peer_close_and_carrier_end_do_not_abort_the_local_close() {
             .expect("the peer established its session");
             peer_ready.send(()).unwrap();
             should_close.blocking_recv().unwrap();
-            server.close(PEER_CLOSE.0, PEER_CLOSE.1);
+            let _ = server.close(PEER_CLOSE.0, PEER_CLOSE.1);
             let _ = peer_done.send(());
         });
         let local = std::thread::spawn(move || {
@@ -371,7 +371,7 @@ async fn blocking_peer_close_and_carrier_end_do_not_abort_the_local_close() {
             // writer builds the first record. Wait until the peer has consumed
             // our parameters so the close gate cannot hold up its handshake.
             peer_established.blocking_recv().unwrap();
-            client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1);
+            let _ = client.close(LOCAL_CLOSE.0, LOCAL_CLOSE.1);
             client.closed().unwrap();
             let _ = done.send(());
         });

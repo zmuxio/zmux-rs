@@ -124,7 +124,7 @@ async fn a_third_party_reads_one_hello_and_nothing_else() {
                 "{mode:?} {name}: bytes after {n} of Hello"
             );
             assert_ne!(
-                pipe.stats().and_then(|s| s.outbound),
+                pipe.stats().send.map(|s| s.state),
                 Some(zmux::OutboundState::Active),
                 "{mode:?} {name}: ACTIVE without a Reply"
             );
@@ -139,7 +139,7 @@ async fn a_third_party_reads_one_hello_and_nothing_else() {
             let mut b = [0; 4];
             r.read_exact(&mut b).await.unwrap();
             assert_eq!(&b, b"real", "{mode:?} {name}");
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
     }
 }
@@ -176,7 +176,7 @@ async fn a_bound_join_through_a_relay_fails_at_the_acceptor() {
             .unwrap()
             .is_err()
     );
-    assert_eq!(server.stats().join_auth_failures, 1);
+    assert_eq!(server.diagnostics().joins.not_authentic, 1);
     let _ = CarrierExporter::new(|_, _, _| false);
 }
 
@@ -409,15 +409,15 @@ async fn a_sealed_end_at_a_record_boundary_is_a_failure() {
     fin.store(true, SeqCst);
     until("the end to fail the pipe", &|| {
         server
-            .observation()
-            .pipe_stats()
+            .snapshot()
+            .pipes
             .iter()
             .find(|p| p.pipe == id)
-            .is_none_or(|p| p.outbound == Some(zmux::OutboundState::Failed))
+            .is_none_or(|p| p.send.as_ref().map(|s| s.state) == Some(zmux::OutboundState::Failed))
     })
     .await;
     until("the lost data to be sent again", &|| {
-        client.stats().bytes_reinjected > 0
+        client.diagnostics().bytes_reinjected > 0
     })
     .await;
     assert!(!reader.is_finished(), "the stream saw an end");
@@ -479,7 +479,7 @@ async fn a_bound_hello_without_a_binding_is_refused_as_auth() {
         .unwrap();
     assert!(joined.is_err());
     assert_eq!(reason.lock().unwrap().as_str(), "auth");
-    assert_eq!(server.stats().join_auth_failures, 1);
+    assert_eq!(server.diagnostics().joins.not_authentic, 1);
 }
 
 // ---- sans-IO: the Hello on the wire ------------------------------------------------------
@@ -551,7 +551,7 @@ fn a_replay_on_another_path_moves_nothing() {
         open(&mut p.b, &hello, &[], now),
         OpenedHello::Close
     ));
-    assert_eq!(p.b.stats().join_replays, 1);
+    assert_eq!(p.b.diagnostics().joins.replayed, 1);
     assert_eq!(p.b.state(), State::Active);
 }
 
@@ -580,7 +580,7 @@ fn a_bound_hello_does_not_verify_on_another_carrier() {
         open(&mut p.b, &hello, &[6; 32], now),
         OpenedHello::AuthFailed
     ));
-    assert_eq!(p.b.stats().join_auth_failures, 1);
+    assert_eq!(p.b.diagnostics().joins.not_authentic, 1);
     assert!(
         matches!(
             p.b.poll_event(),
@@ -874,14 +874,14 @@ async fn refused_joins_stall_for_the_listeners_join_timeout() {
     assert_eq!(*reasons.lock().unwrap(), ["malformed", "auth"]);
 }
 
-/// A carrier from a source that holds its share is closed at once, before anything is
+/// A carrier from a source that holds every slot is closed at once, before anything is
 /// read and without the reject policy, and counted as refused.
 #[tokio::test(start_paused = true)]
-async fn a_carrier_over_its_source_limit_is_closed_at_once() {
+async fn a_carrier_without_a_slot_is_closed_at_once() {
     let reasons = Arc::new(std::sync::Mutex::new(Vec::new()));
     let seen = reasons.clone();
     let mut lc = ListenerConfig::default();
-    lc.limits.max_pending_per_source = 3;
+    lc.limits.max_pending = Some(3);
     lc.limits.handshake_timeout = Some(Duration::from_millis(500));
     lc.limits.first_record_timeout = Duration::from_secs(60);
     lc.on_reject = Some(OnReject::new(move |i| {
@@ -889,7 +889,7 @@ async fn a_carrier_over_its_source_limit_is_closed_at_once() {
         RejectAction::Stall
     }));
     let listener = Listener::new(config(), lc).expect("valid listener configuration");
-    // Three silent carriers hold the source's slots; the fourth is over.
+    // Three silent carriers hold the slots; the fourth finds none.
     let start = tokio::time::Instant::now();
     let mut held = Vec::new();
     for _ in 0..4 {

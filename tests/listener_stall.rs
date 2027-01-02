@@ -165,7 +165,8 @@ async fn a_slow_reject_policy_does_not_extend_the_blocking_stall() {
                     Err(zmux::__private::listener::Refused::error(error, pipe))
                 })
             });
-            let l = b::Listener::new(config, limits, transform).unwrap();
+            let hooks = transform.map_or_else(b::ListenerHooks::default, Into::into);
+            let l = b::Listener::new(config, limits, hooks).unwrap();
             let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
             let mut near = std::net::TcpStream::connect(socket.local_addr().unwrap()).unwrap();
             near.set_read_timeout(Some(LIMIT)).unwrap();

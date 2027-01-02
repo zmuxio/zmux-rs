@@ -17,7 +17,7 @@ pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 pub type Credential = (u64, Vec<u8>);
 
 /// What a [`Verifier`] is told about a peer.
-#[derive(Debug, Clone, Copy)]
+#[derive(Clone, Copy)]
 #[non_exhaustive]
 pub struct VerifyInput<'a> {
     /// The role expected of the peer: [`Role::Server`] when a client verifies message 2,
@@ -36,6 +36,24 @@ pub struct VerifyInput<'a> {
     /// The local application's label of the listener or the dial, as SNI or ALPN would
     /// select: the host's own, never sent.
     pub local_context: &'a [u8],
+}
+
+impl std::fmt::Debug for VerifyInput<'_> {
+    /// Of the credential only its type and length.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("VerifyInput")
+            .field("role", &self.role)
+            .field("profile", &self.profile)
+            .field("peer_static", &self.peer_static)
+            .field("psk_identity", &self.psk_identity)
+            .field(
+                "credential",
+                &self.credential.map(|(kind, bytes)| (kind, bytes.len())),
+            )
+            .field("peer_app_data", &self.peer_app_data)
+            .field("local_context", &self.local_context)
+            .finish()
+    }
 }
 
 impl<'a> VerifyInput<'a> {
@@ -59,7 +77,7 @@ impl<'a> VerifyInput<'a> {
 
 /// Application handshake data of one message: opaque bytes with the message that
 /// carried them and what that message protects.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct AppData {
     /// Message 1, 2 or 3.
     pub message: u8,
@@ -75,6 +93,18 @@ pub struct AppData {
     /// the peer passed. Data of message 3 is not to be acted on with side effects before
     /// the server has admitted the client.
     pub authenticated: bool,
+}
+
+impl std::fmt::Debug for AppData {
+    /// Of the bytes only their number: they may be confidential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AppData")
+            .field("message", &self.message)
+            .field("data", &self.data.len())
+            .field("forward_secret", &self.forward_secret)
+            .field("authenticated", &self.authenticated)
+            .finish()
+    }
 }
 
 impl AppData {
@@ -387,18 +417,12 @@ pub trait Signer: Send + Sync {
     /// Signs `message`, the M of the proof; the signature has the `KeyAlg`'s length.
     fn sign<'a>(&'a self, message: &'a [u8]) -> BoxFuture<'a, std::io::Result<Vec<u8>>>;
 
-    /// Signs message 2 with a guard that holds the execution permit. A signer
-    /// dispatching work to another executor must move the guard to its actual
-    /// completion callback, including when the caller stops waiting.
-    fn sign_with_worker<'a>(
-        &'a self,
-        message: &'a [u8],
-        worker: std::sync::Arc<dyn Send + Sync>,
-    ) -> BoxFuture<'a, std::io::Result<Vec<u8>>> {
-        Box::pin(async move {
-            let _worker = worker;
-            self.sign(message).await
-        })
+    /// Whether [`Signer::sign`] computes the signature in this process, in
+    /// the call itself: it then counts as part of the reply's computation
+    /// ([`HandshakeLimits`](crate::HandshakeLimits)). `false` by default: no
+    /// permit is held while such a signer works, and it bounds its own work.
+    fn computes(&self) -> bool {
+        false
     }
 }
 
@@ -414,6 +438,10 @@ impl Signer for KeySigner {
     fn sign<'a>(&'a self, message: &'a [u8]) -> BoxFuture<'a, std::io::Result<Vec<u8>>> {
         let sig = self.0.sign(message).map_err(std::io::Error::other);
         Box::pin(async move { sig })
+    }
+
+    fn computes(&self) -> bool {
+        true
     }
 }
 

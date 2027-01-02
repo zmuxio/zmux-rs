@@ -456,9 +456,8 @@ impl Outbound {
         if !self.out.is_empty() || self.shutdown_pending() || !core.wants_write(id) {
             return false;
         }
-        let blocking = self.calls == Calls::Blocking;
         #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
-        if !blocking {
+        if self.calls != Calls::Blocking {
             core.count_work(|mut work| {
                 work.batch_rents += 1;
                 work
@@ -484,7 +483,7 @@ impl Outbound {
         self.out.set_max_len(batch);
         if self.framing == Framing::Records {
             // Each message must fit a call even if the carrier can group several.
-            let limit = core.write_call_limit(id.pipe, batch, blocking, input, now);
+            let limit = core.write_call_limit(id.pipe, batch, input, now);
             #[cfg(feature = "tokio")]
             let limit = if self
                 .chunks
@@ -500,7 +499,7 @@ impl Outbound {
             // The ordinary selection and its proposed Flush boundaries share
             // the current carrier write opportunity.
             self.out
-                .set_max_len(core.write_call_limit(id.pipe, batch, blocking, input, now));
+                .set_max_len(core.write_call_limit(id.pipe, batch, input, now));
         }
         let t = core.poll_transmit(id, now, &mut self.out);
         self.restart();
@@ -523,7 +522,7 @@ impl Outbound {
             self.shutdown = Shutdown::Pending;
         }
         let left = self.out.len();
-        let limit = core.write_call_limit(id.pipe, left, blocking, input, now);
+        let limit = core.write_call_limit(id.pipe, left, input, now);
         self.call_limit = self
             .cached
             .set(left, limit, input, now, core.latency_budget());
@@ -1085,7 +1084,10 @@ mod tests {
         assert_eq!(out.fund_batch(&core, record * 3), record * 3);
         assert_eq!(budget.used() - start, (2 * record) as u64);
         assert_eq!(budget.snapshot().carrier_backing, (2 * record) as u64);
-        assert_eq!(core.stats().memory.carrier_committed, (2 * record) as u64);
+        assert_eq!(
+            core.diagnostics().memory.carrier_committed,
+            (2 * record) as u64
+        );
         out.release();
         assert_eq!(budget.snapshot().carrier_backing, 0);
         assert_eq!(budget.used(), start);
@@ -1131,10 +1133,29 @@ mod tests {
     #[test]
     fn progress_reports_what_changes_the_cores_write_state() {
         let now = Instant::now();
-        let mut core = Core::new(Config::default(), Role::Client, None, now).unwrap();
         let id = PipeId(0);
-        core.attach_pipe(id, Framing::ByteStream, now);
-        let writable = |c: &Core| c.pipe_info(id).is_some_and(|p| p.writable);
+        let [mut core, mut peer] = [Role::Client, Role::Server].map(|role| {
+            let mut core = Core::new(Config::default(), role, None, now).unwrap();
+            core.attach_pipe(id, Framing::ByteStream, now);
+            core
+        });
+        let mut tx = TransmitBuf::default();
+        for to_peer in [true, false, true, false] {
+            let (from, to) = if to_peer {
+                (&mut core, &mut peer)
+            } else {
+                (&mut peer, &mut core)
+            };
+            from.poll_transmit(id, now, &mut tx);
+            from.pipe_written(id, tx.stream_len(), now);
+            let mut wire = Vec::new();
+            tx.copy_to_vec(&mut wire);
+            assert_eq!(to.receive_in_place(id, &wire, now), wire.len());
+        }
+        let writable = |c: &Core| {
+            c.pipe_stats(id)
+                .is_some_and(|p| p.send.as_ref().unwrap().writable)
+        };
         let mut p = Progress::default();
         // Non-blocking calls that took everything: nothing to tell.
         p.returned(now, now, 100, false);

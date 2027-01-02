@@ -309,11 +309,14 @@ const fn pad_for(n: usize, pad_to: usize, multiple: usize, pad: usize) -> usize 
 }
 
 /// What a [`HandshakeShaper`] is told of a message. It is not told a size.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct HandshakeView {
     /// The kind of carrier; `None` for one of no listed kind.
     pub kind: Option<CarrierKind>,
+    /// The label that this endpoint has for the carrier when the message is
+    /// written, for an accepted one that of its admission. It is never sent.
+    pub variant: Option<Arc<str>>,
     /// The handshake: `establish` or `join`.
     pub handshake: &'static str,
     /// The message: `hello`, `reply`, `finish`, `hello_early` or `confirm`.
@@ -325,11 +328,13 @@ impl HandshakeView {
     #[must_use]
     pub const fn new(
         kind: Option<CarrierKind>,
+        variant: Option<Arc<str>>,
         handshake: &'static str,
         message: &'static str,
     ) -> Self {
         Self {
             kind,
+            variant,
             handshake,
             message,
         }
@@ -1205,6 +1210,28 @@ pub const fn burst_floor(burst: u64, record_max: u64) -> (u64, bool) {
         return (least, true);
     }
     (if burst > 1 << 53 { 1 << 53 } else { burst }, false)
+}
+
+/// Requests to send cover traffic, by outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct InjectionStats {
+    /// Requests carried out.
+    pub accepted: u64,
+    /// Requests that other traffic had already met.
+    pub target_met: u64,
+    /// Requests refused, the sum of the reasons below.
+    pub rejected: u64,
+    /// Refused because cover traffic was off.
+    pub disabled: u64,
+    /// Refused by the rate limit.
+    pub rate_limit: u64,
+    /// Refused for lack of room.
+    pub clipped_room: u64,
+    /// Refused because the account could not pay.
+    pub insufficient_credit: u64,
+    /// Refused by the overhead limit.
+    pub overhead_limit: u64,
 }
 
 /// Counters over a session.

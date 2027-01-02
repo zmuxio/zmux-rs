@@ -27,7 +27,7 @@ fn config() -> Config {
         ..Default::default()
     };
     c.timeouts.max_idle_timeout = None;
-    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.resume_timeout = Some(Duration::from_secs(3600));
     c
 }
 
@@ -128,12 +128,12 @@ async fn bootstrap_then_growth_then_recovery() {
             (AttemptCause::Target, OpenStage::Join)
         );
         let seen = loop {
-            if session.observation().pipe_stats().len() >= 2 {
+            if session.snapshot().pipes.len() >= 2 {
                 break calls.lock().unwrap().len();
             }
             tokio::task::yield_now().await;
         };
-        for pipe in session.observation().pipe_stats() {
+        for pipe in session.snapshot().pipes {
             if let Some(handle) = session.pipe(pipe.pipe) {
                 let _ = handle.abort();
             }
@@ -160,7 +160,7 @@ async fn replacement_is_a_replace_attempt() {
             vec![candidate(&listener, &calls)],
         ))
         .unwrap();
-        let base = session.membership().capacity().members[0].id;
+        let base = session.snapshot().capacity.members[0].id;
         let control = controller
             .manage(
                 &session,
@@ -194,7 +194,7 @@ async fn manual_change_is_manual() {
         let listener = Listener::new(config(), ListenerConfig::default()).unwrap();
         let (session, _server) = direct(&listener).await;
         let calls = Calls::default();
-        let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::ZERO);
+        let mut request = ChangeRequest::new(&session.snapshot().capacity, Duration::ZERO);
         request.add.push(MemberSpec {
             candidate: None,
             attachments: vec![AttachmentSpec::new(Directions::BOTH, PipeOptions::new())],
@@ -214,7 +214,7 @@ async fn manual_change_is_manual() {
 
 #[tokio::test(start_paused = true)]
 async fn half_drop_stale_retirement_replans_before_settle() {
-    let hold = Duration::from_hours(1);
+    let hold = Duration::from_secs(3600);
     #[cfg(zmux_dev_checkout)]
     assert_eq!(hold, stale_retirement_hold());
     let mut cfg = config();
@@ -225,7 +225,7 @@ async fn half_drop_stale_retirement_replans_before_settle() {
         .unwrap();
     let _server = listener.accept().await.unwrap();
     let calls = Calls::default();
-    let mut request = ChangeRequest::new(&session.membership().capacity(), Duration::from_secs(30));
+    let mut request = ChangeRequest::new(&session.snapshot().capacity, Duration::from_secs(30));
     request.add.push(MemberSpec {
         candidate: None,
         attachments: [Directions::SEND, Directions::RECEIVE]
@@ -245,8 +245,8 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     session.pipe(outcome.pipes[0]).unwrap().abort().unwrap();
     assert!(
         session
-            .membership()
-            .capacity()
+            .snapshot()
+            .capacity
             .members
             .iter()
             .any(|member| member.id == old
@@ -287,20 +287,17 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     session.pipe(outcome.pipes[1]).unwrap().abort().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
         loop {
-            let capacity = session.membership().capacity();
+            let changed = session.membership().changed();
             if session
-                .membership()
-                .capacity()
+                .snapshot()
+                .capacity
                 .members
                 .iter()
                 .all(|member| member.id != old)
             {
                 break;
             }
-            session
-                .membership()
-                .capacity_changed(capacity.observed)
-                .await;
+            changed.await;
         }
     })
     .await
@@ -309,11 +306,11 @@ async fn half_drop_stale_retirement_replans_before_settle() {
     tokio::time::timeout(
         Duration::from_secs(5),
         snapshots.wait_for(|snapshot| {
+            let members = session.snapshot().capacity.members;
             snapshot.blocked.is_none()
                 && snapshot.deficits.is_empty()
-                && snapshot.members.iter().all(|member| member.id != old)
-                && snapshot
-                    .members
+                && members.iter().all(|member| member.id != old)
+                && members
                     .iter()
                     .any(|member| member.complete && member.candidate.is_some())
         }),

@@ -72,7 +72,7 @@
 //! use zmux_h3::Options;
 //!
 //! let uri: http::Uri = "https://example.com/zmux".parse()?;
-//! let addr = "192.0.2.1:443".parse()?;
+//! let addr = "192.0.2.1:443";
 //! let mut config = Config::default();
 //! config.multipath.pipe_auth = PipeAuth{exporter:true,..Default::default()};
 //! let pipe = zmux_h3::dial(&endpoint, addr, uri, &Options::default()).await?;
@@ -89,10 +89,11 @@ use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, OnceLock, PoisonError, Weak};
+use std::sync::{Arc, LazyLock, Mutex, PoisonError, Weak};
 use std::task::{Context, Poll, ready};
 
 use bytes::{Buf, Bytes};
+use futures_util::future::{BoxFuture, FutureExt as _, Shared};
 use h3::ConnectionState;
 use h3::client::SendRequest;
 #[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
@@ -106,6 +107,7 @@ use zmux::adapter::{Admit, Entry};
 use zmux::adapter::{ChunkBuf, ChunkWrite, MemoryCharge};
 use zmux::{CarrierCredential, CarrierError, Listener, PipeHint, PipeIo};
 pub use zmux_quinn::LaneWindows;
+use zmux_quinn::parts::{ReceiveWindow, WindowCharge};
 
 mod bounded;
 pub use bounded::RecvStream;
@@ -123,7 +125,7 @@ pub type ServerRecv = h3::server::RequestStream<RecvStream, ChunkBuf>;
 
 /// The adapter's options: how the carriers size the connection's flow
 /// control for lanes, and the fallback of requests.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Options {
     /// The windows; [`LaneWindows::lanes`] is the lanes that may be
@@ -140,6 +142,11 @@ pub struct Options {
     /// server with an admission ([`zmux::ListenerConfig::admission`]; none
     /// by default).
     pub credential: Option<Arc<dyn CarrierCredential>>,
+    /// Client: further fields of each request's head, a lane's included (none
+    /// by default), such as those a gateway on the path asks for. Those that
+    /// frame the message or belong to a connection fail the request with
+    /// `InvalidInput`.
+    pub headers: http::HeaderMap,
     /// Client: the TLS server name of the connections [`dial`] and
     /// [`candidate`] make, sent to the server and checked against its
     /// certificate (none by default: the host of the request's URI). The
@@ -152,12 +159,27 @@ pub struct Options {
     pub timeout: std::time::Duration,
 }
 
+impl std::fmt::Debug for Options {
+    /// Of the header fields only the names: a value may be a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("windows", &self.windows)
+            .field("fallback", &self.fallback)
+            .field("credential", &self.credential)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("server_name", &self.server_name)
+            .field("timeout", &self.timeout)
+            .finish()
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
             windows: LaneWindows::default(),
             fallback: None,
             credential: None,
+            headers: http::HeaderMap::new(),
             server_name: None,
             timeout: zmux::adapter::DIAL_TIMEOUT,
         }
@@ -196,6 +218,13 @@ impl Options {
     #[must_use]
     pub fn with_credential(mut self, credential: Arc<dyn CarrierCredential>) -> Self {
         self.credential = Some(credential);
+        self
+    }
+
+    /// With these further request fields ([`Options::headers`]).
+    #[must_use]
+    pub fn with_headers(mut self, headers: http::HeaderMap) -> Self {
+        self.headers = headers;
         self
     }
 
@@ -290,7 +319,14 @@ fn with_connection<T: Send + Sync + 'static>(
 }
 
 fn h3_error(e: impl std::error::Error + Send + Sync + 'static) -> io::Error {
-    io::Error::new(io::ErrorKind::ConnectionReset, e)
+    let error = io::Error::new(io::ErrorKind::ConnectionReset, e);
+    if matches!(
+        error.get_ref().and_then(|e| e.downcast_ref()),
+        Some(h3::error::StreamError::ConnectionError(_))
+    ) {
+        return CarrierError::connection(error).into();
+    }
+    error
 }
 
 // ---- client --------------------------------------------------------------
@@ -318,6 +354,7 @@ struct ClientRequest {
     uri: http::Uri,
     timeout: std::time::Duration,
     credential: Option<Arc<dyn CarrierCredential>>,
+    headers: http::HeaderMap,
 }
 
 static CLIENTS: LazyLock<Mutex<HashMap<usize, Weak<ClientInner>>>> = LazyLock::new(Mutex::default);
@@ -352,17 +389,42 @@ impl HttpsOrigin {
     }
 }
 
+#[derive(Debug)]
+struct GoAway;
+
+impl std::fmt::Display for GoAway {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("HTTP/3 peer refused new requests")
+    }
+}
+
+impl std::error::Error for GoAway {}
+
+fn open_error(error: h3::error::StreamError) -> io::Error {
+    match error {
+        h3::error::StreamError::RemoteClosing => h3_error(GoAway),
+        h3::error::StreamError::Undefined(cause) if cause.is::<GoAway>() => h3_error(GoAway),
+        other => h3_error(other),
+    }
+}
+
+type Setup = Shared<BoxFuture<'static, Result<Arc<ClientDriver>, Arc<io::Error>>>>;
+
 struct ClientInner {
+    physical: Arc<zmux_quinn::parts::Physical>,
     conn: Connection,
     origin: HttpsOrigin,
     handshake: zmux_quinn::Handshake,
-    window: u64,
-    id: OnceLock<CarrierConnId>,
-    ready: tokio::sync::watch::Receiver<()>,
-    driver: OnceLock<Result<ClientDriver, Arc<io::Error>>>,
+    /// The connection's receive window, charged to the sessions its pipes
+    /// carry; the one it started with and its bounds tell bindings apart.
+    window: Arc<ReceiveWindow>,
+    windows: (u64, LaneWindows),
+    driver: Setup,
+    first: zmux_quinn::parts::FirstPrefix,
 }
 
 struct ClientDriver {
+    draining: bounded::Draining,
     send: SendRequest<bounded::OpenStreams, ChunkBuf>,
     task: tokio::task::AbortHandle,
 }
@@ -401,6 +463,22 @@ pub mod __private {
     }
 }
 
+impl zmux::carrier::PoolConnection for Carrier {
+    fn is_closed(&self) -> bool {
+        self.inner.conn.close_reason().is_some()
+    }
+
+    async fn unavailable(&self) {
+        if let Ok(driver) = self.inner.driver() {
+            tokio::select! {
+                _ = driver.draining.clone() => {}
+                _ = self.inner.conn.closed() => {}
+                () = self.inner.first.failed() => {}
+            }
+        }
+    }
+}
+
 impl Carrier {
     /// Binds a request URI to an established, host-owned QUIC connection.
     /// All live bindings of this connection share one HTTP/3 driver.
@@ -430,17 +508,20 @@ impl Carrier {
                 "HTTP/3 requires an HTTPS authority",
             )
         })?;
-        let inner = ClientInner::bind(conn, origin, options.timeout, window, owns_close)?;
-        let mut ready = inner.ready.clone();
+        let inner = ClientInner::bind(conn, origin, (window, options.windows), owns_close)?;
         zmux::adapter::within(options.timeout, async {
-            let _ = ready.changed().await;
-            inner.driver().map(|_| ())
+            inner
+                .driver
+                .clone()
+                .await
+                .map_err(|error| io::Error::new(error.kind(), error))
         })
         .await?;
         let request = Arc::new(ClientRequest {
             uri,
             timeout: options.timeout,
             credential: options.credential.clone(),
+            headers: options.headers.clone(),
         });
         Ok(Self { inner, request })
     }
@@ -492,9 +573,10 @@ impl Carrier {
             reader,
             BodyWriter::new(SendHalf::Client(send), Some(inner.clone() as Keep)),
         );
-        let io = PipeIo::from_chunk_halves(r, w)
+        let io = inner
+            .window
+            .charge(PipeIo::from_chunk_halves(r, w))
             .with_drain(drain(response, inner.clone()), zmux::adapter::DRAIN_LIMIT)
-            .with_connection_memory(inner.window)
             .with_lane_opener(move || {
                 let carrier = opener.clone();
                 let credential = credential.clone();
@@ -522,15 +604,14 @@ impl ClientInner {
     fn bind(
         conn: Connection,
         origin: HttpsOrigin,
-        timeout: std::time::Duration,
-        window: u64,
+        windows: (u64, LaneWindows),
         owns_close: bool,
     ) -> io::Result<Arc<Self>> {
         let key = conn.stable_id();
         let mut clients = CLIENTS.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(inner) = clients.get(&key).and_then(Weak::upgrade) {
             drop(clients);
-            if inner.origin != origin || inner.window != window {
+            if inner.origin != origin || inner.windows != windows {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidInput,
                     "HTTP/3 connection binding differs",
@@ -539,65 +620,78 @@ impl ClientInner {
             return Ok(inner);
         }
         let handshake = zmux_quinn::Handshake::of(&conn);
-        let (ready, wait) = tokio::sync::watch::channel(());
+        let physical = zmux_quinn::parts::Physical::of(&conn);
+        let driver = Self::start_driver(conn.clone(), owns_close, physical.id())
+            .map(|result| result.map(Arc::new).map_err(Arc::new))
+            .boxed()
+            .shared();
         let inner = Arc::new(Self {
-            conn,
             origin,
             handshake,
-            window,
-            id: OnceLock::new(),
-            ready: wait,
-            driver: OnceLock::new(),
+            window: ReceiveWindow::new(&conn, &windows.1, windows.0, WindowCharge::Sessions),
+            windows,
+            physical,
+            driver,
+            conn,
+            first: zmux_quinn::parts::FirstPrefix::default(),
         });
-        let _ = inner.id.set(CarrierConnId::new(&inner));
         clients.insert(key, Arc::downgrade(&inner));
         drop(clients);
 
-        let starting = inner.clone();
-        // Initialization may open HTTP/3 control streams. A cancelled request
-        // waiting here releases its reference without interrupting initialization.
-        tokio::spawn(async move {
-            let driver = starting
-                .start_driver(timeout, owns_close)
-                .await
-                .map_err(Arc::new);
-            let _ = starting.driver.set(driver);
-            drop(ready);
-        });
         Ok(inner)
     }
 
     async fn start_driver(
-        &self,
-        timeout: std::time::Duration,
+        conn: Connection,
         owns_close: bool,
+        id: CarrierConnId,
     ) -> io::Result<ClientDriver> {
-        let (mut driver, send) = zmux::adapter::within(timeout, async {
-            h3::client::builder()
-                .enable_datagram(true)
-                .max_field_section_size(bounded::MAX_FIELD_SECTION)
-                .build::<_, _, ChunkBuf>(bounded::Connection::new(self.conn.clone(), owns_close))
-                .await
-                .map_err(h3_error)
-        })
-        .await?;
+        let (stop, draining) = tokio::sync::oneshot::channel();
+        let draining = draining.shared();
+        let (mut driver, send) = h3::client::builder()
+            .enable_datagram(true)
+            .max_field_section_size(bounded::MAX_FIELD_SECTION)
+            .build::<_, _, ChunkBuf>(bounded::Connection::client(
+                conn,
+                owns_close,
+                draining.clone(),
+            ))
+            .await
+            .map_err(h3_error)?;
         let task = tokio::spawn(async move {
-            let _ = poll_fn(|cx| driver.poll_close(cx)).await;
+            let mut stop = Some(stop);
+            let error = poll_fn(|cx| {
+                let result = driver.poll_close(cx);
+                if driver.is_closing()
+                    && let Some(stop) = stop.take()
+                {
+                    let _ = stop.send(());
+                }
+                result
+            })
+            .await;
+            if !error.is_h3_no_error() {
+                id.connection_failed(h3_error(error));
+            }
         })
         .abort_handle();
-        Ok(ClientDriver { send, task })
+        Ok(ClientDriver {
+            draining,
+            send,
+            task,
+        })
     }
 
     fn driver(&self) -> io::Result<&ClientDriver> {
         self.driver
-            .get()
+            .peek()
             .ok_or(io::ErrorKind::BrokenPipe)?
-            .as_ref()
+            .as_deref()
             .map_err(|error| io::Error::new(error.kind(), error.clone()))
     }
 
     fn id(&self) -> CarrierConnId {
-        self.id.get().expect("set at creation").clone()
+        self.physical.id()
     }
 }
 
@@ -612,9 +706,12 @@ impl Carrier {
         let prefix = credential
             .map(|c| c.prefix(&self.inner.handshake.carrier_info(&self.inner.conn)))
             .transpose()?;
-        let request = http::Request::post(self.request.uri.clone())
+        let mut request = http::Request::post(self.request.uri.clone())
             .body(())
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+        zmux_http_head::add_headers(request.headers_mut(), &self.request.headers, &[])?;
+        let prefix = prefix.filter(|p| !p.is_empty());
+        let first = self.inner.first.begin().await?;
         let stream = self
             .inner
             .driver()?
@@ -622,12 +719,14 @@ impl Carrier {
             .clone()
             .send_request(request)
             .await
-            .map_err(h3_error)?;
+            .map_err(open_error)?;
         let (mut send, recv) = stream.split();
-        if let Some(prefix) = prefix.filter(|p| !p.is_empty()) {
+        if let Some(prefix) = prefix {
             let mut data = ChunkBuf::new();
             data.push(Bytes::from(prefix));
-            send.send_data(data).await.map_err(h3_error)?;
+            first.finish(send.send_data(data).await.map_err(h3_error))?;
+        } else {
+            first.finish(Ok(()))?;
         }
         Ok((send, recv))
     }
@@ -655,7 +754,7 @@ impl Carrier {
 /// [`Carrier::open_pipe`].
 pub async fn dial(
     endpoint: &Endpoint,
-    addr: SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs,
     uri: http::Uri,
     options: &Options,
 ) -> io::Result<PipeIo> {
@@ -673,28 +772,46 @@ fn tls_name(uri: &http::Uri) -> &str {
 
 async fn dial_request(
     endpoint: &Endpoint,
-    addr: SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs,
     uri: http::Uri,
     options: &Options,
     request: zmux::DialRequest,
 ) -> io::Result<PipeIo> {
-    let name = options
-        .server_name
-        .as_deref()
-        .unwrap_or_else(|| tls_name(&uri));
-    let connecting = endpoint
-        .connect(addr, name)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
     // Boxed: the handshake, settings exchange and request together are a
     // large future, made once per dial.
     zmux::adapter::within(
         options.timeout,
         Box::pin(async {
-            let conn = connecting.await.map_err(io::Error::other)?;
-            __private::own_connection(conn, uri, options)
-                .await?
-                .open_pipe(&request)
-                .await
+            let name = options
+                .server_name
+                .as_deref()
+                .unwrap_or_else(|| tls_name(&uri));
+            let ipv4_only = endpoint.local_addr()?.is_ipv4();
+            let addresses: Vec<_> = tokio::net::lookup_host(addr).await?.collect();
+            let open = || async {
+                let conn = zmux::__private::connect_host(
+                    &addresses[..],
+                    |addr| !ipv4_only || addr.is_ipv4(),
+                    |address| async move {
+                        endpoint
+                            .connect(address, name)
+                            .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?
+                            .await
+                            .map_err(io::Error::other)
+                    },
+                )
+                .await?;
+                __private::own_connection(conn, uri.clone(), options)
+                    .await?
+                    .open_pipe(&request)
+                    .await
+            };
+            match open().await {
+                Err(error) if matches!(error.get_ref(), Some(cause) if cause.is::<GoAway>()) => {
+                    open().await
+                }
+                result => result,
+            }
         }),
     )
     .await
@@ -728,7 +845,8 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
                 let options = options.clone();
                 async move {
                     let guard = listener.adapter().setup_guard();
-                    let _ = serve_reserved(&listener, conn, &options, (guard, charge)).await;
+                    let _ =
+                        serve_reserved(&listener, conn, &options, guard, (window, charge)).await;
                 }
             },
         )
@@ -741,7 +859,7 @@ pub async fn serve(listener: Listener, endpoint: Endpoint, options: Options) {
 /// directions. The connection's receive window is set for the lanes and
 /// charged to the listener's budget meanwhile.
 ///
-/// Each request takes its source slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter); the source is
+/// Each request takes its slot ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter); the source is
 /// the client a trusted intermediary reports in a forwarding header
 /// field, else the connection's peer); refused, it goes to
 /// [`Options::fallback`] untouched.
@@ -795,14 +913,15 @@ pub async fn serve_connection(
     let window = options.windows.established_receive_window()?;
     let mut guard = listener.adapter().setup_guard();
     let charge = guard.reserve_memory(window)?;
-    serve_reserved(listener, conn, options, (guard, charge)).await
+    serve_reserved(listener, conn, options, guard, (window, charge)).await
 }
 
 async fn serve_reserved(
     listener: &Listener,
     conn: Connection,
     options: &Options,
-    (guard, charge): (zmux::adapter::SetupGuard, MemoryCharge),
+    guard: zmux::adapter::SetupGuard,
+    (window, charge): (u64, MemoryCharge),
 ) -> io::Result<()> {
     let first_by = guard.deadline();
     // Held until the first request's head: from then on each request counts
@@ -815,14 +934,18 @@ async fn serve_reserved(
     }
     let shared = Arc::new(Served {
         listener: listener.clone(),
-        id: OnceLock::new(),
+        physical: zmux_quinn::parts::Physical::of(&conn),
         handshake,
         conn: conn.clone(),
         fallback: options.fallback.clone(),
-        _charge: charge,
+        window: ReceiveWindow::new(
+            &conn,
+            &options.windows,
+            window,
+            WindowCharge::Listener(charge),
+        ),
         connection: Mutex::new(None),
     });
-    let _ = shared.id.set(CarrierConnId::new(&shared));
     let request_stop = bounded::RequestStop::default();
     let mut h3 = h3::server::builder()
         .enable_datagram(true)
@@ -859,7 +982,11 @@ async fn serve_reserved(
             Ok(None) => break,
             // The peer's (or this side's) normal close of the connection.
             Err(e) if e.is_h3_no_error() => break,
-            Err(e) => return Err(h3_error(e)),
+            Err(e) => {
+                let error = CarrierError::from(h3_error(e));
+                shared.id().connection_failed(error.clone());
+                return Err(error.into());
+            }
         };
         let (stopped, fallback_stop) = request_stop.take();
         let shared = shared.clone();
@@ -932,20 +1059,20 @@ impl Unused {
 /// What the requests of one served connection share.
 struct Served {
     listener: Listener,
-    id: OnceLock<CarrierConnId>,
+    physical: Arc<zmux_quinn::parts::Physical>,
     handshake: zmux_quinn::Handshake,
     conn: Connection,
     fallback: Option<Fallback>,
-    /// The connection's receive window in the listener's budget, until the
+    /// The connection's receive window, in the listener's budget until the
     /// last of its requests ends (not only its accept loop).
-    _charge: MemoryCharge,
+    window: Arc<ReceiveWindow>,
     /// The HTTP/3 connection once it accepts no more requests.
     connection: Mutex<Option<Box<dyn std::any::Any + Send>>>,
 }
 
 impl Served {
     fn id(&self) -> CarrierConnId {
-        self.id.get().expect("set at creation").clone()
+        self.physical.id()
     }
 
     /// The source of a request with `headers`: the client a trusted
@@ -1011,7 +1138,7 @@ impl Served {
         mut stopped: bounded::Stopped,
         fallback_stop: bounded::FallbackStop,
     ) {
-        let mut reader = BodyReader::server(recv, Some(self.clone()));
+        let mut reader = BodyReader::server(recv, Some((self.window.clone(), self.clone())));
         let (parts, ()) = head.into_parts();
         let admit = {
             let info = self
@@ -1119,7 +1246,7 @@ impl Served {
             .decide_request(zmux::CarrierInfo::new(), None::<&mut tokio::io::Empty>)
             .await;
         let answer = Arc::new(Answer::new(send));
-        let mut reader = BodyReader::server(recv, Some(self.clone()));
+        let mut reader = BodyReader::server(recv, Some((self.window.clone(), self.clone())));
         reader.answer = Some(answer.clone());
         let (gone, released) = tokio::sync::oneshot::channel();
         let mut writer = BodyWriter::unanswered(answer.clone(), Some(self.clone()));
@@ -1764,6 +1891,8 @@ struct BodyReader {
     /// gracefully: the carrier closes cleanly, and the peer's body is not
     /// stopped, or its sender could fail before it reads what was sent.
     peer_may_finish: Arc<AtomicBool>,
+    /// The connection's receive window, which the bytes read count for.
+    window: Option<Arc<ReceiveWindow>>,
     /// The client a pipe's response keeps alive, or the served connection
     /// of a request taken over.
     _keep: Option<Keep>,
@@ -1811,19 +1940,22 @@ impl BodyReader {
             held: Bytes::new(),
             ended: false,
             peer_may_finish: Arc::default(),
+            window: Some(keep.window.clone()),
             _keep: Some(keep),
             left: None,
             answer: None,
         }
     }
 
-    fn server(recv: ServerRecv, keep: Option<Keep>) -> Self {
+    fn server(recv: ServerRecv, connection: Option<(Arc<ReceiveWindow>, Keep)>) -> Self {
+        let (window, keep) = connection.unzip();
         Self {
             half: Some(RecvHalf::Server(recv)),
             head: None,
             held: Bytes::new(),
             ended: false,
             peer_may_finish: Arc::default(),
+            window,
             _keep: keep,
             left: None,
             answer: None,
@@ -1927,6 +2059,9 @@ impl AsyncRead for BodyReader {
         }
         let n = this.held.len().min(buf.remaining());
         buf.put_slice(&this.held.split_to(n));
+        if let Some(window) = &this.window {
+            window.consumed(n);
+        }
         Poll::Ready(Ok(()))
     }
 }
@@ -1936,7 +2071,7 @@ impl AsyncRead for BodyReader {
 /// `addr` ([`dial`]).
 pub fn candidate(
     endpoint: Endpoint,
-    addr: SocketAddr,
+    addr: impl tokio::net::ToSocketAddrs + Clone + Send + Sync + 'static,
     uri: http::Uri,
     options: &Options,
 ) -> zmux::control::Candidate {
@@ -1946,6 +2081,7 @@ pub fn candidate(
         zmux::CarrierKind::Http3,
         zmux::CarrierOpener::single(move |request| {
             let (endpoint, uri, options) = (endpoint.clone(), uri.clone(), options.clone());
+            let addr = addr.clone();
             async move {
                 dial_request(
                     &endpoint,
@@ -1969,6 +2105,25 @@ mod tests {
     use super::*;
     use std::time::Duration;
     use tokio::io::AsyncReadExt;
+
+    #[test]
+    fn only_connection_errors_on_requests_report_a_physical_failure() {
+        use h3::error::{ConnectionError, StreamError};
+        for (error, terminal) in [
+            (StreamError::ConnectionError(ConnectionError::Timeout), true),
+            (
+                StreamError::RemoteTerminate {
+                    code: h3::error::Code::H3_REQUEST_CANCELLED,
+                },
+                false,
+            ),
+            (StreamError::RemoteClosing, false),
+        ] {
+            let id = CarrierConnId::multiplexed();
+            let error = CarrierError::from(h3_error(error));
+            assert_eq!(id.failure_report(Some(&error)).is_some(), terminal);
+        }
+    }
 
     #[test]
     fn bindings_require_a_valid_https_origin() {
@@ -2125,7 +2280,7 @@ mod tests {
         let server = listener.accept().await.unwrap();
         let pipe = server.pipe(zmux::PipeId::new(0)).unwrap();
         assert!(answer.committed.load(Ordering::Acquire));
-        server.close(zmux::VarInt::ZERO, b"").await;
+        let _ = server.close(zmux::VarInt::ZERO, b"").await;
         server.closed().await;
         let mut closed = std::pin::pin!(pipe.closed());
         assert!(
@@ -2140,10 +2295,7 @@ mod tests {
         drop(send_gate);
     }
 
-    /// The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on a
-    /// client's pipes and the server's halves of their requests.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn request_pipes_keep_the_carrier_contract() {
+    fn test_endpoints(limit: u32, uni: u32) -> (Endpoint, Endpoint) {
         let cert = zmux_testcert::self_signed(vec!["localhost".into()]).unwrap();
         let der = cert.cert.der().clone();
         let key = rustls::pki_types::PrivatePkcs8KeyDer::from(cert.signing_key.serialize_der());
@@ -2154,11 +2306,13 @@ mod tests {
             .with_no_client_auth()
             .with_single_cert(vec![der.clone()], key.into())
             .unwrap();
-        let server = Endpoint::server(
-            server_config(tls, &Options::default()).unwrap(),
-            "127.0.0.1:0".parse().unwrap(),
-        )
-        .unwrap();
+        let mut config = server_config(tls, &Options::default()).unwrap();
+        let mut transport = Options::default().transport_config();
+        transport
+            .max_concurrent_bidi_streams(limit.into())
+            .max_concurrent_uni_streams(uni.into());
+        config.transport_config(Arc::new(transport));
+        let server = Endpoint::server(config, "127.0.0.1:0".parse().unwrap()).unwrap();
         let mut roots = rustls::RootCertStore::empty();
         roots.add(der).unwrap();
         let tls = rustls::ClientConfig::builder_with_provider(provider)
@@ -2168,16 +2322,130 @@ mod tests {
             .with_no_client_auth();
         let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
         client.set_default_client_config(client_config(tls, &Options::default()).unwrap());
+        (client, server)
+    }
+
+    async fn test_quic(limit: u32, uni: u32) -> (Connection, Connection) {
+        let (client, server) = test_endpoints(limit, uni);
         let (c, s) = tokio::join!(
             client
                 .connect(server.local_addr().unwrap(), "localhost")
                 .unwrap(),
             async { server.accept().await.unwrap().await },
         );
-        let (c, s) = (c.unwrap(), s.unwrap());
+        (c.unwrap(), s.unwrap())
+    }
+
+    #[tokio::test]
+    async fn last_cancelled_binding_releases_pending_setup() {
+        let (c, _s) = test_quic(1, 0).await;
+        let key = c.stable_id();
+        let opts = adopted_options();
+        let bind = || {
+            Box::pin(Carrier::new(
+                c.clone(),
+                "https://localhost/".parse().unwrap(),
+                &opts,
+            ))
+        };
+        let mut first = bind();
+        let mut second = bind();
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(first.as_mut().poll(&mut cx).is_pending());
+        assert!(second.as_mut().poll(&mut cx).is_pending());
+        drop(first);
+        assert!(CLIENTS.lock().unwrap().contains_key(&key));
+        drop(second);
+        let retained = CLIENTS.lock().unwrap().contains_key(&key);
+        assert!(!retained);
+        assert!(c.close_reason().is_none());
+    }
+
+    async fn test_connection(limit: u32) -> (Carrier, Connection) {
+        let (c, s) = test_quic(limit, 8).await;
         let client = Carrier::new(c, "https://localhost/".parse().unwrap(), &adopted_options())
             .await
             .unwrap();
+        (client, s)
+    }
+
+    #[tokio::test]
+    async fn one_shot_dial_replaces_a_connection_refused_before_open() {
+        let (client, server) = test_endpoints(0, 8);
+        let opts = Options::default();
+        let address = server.local_addr().unwrap();
+        let opened = dial(
+            &client,
+            address,
+            "https://localhost/".parse().unwrap(),
+            &opts,
+        );
+        let serve = async {
+            let first = server.accept().await.unwrap().await.unwrap();
+            let mut draining =
+                h3::server::Connection::<_, ChunkBuf>::new(bounded::Connection::new(first, true))
+                    .await
+                    .unwrap();
+            draining.shutdown(0).await.unwrap();
+            let next = server.accept().await.unwrap().await.unwrap();
+            next.set_max_concurrent_bi_streams(1u32.into());
+            let mut active =
+                h3::server::Connection::<_, ChunkBuf>::new(bounded::Connection::new(next, true))
+                    .await
+                    .unwrap();
+            let (_, request) = active
+                .accept()
+                .await
+                .unwrap()
+                .unwrap()
+                .resolve_request()
+                .await
+                .unwrap();
+            (active, request)
+        };
+        let (pipe, _active) = tokio::join!(async { opened.await.unwrap() }, serve);
+        drop(pipe);
+    }
+
+    #[tokio::test]
+    async fn goaway_rejects_pending_opens_and_preserves_active_requests() {
+        let (client, s) = test_connection(1).await;
+        let mut server =
+            h3::server::Connection::<_, ChunkBuf>::new(bounded::Connection::new(s, true))
+                .await
+                .unwrap();
+        let (_send, mut recv) = client.request(None).await.unwrap();
+        let (_, mut request) = server
+            .accept()
+            .await
+            .unwrap()
+            .unwrap()
+            .resolve_request()
+            .await
+            .unwrap();
+        let mut waiting = std::pin::pin!(client.request(None));
+        let mut cx = Context::from_waker(std::task::Waker::noop());
+        assert!(waiting.as_mut().poll(&mut cx).is_pending());
+        server.shutdown(0).await.unwrap();
+        zmux::carrier::PoolConnection::unavailable(&client).await;
+        assert!(!zmux::carrier::PoolConnection::is_closed(&client));
+        assert!(matches!(
+            waiting.as_mut().poll(&mut cx),
+            Poll::Ready(Err(_))
+        ));
+        assert!(client.request(None).await.is_err());
+        request
+            .send_response(http::Response::new(()))
+            .await
+            .unwrap();
+        assert!(recv.recv_response().await.unwrap().status().is_success());
+    }
+
+    /// The carrier contract (`zmux::__private::test_hooks::carrier_conformance`) on a
+    /// client's pipes and the server's halves of their requests.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn request_pipes_keep_the_carrier_contract() {
+        let (client, s) = test_connection(100).await;
         let (requests, incoming) = tokio::sync::mpsc::unbounded_channel();
         let incoming = Arc::new(tokio::sync::Mutex::new(incoming));
         let serving = tokio::spawn(async move {

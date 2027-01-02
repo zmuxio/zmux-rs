@@ -2504,6 +2504,261 @@
   "error": "tlv_non_minimal"
  },
  {
+  "name": "payload-replaces-empty",
+  "suite": 1,
+  "mode": 0,
+  "mode_byte": 0,
+  "role": "i",
+  "epoch_secret": "430d01f0e2a0e66f8b2f65f7b4659ab2912de7585cc6ccd8f09f17f438cf77b6",
+  "crypto_i": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "crypto_r": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "join_psk": "49925789cfc2b465d5ba88d6b575305549601ce1a7ccc37a5416e5697ec9b6fd",
+  "locator": "c9db7d843d61bc934ad7a5f9f44adf19",
+  "binding": "",
+  "attempt": 7,
+  "attempt_r": 8,
+  "random_i": "d0a10cc8531c4be5515a49af6c2d88a13fe5405efdea97feadc0495128f33512",
+  "r_i": "",
+  "random_r": "430b2b365938d6ee3d39e6d8159ae66448e382e686335f4d9aa9685d0afbbf03",
+  "r_r": "",
+  "group": 1,
+  "x_i": "5d0799c1a770a5635054e9f3b2f8f1a539f5ceb111b8c6aac205656dd27ed1d3",
+  "x_r": "cb9f189b58aea6df7065feb69874bc1a400f6b6f8a6482d235b290aa64fcfb60",
+  "hello_payload": "05050602010300092101b2ee221b53b55a0f99449e2e432a2b7075b1fd838deb10e31cdc58a15acf0577",
+  "reply_payload": "07010009210132a02214c2e31e4c30f4e4a3ed9ab32ffc4ea801750db1461378ed9186fb625f",
+  "side": "acceptor",
+  "framing": "stream",
+  "steps": [
+   {
+    "op": "hello",
+    "wire": "02010010c9db7d843d61bc934ad7a5f9f44adf19bc2496b3d14979ec5e22c0013c86929519b3493ecbd9b1464dd0f189b789a587003c4d1c34e6fe7ff213336ef29e4428de2c20f6d8f3e0fa00c0d96ac22b17e0915cd83b6813f84ed802894cf65fb654f5ff064ee5d4a9f2b61e549003e1"
+   }
+  ],
+  "error": "tlv_truncated"
+ },
+ {
+  "name": "payload-replaces-incomplete",
+  "suite": 1,
+  "mode": 0,
+  "mode_byte": 0,
+  "role": "i",
+  "epoch_secret": "430d01f0e2a0e66f8b2f65f7b4659ab2912de7585cc6ccd8f09f17f438cf77b6",
+  "crypto_i": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "crypto_r": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "join_psk": "49925789cfc2b465d5ba88d6b575305549601ce1a7ccc37a5416e5697ec9b6fd",
+  "locator": "c9db7d843d61bc934ad7a5f9f44adf19",
+  "binding": "",
+  "attempt": 7,
+  "attempt_r": 8,
+  "random_i": "d0a10cc8531c4be5515a49af6c2d88a13fe5405efdea97feadc0495128f33512",
+  "r_i": "",
+  "random_r": "430b2b365938d6ee3d39e6d8159ae66448e382e686335f4d9aa9685d0afbbf03",
+  "r_r": "",
+  "group": 1,
+  "x_i": "5d0799c1a770a5635054e9f3b2f8f1a539f5ceb111b8c6aac205656dd27ed1d3",
+  "x_r": "cb9f189b58aea6df7065feb69874bc1a400f6b6f8a6482d235b290aa64fcfb60",
+  "hello_payload": "05050602010300092101b2ee221b53b55a0f99449e2e432a2b7075b1fd838deb10e31cdc58a15acf0577",
+  "reply_payload": "07010009210132a02214c2e31e4c30f4e4a3ed9ab32ffc4ea801750db1461378ed9186fb625f",
+  "side": "acceptor",
+  "framing": "stream",
+  "steps": [
+   {
+    "op": "hello",
+    "wire": "02010010c9db7d843d61bc934ad7a5f9f44adf1954929786e90dc23d50a565bb0d1c0bbc44100270015deb61836061537aeb7b7c003d002a8b33054958366567ca180f1e3b8de43e055300da087dd82aabdff402fa0d4fa32ed306a0052e586d5d4fc1e7eed714ab56b35ded1483a9b83c1b50"
+   }
+  ],
+  "error": "tlv_truncated"
+ },
+ {
+  "name": "payload-replaces-excess",
+  "suite": 1,
+  "mode": 0,
+  "mode_byte": 0,
+  "role": "i",
+  "epoch_secret": "430d01f0e2a0e66f8b2f65f7b4659ab2912de7585cc6ccd8f09f17f438cf77b6",
+  "crypto_i": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "crypto_r": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "join_psk": "49925789cfc2b465d5ba88d6b575305549601ce1a7ccc37a5416e5697ec9b6fd",
+  "locator": "c9db7d843d61bc934ad7a5f9f44adf19",
+  "binding": "",
+  "attempt": 7,
+  "attempt_r": 8,
+  "random_i": "d0a10cc8531c4be5515a49af6c2d88a13fe5405efdea97feadc0495128f33512",
+  "r_i": "",
+  "random_r": "430b2b365938d6ee3d39e6d8159ae66448e382e686335f4d9aa9685d0afbbf03",
+  "r_r": "",
+  "group": 1,
+  "x_i": "5d0799c1a770a5635054e9f3b2f8f1a539f5ceb111b8c6aac205656dd27ed1d3",
+  "x_r": "cb9f189b58aea6df7065feb69874bc1a400f6b6f8a6482d235b290aa64fcfb60",
+  "hello_payload": "05050602010300092101b2ee221b53b55a0f99449e2e432a2b7075b1fd838deb10e31cdc58a15acf0577",
+  "reply_payload": "07010009210132a02214c2e31e4c30f4e4a3ed9ab32ffc4ea801750db1461378ed9186fb625f",
+  "side": "acceptor",
+  "framing": "stream",
+  "steps": [
+   {
+    "op": "hello",
+    "wire": "02010010c9db7d843d61bc934ad7a5f9f44adf19ebd8f667cd41b260d8c134cbd030f49d54ca62007791dc86b5df57a9cb2c8a0e003e02a1c4ce5e21eed01f62282d5287d18662efb87eb80dcd2a2759bb7c3feb39d026add1553ff1c181f4f9573fac4ba4f9d2f3fa771fd44641c388b192fccf"
+   }
+  ],
+  "error": "tlv_truncated"
+ },
+ {
+  "name": "payload-replaces-non-minimal",
+  "suite": 1,
+  "mode": 0,
+  "mode_byte": 0,
+  "role": "i",
+  "epoch_secret": "430d01f0e2a0e66f8b2f65f7b4659ab2912de7585cc6ccd8f09f17f438cf77b6",
+  "crypto_i": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "crypto_r": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "join_psk": "49925789cfc2b465d5ba88d6b575305549601ce1a7ccc37a5416e5697ec9b6fd",
+  "locator": "c9db7d843d61bc934ad7a5f9f44adf19",
+  "binding": "",
+  "attempt": 7,
+  "attempt_r": 8,
+  "random_i": "d0a10cc8531c4be5515a49af6c2d88a13fe5405efdea97feadc0495128f33512",
+  "r_i": "",
+  "random_r": "430b2b365938d6ee3d39e6d8159ae66448e382e686335f4d9aa9685d0afbbf03",
+  "r_r": "",
+  "group": 1,
+  "x_i": "5d0799c1a770a5635054e9f3b2f8f1a539f5ceb111b8c6aac205656dd27ed1d3",
+  "x_r": "cb9f189b58aea6df7065feb69874bc1a400f6b6f8a6482d235b290aa64fcfb60",
+  "hello_payload": "05050602010300092101b2ee221b53b55a0f99449e2e432a2b7075b1fd838deb10e31cdc58a15acf0577",
+  "reply_payload": "07010009210132a02214c2e31e4c30f4e4a3ed9ab32ffc4ea801750db1461378ed9186fb625f",
+  "side": "acceptor",
+  "framing": "stream",
+  "steps": [
+   {
+    "op": "hello",
+    "wire": "02010010c9db7d843d61bc934ad7a5f9f44adf191babbc596f4deef94ea3d7b0096fe6d530d343a03f108f4e030d83f81dba601f003e7b37258c6681806200c0fbddd858217ee25a2d08ac5030d0511ba307bc55702811bef061f85f2a54411e563ee48c95a5888f39314fe2fc23af3dd837298c"
+   }
+  ],
+  "error": "tlv_non_minimal"
+ },
+ {
+  "name": "payload-replaces-before-key-share",
+  "suite": 1,
+  "mode": 0,
+  "mode_byte": 0,
+  "role": "i",
+  "epoch_secret": "430d01f0e2a0e66f8b2f65f7b4659ab2912de7585cc6ccd8f09f17f438cf77b6",
+  "crypto_i": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "crypto_r": {
+   "suites": [
+    1,
+    2
+   ],
+   "groups": [
+    1,
+    2
+   ]
+  },
+  "join_psk": "49925789cfc2b465d5ba88d6b575305549601ce1a7ccc37a5416e5697ec9b6fd",
+  "locator": "c9db7d843d61bc934ad7a5f9f44adf19",
+  "binding": "",
+  "attempt": 7,
+  "attempt_r": 8,
+  "random_i": "d0a10cc8531c4be5515a49af6c2d88a13fe5405efdea97feadc0495128f33512",
+  "r_i": "",
+  "random_r": "430b2b365938d6ee3d39e6d8159ae66448e382e686335f4d9aa9685d0afbbf03",
+  "r_r": "",
+  "group": 1,
+  "x_i": "5d0799c1a770a5635054e9f3b2f8f1a539f5ceb111b8c6aac205656dd27ed1d3",
+  "x_r": "cb9f189b58aea6df7065feb69874bc1a400f6b6f8a6482d235b290aa64fcfb60",
+  "hello_payload": "05050602010300092101b2ee221b53b55a0f99449e2e432a2b7075b1fd838deb10e31cdc58a15acf0577",
+  "reply_payload": "07010009210132a02214c2e31e4c30f4e4a3ed9ab32ffc4ea801750db1461378ed9186fb625f",
+  "side": "acceptor",
+  "framing": "stream",
+  "steps": [
+   {
+    "op": "hello",
+    "wire": "02010010c9db7d843d61bc934ad7a5f9f44adf19be5d0a707b23d7373051e3832d34ec76c5c1ed3df0e5bbc019a2fd31cee38b1a003d807b3169b4e39f1e785693e968e0d753e4912766388c462d95bfe3b4ca1b36b1005fedb9ee147a09c0b7ba5df30f1972f7567f77fc8de73143ce723162"
+   }
+  ],
+  "error": "tlv_order"
+ },
+ {
   "name": "payload-key-share-group-not-usable",
   "suite": 1,
   "mode": 0,

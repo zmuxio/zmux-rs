@@ -639,6 +639,15 @@ impl<X: Observe, S> MpNet<X, S> {
         self.now += Duration::from_millis(ms);
         for s in &mut self.ends {
             s.handle_timeout(self.now);
+            if !s.wants_write_any() {
+                let next = s.poll_timeout();
+                assert!(
+                    next.is_none_or(|at| at > self.now),
+                    "now={:?} next={next:?} state={:?}",
+                    self.now,
+                    s.state()
+                );
+            }
         }
         self.handle_events();
     }

@@ -5,14 +5,17 @@
 //! reference to them leaves the stream layer.
 
 use std::collections::VecDeque;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use super::super::stream::{RecvState, StreamKey};
-use super::super::tuner::LazyTuner;
+use super::super::tuner::SessionUse;
 use super::Streams;
 use crate::proto::memory::Funds;
 
-use super::super::tuner::regular_delta;
+/// The released credit at which a regular update goes out.
+pub(in super::super) fn regular_delta(window: u64) -> u64 {
+    window.div_ceil(4).min(window.div_ceil(16).max(256 * 1024))
+}
 
 /// The regular-update and blocked-liveness rules: whether released credit `unsent`
 /// (C - L > 0) must be sent now, given the window, the peer's remaining
@@ -229,7 +232,8 @@ pub(in super::super) struct RecvFlow {
     /// The buffer cap was reached; window growth stops until the buffered
     /// bytes fall below half of it.
     pub(in super::super) at_cap: bool,
-    pub(in super::super) tuner: LazyTuner,
+    /// What the application takes out of the window.
+    usage: SessionUse,
     pub(in super::super) update_pending: bool,
     /// Largest `DATA_BLOCKED` limit reported (NE-4).
     pub(in super::super) blocked_seen: Option<u64>,
@@ -252,7 +256,7 @@ impl RecvFlow {
             released: 0,
             held: 0,
             at_cap: false,
-            tuner: LazyTuner::default(),
+            usage: SessionUse::default(),
             update_pending: false,
             blocked_seen: None,
             buffered: 0,
@@ -367,11 +371,7 @@ impl RecvFlow {
     pub(super) fn update_written(&mut self, value: u64) -> bool {
         let remaining = self.limit_sent.saturating_sub(self.used);
         let bottleneck = remaining < self.window / 4 || self.blocked_seen == Some(self.limit_sent);
-        let old = self.limit_sent;
-        if value > old {
-            self.tuner.sent(old, value, self.used == old);
-            self.limit_sent = value;
-        }
+        self.limit_sent = self.limit_sent.max(value);
         bottleneck
     }
 
@@ -647,8 +647,8 @@ impl Streams {
         self.check_session_credit();
     }
 
-    pub(in super::super) fn session_tuner(&mut self) -> &mut LazyTuner {
-        &mut self.recv_flow.tuner
+    pub(in super::super) fn session_use(&mut self) -> &mut SessionUse {
+        &mut self.recv_flow.usage
     }
 
     /// Whether auto-tuning is paused: at the buffer cap until the buffered
@@ -666,39 +666,11 @@ impl Streams {
 
     /// `DATA_BLOCKED` from the peer at `limit`, new: credit may be due.
     pub(in super::super) fn data_blocked_received(&mut self, limit: u64) {
-        self.recv_flow.tuner.out_of_credit(limit);
+        self.recv_flow.usage.ran_out();
         self.recv_flow.blocked_seen = self.recv_flow.blocked_seen.max(Some(limit));
         if limit == self.recv_flow.limit_sent {
             self.check_session_credit();
         }
-    }
-
-    /// A stream and the session each start sampling at a quarter window.
-    pub(in super::super) fn autotune_data(
-        &mut self,
-        key: StreamKey,
-        off: u64,
-        sample: super::super::tuner::Arrival,
-        path: u64,
-        rtts: (Option<Duration>, Option<Duration>),
-    ) {
-        if let Some(r) = self.slab.get_mut(key).and_then(|s| s.recv.as_mut())
-            && r.can_receive_credit()
-            && (!r.tuner.is_empty() || off >= r.window / 4)
-        {
-            if r.tuner.is_empty() {
-                r.tuner
-                    .install(self.index.get_or_insert_default().spare.tuner());
-            }
-            r.tuner.refresh(path);
-            r.tuner.on_data(sample, off, r.window, rtts.0);
-        }
-        let c = &mut self.recv_flow;
-        if c.tuner.is_empty() && c.used >= c.window / 4 {
-            c.tuner.install(Box::default());
-        }
-        c.tuner.refresh(path);
-        c.tuner.on_data(sample, c.used, c.window, rtts.1);
     }
 
     /// Decides whether `MAX_STREAM_DATA` is due for a stream and queues it.

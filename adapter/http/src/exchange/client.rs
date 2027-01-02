@@ -2,7 +2,7 @@
 //! state and its requests; the two halves zmux holds share only their
 //! buffers with it.
 
-use crate::client::{Redial, redial, request_head, tcp};
+use crate::client::{Redial, add_headers, path_of, plain, redial, request_head};
 
 use std::collections::{BTreeMap, HashMap, VecDeque};
 use std::future::Future;
@@ -22,7 +22,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::sync::{Notify, watch};
 use tokio::task::{AbortHandle, JoinSet};
 use tokio::time::Instant;
-use zmux::adapter::redirect::{self, RedirectError};
+use zmux::adapter::redirect::{self, Origin, RedirectError};
 use zmux::{CarrierCredential, CarrierError, CarrierInfo, PipeIo};
 
 use super::ExchangeOptions;
@@ -34,11 +34,11 @@ use crate::body::{PipeBody, collect};
 /// for both directions).
 ///
 /// Returns at once, without a round trip; must be called inside a tokio
-/// runtime. Fails only on options without a PSK.
+/// runtime.
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK.
+/// `InvalidInput` on options without a PSK or [`ExchangeOptions::allow_insecure`].
 pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo> {
     let e = ExchangeEndpoint::tcp(addr);
     dial_exchange_split(e.clone(), e, options)
@@ -54,7 +54,7 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 /// #     name: tokio_rustls::rustls::pki_types::ServerName<'static>) -> Result<(), Box<dyn std::error::Error>> {
 /// let options = zmux_http::ExchangeOptions::default().with_psk(*b"a shared secret");
 /// let pipe = zmux_http::dial_exchange_with(
-///     move || {
+///     move |_| {
 ///         let (tls, name) = (tls.clone(), name.clone());
 ///         async move {
 ///             let tcp = tokio::net::TcpStream::connect("example.com:443").await?;
@@ -75,14 +75,14 @@ pub fn dial_exchange(addr: &str, options: &ExchangeOptions) -> io::Result<PipeIo
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK.
+/// `InvalidInput` on options without a PSK or [`ExchangeOptions::allow_insecure`].
 pub fn dial_exchange_with<C, F, IO>(
     connect: C,
     authority: &str,
     options: &ExchangeOptions,
 ) -> io::Result<PipeIo>
 where
-    C: Fn() -> F + Send + Sync + 'static,
+    C: Fn(Origin) -> F + Send + Sync + 'static,
     F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
     IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
 {
@@ -94,7 +94,7 @@ where
 /// header. Cheap to clone.
 #[derive(Clone)]
 pub struct ExchangeEndpoint {
-    connect: Redial,
+    connect: Option<Redial>,
     authority: String,
 }
 
@@ -111,25 +111,28 @@ impl ExchangeEndpoint {
     /// `http/1.1`, ...), each with its metadata, with `authority` as their
     /// `Host` header. [`ExchangeOptions::credential`] is given the metadata
     /// of the connection its header goes out on, as with
-    /// [`crate::dial_http1_carrier_over`].
+    /// [`crate::dial_http1_carrier_over`]. `connect` is given the [`Origin`]
+    /// to connect to, as in [`crate::candidate`].
     pub fn new<C, F, IO>(connect: C, authority: &str) -> Self
     where
-        C: Fn() -> F + Send + Sync + 'static,
+        C: Fn(Origin) -> F + Send + Sync + 'static,
         F: Future<Output = io::Result<(IO, CarrierInfo)>> + Send + 'static,
         IO: AsyncRead + AsyncWrite + Send + Unpin + 'static,
     {
         Self {
-            connect: redial(Arc::new(connect)),
+            connect: Some(redial(Arc::new(connect))),
             authority: authority.to_owned(),
         }
     }
 
     /// Plain TCP connections to `addr` (`host:port`, also the `Host`
-    /// header).
+    /// header). Both endpoints use [`ExchangeOptions::socket_setup`].
     #[must_use]
     pub fn tcp(addr: &str) -> Self {
-        let target: Arc<str> = addr.into();
-        Self::new(move || tcp(target.clone()), addr)
+        Self {
+            connect: None,
+            authority: addr.to_owned(),
+        }
     }
 }
 
@@ -139,19 +142,18 @@ impl ExchangeEndpoint {
 /// carrier reach the same server. A few connections of each are kept open
 /// for the next requests; a request whose connection fails is repeated on
 /// another. A redirect of a request is followed within its endpoint's
-/// origin ([`ExchangeOptions::max_redirects`]; the scheme both endpoints'
+/// host ([`ExchangeOptions::max_redirects`]; the scheme both endpoints'
 /// URLs are checked in is [`ExchangeOptions::https`]).
 ///
 /// The carrier is returned at once, without a round trip, so that zmux
 /// writes its first record into the first UP request. It fails when a
 /// request has had no result for [`ExchangeOptions::deadline`], or the
 /// server answers GONE; zmux then sees a carrier failure. Must be called
-/// inside a tokio runtime. Fails ([`io::ErrorKind::InvalidInput`]) on
-/// options without a PSK.
+/// inside a tokio runtime.
 ///
 /// # Errors
 ///
-/// `InvalidInput` on options without a PSK.
+/// `InvalidInput` on options without a PSK or [`ExchangeOptions::allow_insecure`].
 pub fn dial_exchange_split(
     up: ExchangeEndpoint,
     down: ExchangeEndpoint,
@@ -209,8 +211,12 @@ fn exchange_driver(
     });
     let http = |e: ExchangeEndpoint, most: usize| {
         Arc::new(Http {
-            connect: e.connect,
-            authority: e.authority,
+            connect: e.connect.unwrap_or_else(|| {
+                let addr: Arc<str> = e.authority.as_str().into();
+                let setup = o.socket_setup.clone();
+                redial(Arc::new(plain(addr, setup, o.https)))
+            }),
+            origin: Mutex::new(Origin::new(o.https, e.authority)),
             credential: credential.clone(),
             idle: Mutex::new(Vec::new()),
             most_idle: most.max(1),
@@ -224,7 +230,7 @@ fn exchange_driver(
     let ctx = Arc::new(Ctx {
         key: Key::new(psk, &cid),
         cid,
-        instance: hex(&token),
+        instance: o.instance.clone().unwrap_or_else(|| hex(&token)),
         options: o.clone(),
     });
     let shared = Arc::new(Halves::default());
@@ -385,12 +391,12 @@ impl AsyncWrite for Writer {
         if st.up.is_empty() {
             st.open_limit = st.sizing.size(self.1, Instant::now().into_std());
         }
-        st.sizing.largest_write = st.sizing.largest_write.max(buf.len());
         let room = st.open_limit - st.up.len();
         if room == 0 || st.slots_full {
             st.writer = Some(cx.waker().clone());
             return Poll::Pending;
         }
+        st.sizing.offered(buf.len());
         let n = room.min(buf.len());
         if st.up.is_empty() {
             st.up_since = Some(Instant::now());
@@ -457,6 +463,7 @@ impl Creation {
 /// A connection ready for a request, with the credential's header field for
 /// it when it was made before the carrier was known to exist.
 struct Connection {
+    origin: Origin,
     sender: http1::SendRequest<PipeBody>,
     credential: Option<HeaderField>,
 }
@@ -465,8 +472,9 @@ struct Connection {
 enum SendError {
     /// The attempt failed: the request is repeated.
     Attempt,
-    /// The carrier fails: a redirect it must not follow, a credential that
-    /// cannot be presented, or a response over the local limit.
+    /// The carrier fails: a redirect it must not follow, a request
+    /// that cannot be made, a credential that cannot be presented,
+    /// or a response over the local limit.
     Carrier(io::Error),
 }
 
@@ -490,7 +498,9 @@ impl From<io::Error> for SendError {
 /// idle for the next requests.
 struct Http {
     connect: Redial,
-    authority: String,
+    /// Where requests start: the endpoint's origin, or the secure one of its
+    /// host once a redirect led there and a request was answered.
+    origin: Mutex<Origin>,
     credential: Option<Arc<Creation>>,
     idle: Mutex<Vec<Connection>>,
     most_idle: usize,
@@ -500,41 +510,37 @@ struct Http {
 
 impl Http {
     /// Sends one request and returns its whole response body (status 200
-    /// only), at most `limit` bytes. A redirect within the endpoint's
-    /// origin is followed, the body sent again unchanged, up to `max`
-    /// hops ([`ExchangeOptions::max_redirects`]); a refused one is an
-    /// error that carries its [`RedirectError`].
+    /// only), at most `limit` bytes. A redirect is followed, the body sent
+    /// again unchanged, as [`ExchangeOptions::max_redirects`] says; a
+    /// refused one is an error that carries its [`RedirectError`].
     async fn send(
         &self,
         target: &str,
         body: [Bytes; 3],
         limit: usize,
-        https: bool,
-        max: usize,
+        options: &ExchangeOptions,
     ) -> Result<Bytes, SendError> {
-        let scheme = if https { "https" } else { "http" };
-        let mut url = format!("{scheme}://{}{target}", self.authority);
-        let mut path = target.to_owned();
+        let mut origin = self.origin().clone();
+        let scheme = if origin.secure { "https" } else { "http" };
+        let mut url = format!("{scheme}://{}{target}", origin.authority);
+        let mut redirected: Option<(u16, String)> = None;
         let mut hops = 0;
         loop {
-            let mut conn = self.connection().await?;
-            let mut req = request_head(
-                Method::POST,
-                http::Version::HTTP_11,
-                &self.authority,
-                &path,
-                https,
-            )
-            .header(header::CACHE_CONTROL, "no-store")
-            .header(header::CONTENT_TYPE, "application/octet-stream");
+            let mut conn = self.connection(&origin, redirected.as_ref()).await?;
+            let mut req =
+                request_head(Method::POST, http::Version::HTTP_11, &origin, path_of(&url))
+                    .header(header::CACHE_CONTROL, "no-store")
+                    .header(header::CONTENT_TYPE, "application/octet-stream");
             if self.creating().is_some()
                 && let Some((name, value)) = &conn.credential
             {
                 req = req.header(name, value);
             }
-            let req = req
+            let mut req = req
                 .body(PipeBody::fixed(body.clone()))
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))
+                .map_err(SendError::Carrier)?;
+            add_headers(&mut req, &options.headers, None).map_err(SendError::Carrier)?;
             let resp = conn
                 .sender
                 .send_request(req)
@@ -554,15 +560,13 @@ impl Http {
                     RedirectError::new(status, location.clone().unwrap_or_default(), reason)
                 };
                 let next = redirect::check(&url, "POST", status, location.as_deref())?;
-                if !redirect::same_origin(&next, &url) {
-                    return Err(refuse("another origin over the carrier's connections").into());
-                }
-                if hops >= max {
+                if hops >= options.max_redirects {
                     return Err(refuse("too many redirects").into());
                 }
                 hops += 1;
-                crate::client::path_of(&next).clone_into(&mut path);
+                origin = Origin::of(&next).ok_or_else(|| refuse("invalid Location"))?;
                 url = next;
+                redirected = Some((status, location.unwrap_or_default()));
                 continue;
             }
             if resp.status() != StatusCode::OK {
@@ -573,6 +577,12 @@ impl Http {
             let body = collect(resp.into_body(), limit).await?.map_err(|_| {
                 io::Error::new(io::ErrorKind::InvalidData, "response over the limit")
             })?;
+            if redirected.is_some() && origin.secure {
+                let mut start = self.origin();
+                if !start.secure {
+                    *start = origin;
+                }
+            }
             if !conn.sender.is_closed() {
                 let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
                 if idle.len() < self.most_idle {
@@ -590,14 +600,23 @@ impl Http {
             .filter(|c| !c.created.load(Ordering::Relaxed))
     }
 
-    /// An idle connection that is ready, or a new one.
-    async fn connection(&self) -> Result<Connection, SendError> {
+    fn origin(&self) -> MutexGuard<'_, Origin> {
+        self.origin.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// An idle connection to `origin`, which the redirect `redirected` led to
+    /// if any, that is ready, or a new one.
+    async fn connection(
+        &self,
+        origin: &Origin,
+        redirected: Option<&(u16, String)>,
+    ) -> Result<Connection, SendError> {
         loop {
-            let conn = self
-                .idle
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .pop();
+            let conn = {
+                let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+                let at = idle.iter().rposition(|c| c.origin == *origin);
+                at.map(|at| idle.swap_remove(at))
+            };
             let Some(mut conn) = conn else {
                 break;
             };
@@ -605,7 +624,14 @@ impl Http {
                 return Ok(conn);
             }
         }
-        let made = (self.connect)().await?;
+        let made = (self.connect)(origin.clone())
+            .await
+            .map_err(|e| match redirected {
+                Some((status, location)) if e.kind() == io::ErrorKind::Unsupported => {
+                    SendError::Carrier(redirect::connect_error(*status, location, e))
+                }
+                _ => e.into(),
+            })?;
         let credential = self
             .creating()
             .map(|c| c.header(&made.info))
@@ -621,7 +647,11 @@ impl Http {
                 _ = alive.changed() => {}
             }
         });
-        Ok(Connection { sender, credential })
+        Ok(Connection {
+            origin: origin.clone(),
+            sender,
+            credential,
+        })
     }
 }
 
@@ -687,11 +717,7 @@ async fn attempt(
     } else {
         o.request_timeout
     };
-    let sent = tokio::time::timeout(
-        bound,
-        http.send(&target, body, limit, o.https, o.max_redirects),
-    )
-    .await;
+    let sent = tokio::time::timeout(bound, http.send(&target, body, limit, o)).await;
     let body = match sent {
         Ok(Ok(body)) => body,
         Ok(Err(SendError::Carrier(e))) => return Outcome::Failed(e),
@@ -724,6 +750,7 @@ struct Pending {
 
 /// An UP request until it is processed.
 struct UpPiece {
+    partial: bool,
     data: Bytes,
     fin: bool,
     req: Pending,
@@ -884,7 +911,7 @@ impl Driver {
                         && (st.up.len() == st.open_limit || self.up_limit > 1 && self.up.is_empty())
                     || due.is_some_and(|at| at <= Instant::now())
                 {
-                    piece = Some(st.up.split().freeze());
+                    piece = Some((st.up.split().freeze(), st.open_limit));
                     st.up_since = None;
                     fin = st.up_closed;
                 } else {
@@ -907,7 +934,7 @@ impl Driver {
             }
             r
         };
-        if let Some(data) = piece {
+        if let Some((data, limit)) = piece {
             let n = self.up_next;
             self.up_next += 1;
             self.up_fin_sent = fin;
@@ -916,6 +943,7 @@ impl Driver {
             self.up.insert(
                 n,
                 UpPiece {
+                    partial: data.len() < limit,
                     data,
                     fin,
                     req: Pending {
@@ -979,13 +1007,20 @@ impl Driver {
                 if let Some(piece) = self.up.remove(&seq) {
                     let o = &self.ctx.options;
                     if piece.req.attempts == 0 {
-                        self.halves.lock().sizing.delivered(
-                            piece.data.len(),
-                            self.up_limit,
-                            o.up_piece_size(),
-                            piece.req.since.into_std(),
-                            Instant::now().into_std(),
-                        );
+                        let mut st = self.halves.lock();
+                        let sent = piece.req.since.into_std();
+                        let now = Instant::now().into_std();
+                        if piece.partial {
+                            st.sizing.partial(sent, now);
+                        } else {
+                            st.sizing.delivered(
+                                piece.data.len(),
+                                self.up_limit,
+                                o.up_piece_size(),
+                                sent,
+                                now,
+                            );
+                        }
                     }
                     self.up_limit = (self.up_limit + 1).min(self.ctx.options.up_requests.max(1));
                     self.halves.driver.notify_one();
@@ -1131,6 +1166,32 @@ mod tests {
     use super::*;
     use std::task::Waker;
 
+    #[tokio::test]
+    async fn exchange_setup_reaches_both_targets_and_redials() {
+        let mut options = ExchangeOptions::new().with_psk(vec![7; 32]);
+        options.socket_setup = Some(zmux::TcpSetup::new(|_, peer| {
+            Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                peer.to_string(),
+            ))
+        }));
+        let driver = exchange_driver(
+            ExchangeEndpoint::tcp("127.0.0.1:1"),
+            ExchangeEndpoint::tcp("127.0.0.1:2"),
+            &options,
+        )
+        .unwrap();
+        for http in [&driver.up_http, &driver.down_http, &driver.up_http] {
+            let origin = http.origin.lock().unwrap().clone();
+            let authority = origin.authority.clone();
+            let Err(error) = (http.connect)(origin).await else {
+                panic!("setup should fail")
+            };
+            assert_eq!(error.kind(), io::ErrorKind::PermissionDenied);
+            assert!(error.to_string().ends_with(&authority));
+        }
+    }
+
     #[tokio::test(start_paused = true)]
     async fn uplink_coalesces_until_full_or_due() {
         use tokio::io::AsyncWriteExt;
@@ -1145,9 +1206,11 @@ mod tests {
         w.write_all(&vec![1; 32768]).await.unwrap();
         d.pump();
         assert_eq!(d.up[&0].data.len(), 32768);
+        assert!(d.up[&0].partial);
         w.write_all(&vec![2; o.up_piece_size()]).await.unwrap();
         d.pump();
         assert_eq!(d.up[&1].data.len(), o.up_piece_size());
+        assert!(!d.up[&1].partial);
         d.up.remove(&0);
         d.pump();
         w.write_all(&[3; 3]).await.unwrap();
@@ -1156,6 +1219,7 @@ mod tests {
         tokio::time::advance(o.coalesce).await;
         d.pump();
         assert_eq!(d.up[&2].data.len(), 3);
+        assert!(d.up[&2].partial);
         let mut cx = Context::from_waker(Waker::noop());
         assert!(Pin::new(&mut w).poll_write(&mut cx, &[4]).is_pending());
         assert_eq!(d.halves.lock().unsent(), 0);
@@ -1165,6 +1229,43 @@ mod tests {
             Pin::new(&mut w).poll_write(&mut cx, &[4]),
             Poll::Ready(Ok(1))
         ));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn only_first_attempts_measure_uplink_capacity() {
+        use tokio::io::AsyncWriteExt;
+        let o = ExchangeOptions::new().with_psk(vec![7; 32]);
+        let endpoint = || ExchangeEndpoint::tcp("localhost:1");
+        let mut d = exchange_driver(endpoint(), endpoint(), &o).unwrap();
+        let limit = o.up_piece_size();
+        let mut w = Writer(d.halves.clone(), limit);
+        let data = vec![1; limit];
+        d.down_limit = 0;
+        let answer = || Outcome::Answer(0, Bytes::new());
+        for seq in 0..2 {
+            w.write_all(&data).await.unwrap();
+            d.pump();
+            d.up[&seq].req.task.abort();
+        }
+        assert!(d.result(Kind::Up, 0, Outcome::NoResult).is_none());
+        d.up[&0].req.task.abort();
+        tokio::time::advance(Duration::from_millis(10)).await;
+        assert!(d.result(Kind::Up, 0, answer()).is_none());
+        assert_eq!(
+            d.halves
+                .lock()
+                .sizing
+                .size(limit, Instant::now().into_std()),
+            limit
+        );
+        assert!(d.result(Kind::Up, 1, answer()).is_none());
+        assert_eq!(
+            d.halves
+                .lock()
+                .sizing
+                .size(limit, Instant::now().into_std()),
+            limit / 2
+        );
     }
 
     /// The count follows the bytes zmux wrote that no piece took: it grows

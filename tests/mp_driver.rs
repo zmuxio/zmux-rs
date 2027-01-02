@@ -111,11 +111,17 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
         .unwrap();
     let ids = |s: &Session| s.pipes().iter().map(zmux::Pipe::id).collect::<Vec<_>>();
     assert_eq!(ids(&client), [zmux::PipeId::new(0), pipe.id()]);
-    let stats = pipe.stats().unwrap();
+    let stats = pipe.stats();
     assert_eq!(stats.label.as_deref(), Some("second"));
-    assert_eq!((stats.send_priority, stats.receive_priority), (5, 5));
-    assert!(stats.local);
-    let zero = client.pipe(zmux::PipeId::new(0)).unwrap().stats().unwrap();
+    assert_eq!(
+        (
+            stats.send.as_ref().unwrap().priority,
+            pipe.diagnostics().priority_requested
+        ),
+        (5, 5)
+    );
+    assert!(stats.joined_locally);
+    let zero = client.pipe(zmux::PipeId::new(0)).unwrap().stats();
     assert!(zero.peer_attached);
     // The server holds handles of pipe 0 and of the pipe the client
     // joined, and can change them.
@@ -127,9 +133,9 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
             ..Default::default()
         })
         .unwrap();
-    assert_eq!(joined.stats().unwrap().send_priority, 1);
+    assert_eq!(joined.stats().send.as_ref().unwrap().priority, 1);
     // The peer's join is attached from the start.
-    assert!(joined.stats().unwrap().peer_attached);
+    assert!(joined.stats().peer_attached);
     assert!(server.pipe(zmux::PipeId::new(0)).is_some());
     // A join over a carrier that is gone fails, and says why; the session
     // goes on.
@@ -171,12 +177,12 @@ async fn every_pipe_has_a_handle_and_joins_are_awaited() {
         .unwrap();
     // A getter never fails: once the session retired the pipe, the options
     // are the ones it held last (a read, so the retirement is awaited).
-    common::eventually(10, "the pipe retired", || pipe.stats().is_none()).await;
+    common::eventually(10, "the pipe retired", || pipe.stats().ended_at.is_some()).await;
     assert_eq!(pipe.options(), held);
     assert_eq!(pipe.options().label.as_deref(), Some("second"));
     assert_eq!(pipe.clone().options(), held);
     let zero = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), zero.closed())
         .await
         .expect("pipe 0 ended with the session")
@@ -205,9 +211,9 @@ async fn two_pipes_spread() {
     echo(&s, 4 << 20).await;
     let info = s.pipes();
     assert_eq!(info.len(), 2, "{info:?}");
-    let p = pipe.stats().unwrap();
-    assert!(p.bytes_sent > 0, "{p:?}");
-    s.close(zmux::VarInt::ZERO, b"").await;
+    let p = pipe.stats();
+    assert!(p.send.as_ref().unwrap().bytes_sent > 0, "{p:?}");
+    let _ = s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -241,7 +247,7 @@ async fn severed_pipe_fails_over() {
         .await
         .expect("transfer finishes")
         .unwrap();
-    s.close(zmux::VarInt::ZERO, b"").await;
+    let _ = s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -278,7 +284,7 @@ async fn blocking_client_two_pipes() {
         let _ = w.join();
         assert_eq!(got, data);
         assert_eq!(s.pipes().len(), 2);
-        s.close(zmux::VarInt::ZERO, b"");
+        let _ = s.close(zmux::VarInt::ZERO, b"");
         let _ = done.send(());
     });
     finished.await.expect("the blocking client finished");
@@ -305,13 +311,13 @@ async fn an_adapters_unsent_count_is_the_pipes_queued_bytes() {
         .expect("joined in time")
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while pipe.stats().and_then(|p| p.queued_bytes) != Some(4321) {
+        while pipe.stats().send.unwrap().bytes_queued.get() != Some(4321) {
             echo(&s, 1024).await;
         }
     })
     .await
     .expect("the count reported");
-    s.close(zmux::VarInt::ZERO, b"").await;
+    let _ = s.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// A pipe's end cause is stable: after a local `abort` a wait that was
@@ -362,7 +368,7 @@ async fn an_aborted_pipe_reports_the_same_end_to_every_wait() {
         }
         // The core reclaims the pipe after the abort's exchange; a wait that
         // starts then reports the same end.
-        common::eventually(10, "the pipe retired", || pipe.stats().is_none()).await;
+        common::eventually(10, "the pipe retired", || pipe.stats().ended_at.is_some()).await;
         let late = common::watchdog(10, "the late wait", pipe.closed()).await;
         assert!(
             is_aborted(late),
@@ -371,7 +377,7 @@ async fn an_aborted_pipe_reports_the_same_end_to_every_wait() {
         let again = common::watchdog(10, "a clone's wait", pipe.clone().closed()).await;
         assert!(is_aborted(again), "a clone's wait");
     }
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -411,7 +417,7 @@ async fn an_application_close_delivers_the_tail_on_every_pipe() {
         let data: Vec<u8> = (0..LEN).map(|i| (i % 251) as u8).collect();
         send.write_all(&data).await.unwrap();
         send.finish().unwrap();
-        tokio::time::timeout(
+        let _ = tokio::time::timeout(
             Duration::from_secs(10),
             s.close(zmux::VarInt::from_u32(0x10), b""),
         )

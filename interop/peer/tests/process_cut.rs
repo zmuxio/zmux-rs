@@ -58,11 +58,9 @@ async fn interrupt(stop: bool) {
         assert!(matches!(err, SessionError::PipesLost { .. }), "{err:?}");
     }
     child.wait().await.unwrap();
-    let stats = session.stats();
-    assert_eq!(
-        stats.streams_active | stats.memory.send_buffered | stats.memory.recv_buffered,
-        0
-    );
+    let memory = session.diagnostics().memory;
+    assert_eq!(session.stats().streams.active, 0);
+    assert_eq!(memory.send_buffered | memory.recv_buffered, 0);
 }
 
 #[tokio::test]

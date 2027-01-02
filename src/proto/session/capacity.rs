@@ -71,6 +71,23 @@ pub struct MemberSnapshot {
     pub kept: bool,
 }
 
+impl MemberSnapshot {
+    fn new(id: MemberId) -> Self {
+        Self {
+            id,
+            candidate: None,
+            expected: Directions::NONE,
+            pipes: Vec::new(),
+            covered: Directions::NONE,
+            stable: Directions::NONE,
+            complete: true,
+            draining: false,
+            held: Vec::new(),
+            kept: false,
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(super) struct MemberBinding {
     pub(super) id: MemberId,
@@ -133,8 +150,6 @@ pub struct CapacitySnapshot<M = Vec<MemberSnapshot>> {
     pub auth_generation: u64,
     /// The current configured limits.
     pub limits: CapacityLimits,
-    /// Fixed initial envelope for protocol attachments.
-    pub protocol_envelope: usize,
     /// Effective carrier quota, including its resolved default.
     pub local_carrier_limit: usize,
     /// Unretired attachments initiated by the local endpoint.
@@ -164,15 +179,23 @@ pub struct CapacitySnapshot<M = Vec<MemberSnapshot>> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct CapacityLimits {
-    /// Steady-state local attachments. The default is one.
+    /// Steady-state local attachments. The default is one. Multipath is
+    /// offered above one, so start with at least two to add pipes later.
+    /// Raising it makes room for more pipes; the application dials and adds
+    /// them.
     pub steady_attachments: u32,
     /// Additional protocol attachment slots for Join. The default is eight.
     pub join_headroom: u32,
-    /// Outstanding physical carriers. The default is twice the initial envelope.
+    /// Outstanding physical carriers. The default is twice the larger of
+    /// [`attachment_limit`](Self::attachment_limit) and the number of
+    /// unretired attachments of both ends. A value set here stays as it is
+    /// when `steady_attachments` changes.
     pub local_carriers: Option<NonZeroUsize>,
-    /// The separate limits on authorizing and unconfirmed peer Joins.
-    /// Each phase defaults to four.
-    pub pending_peer_joins: NonZeroUsize,
+    /// The separate limits on authorizing and unconfirmed peer Joins. A Join
+    /// beyond the first waits for its turn until its timeout; one beyond the
+    /// second ends the oldest. Unset, each is
+    /// `steady_attachments + join_headroom` and at least four.
+    pub pending_peer_joins: Option<NonZeroUsize>,
     /// Maximum recovery admissions ahead of an eligible ordinary request.
     pub recovery_burst: NonZeroUsize,
 }
@@ -183,7 +206,7 @@ impl Default for CapacityLimits {
             steady_attachments: 1,
             join_headroom: 8,
             local_carriers: None,
-            pending_peer_joins: NonZeroUsize::new(4).expect("positive default"),
+            pending_peer_joins: None,
             recovery_burst: NonZeroUsize::new(4).expect("positive default"),
         }
     }
@@ -197,23 +220,28 @@ impl CapacityLimits {
                 "0 is invalid, set at least 1",
             ));
         }
-        let envelope = u64::from(self.steady_attachments) + u64::from(self.join_headroom);
-        if usize::try_from(envelope * 2).is_err() {
+        let limit = u64::from(self.steady_attachments) + u64::from(self.join_headroom);
+        if usize::try_from(limit * 2).is_err() {
             return Err(InvalidConfig::new(
                 "multipath.join_headroom",
-                "attachment envelope exceeds the resource index range",
+                "the attachment limit exceeds the resource index range",
             ));
         }
         Ok(())
     }
 
-    pub(super) fn envelope(self) -> usize {
-        self.steady_attachments as usize + self.join_headroom as usize
+    /// The limit in force on authorizing and on unconfirmed peer Joins.
+    #[must_use]
+    pub fn peer_join_limit(self) -> usize {
+        self.pending_peer_joins
+            .map_or_else(|| self.attachment_limit().max(4), NonZeroUsize::get)
     }
 
-    /// The replay width derived once from the initial attachment envelope.
-    pub(super) fn replay_width(self) -> u64 {
-        (2 * (u64::from(self.steady_attachments) + u64::from(self.join_headroom))).max(64)
+    /// The unretired attachments either end may have joined at a time:
+    /// `steady_attachments + join_headroom`.
+    #[must_use]
+    pub const fn attachment_limit(self) -> usize {
+        self.steady_attachments as usize + self.join_headroom as usize
     }
 }
 
@@ -297,7 +325,7 @@ pub enum SessionPolicyError {
         /// Current authorization generation.
         auth_generation: u64,
     },
-    /// The limits are invalid or exceed the fixed protocol envelope.
+    /// The limits are invalid.
     Capacity(InvalidConfig),
 }
 
@@ -344,41 +372,52 @@ impl SessionCore {
     /// Lists the current members in session-local identifier order.
     #[must_use]
     pub fn members(&self) -> Vec<MemberSnapshot> {
-        use super::health::covered_directions;
-        use std::collections::BTreeMap;
+        let mut members = Vec::new();
+        self.members_into(&mut members);
+        members
+    }
 
-        let mut members = BTreeMap::new();
-        for attachment in self.atts.iter().filter(|a| !a.unattached()) {
+    /// [`SessionCore::members`] in `members`, whose lists are used again.
+    pub(crate) fn members_into(&self, members: &mut Vec<MemberSnapshot>) {
+        let mut count = 0;
+        let indexed = || self.atts.iter().filter(|a| !a.unattached());
+        let member_of = |a: &super::pipes::Attachment| {
+            a.member().map_or_else(|| MemberId(a.seq() + 1), |b| b.id)
+        };
+        for attachment in indexed() {
             let pipe = super::PipeId(attachment.id());
             let binding = attachment.member();
             let directions =
                 Directions::from_halves(attachment.out().is_some(), attachment.inp().is_some());
-            let id = binding.map_or_else(|| MemberId(attachment.seq() + 1), |b| b.id);
-            let (member, promised_count) = members.entry(id).or_insert_with(|| {
-                let mut member = MemberSnapshot {
-                    id,
-                    candidate: None,
-                    pipes: Vec::new(),
-                    expected: directions,
-                    covered: Directions::NONE,
-                    stable: Directions::NONE,
-                    complete: true,
-                    draining: false,
-                    held: Vec::new(),
-                    kept: false,
-                };
-                if let Some(binding) = binding {
-                    member.kept = binding.kept;
-                    member.candidate.clone_from(&binding.candidate);
-                    member.expected = binding.expected;
+            let id = member_of(attachment);
+            let at = match members[..count].binary_search_by_key(&id, |m| m.id) {
+                Ok(at) => at,
+                Err(at) => {
+                    if count == members.len() {
+                        members.push(MemberSnapshot::new(id));
+                    }
+                    let member = &mut members[count];
+                    let (mut pipes, mut held) = (
+                        std::mem::take(&mut member.pipes),
+                        std::mem::take(&mut member.held),
+                    );
+                    pipes.clear();
+                    held.clear();
+                    *member = MemberSnapshot {
+                        candidate: binding.and_then(|b| b.candidate.clone()),
+                        expected: binding.map_or(directions, |b| b.expected),
+                        kept: binding.is_some_and(|b| b.kept),
+                        pipes,
+                        held,
+                        ..MemberSnapshot::new(id)
+                    };
+                    members[at..=count].rotate_right(1);
+                    count += 1;
+                    at
                 }
-                (member, binding.map_or(1, |b| b.attachments))
-            });
-            let (health, health_stable) = self
-                .pipe_health(pipe)
-                .map_or((Directions::NONE, Directions::NONE), |h| {
-                    covered_directions(&h)
-                });
+            };
+            let member = &mut members[at];
+            let (health, health_stable) = self.attachment_coverage(attachment);
             // A held attachment serves no direction, but completeness looks
             // through the hold: a warm attachment is not broken.
             let (covered, stable) = if attachment.held() {
@@ -391,15 +430,15 @@ impl SessionCore {
             member.pipes.push(pipe);
             member.covered = member.covered.union(covered);
             member.stable = member.stable.union(stable);
-            member.complete &= health.contains(directions) && *promised_count > 0;
+            member.complete &= health.contains(directions);
         }
-        members
-            .into_values()
-            .map(|(mut member, count)| {
-                member.complete &= member.pipes.len() == count;
-                member
-            })
-            .collect()
+        members.truncate(count);
+        for attachment in indexed() {
+            let promised = attachment.member().map_or(1, |b| b.attachments);
+            if let Ok(at) = members.binary_search_by_key(&member_of(attachment), |m| m.id) {
+                members[at].complete &= members[at].pipes.len() == promised;
+            }
+        }
     }
 
     /// Whether every promised attachment of member `id` is confirmed by the
@@ -407,7 +446,7 @@ impl SessionCore {
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn member_attached(&self, id: MemberId) -> bool {
         let bindings = self.member_bindings(id);
-        let attached = |pipe| self.pipe_health(pipe).is_some_and(|h| h.peer_attached);
+        let attached = |pipe| self.pipe_serves(pipe);
         bindings
             .first()
             .is_some_and(|(_, binding)| binding.attachments == bindings.len())
@@ -467,10 +506,9 @@ impl SessionCore {
             policy_revision: policy.revision,
             auth_generation: self.auth_generation,
             limits: policy.limits(),
-            protocol_envelope: self.config.initial_capacity().envelope(),
             local_carrier_limit: self.local_carrier_limit(),
-            local_attachments: self.unretired(true),
-            peer_attachments: self.unretired(false),
+            local_attachments: self.occupied_slots(true),
+            peer_attachments: self.occupied_slots(false),
             pending_peer_joins: self.pending_peer_joins(),
             peer_retry_at: self.peer_join_retry(),
             authorizing_peer_joins,
@@ -496,14 +534,16 @@ impl SessionCore {
         self.auth_generation
     }
 
-    /// Installs a newer policy atomically. The protocol envelope and replay
-    /// history survive local limit changes. The authorizer applies to future
+    /// Installs a newer policy atomically. Limits above or below those the
+    /// session started with apply from now on: a lower one closes nothing, a
+    /// higher one starts the joins that waited for a slot, and what the
+    /// session knows of used pipe IDs stays. The authorizer applies to future
     /// calls. Revocation also invalidates existing authorizations.
     ///
     /// # Errors
     ///
     /// Returns an error if the session has closed, the revisions conflict, or
-    /// the local capacity exceeds the initial protocol envelope.
+    /// the limits are invalid.
     pub fn set_session_policy(
         &mut self,
         policy: SessionPolicy,
@@ -525,21 +565,11 @@ impl SessionCore {
             .limits
             .validate()
             .map_err(SessionPolicyError::Capacity)?;
-        let initial_capacity = self.config.initial_capacity();
-        if policy.limits.envelope() > initial_capacity.envelope() {
-            return Err(SessionPolicyError::Capacity(InvalidConfig::new(
-                "multipath.join_headroom",
-                "above the initial protocol envelope",
-            )));
-        }
         let hold_changed = policy.stability.hold_for != current.stability.hold_for;
         let revoke = policy.revoke_join_authorization;
         let source_changed = policy.join_source_routes != current.join_source_routes;
         let topology_changed = policy.candidate_exclusions != current.candidate_exclusions;
         let config = Arc::make_mut(&mut self.config);
-        config
-            .initial_capacity
-            .get_or_insert_with(|| Box::new(initial_capacity));
         config.multipath.install(policy);
         if revoke {
             self.auth_generation = self.auth_generation.wrapping_add(1);
@@ -566,11 +596,15 @@ impl SessionCore {
         Ok(())
     }
 
-    /// Effective local carrier budget. Its automatic default is pinned to
-    /// the initial protocol envelope.
+    /// Effective local carrier budget. Attachments kept after the limit was
+    /// lowered count in its automatic default, or their repairs could get no
+    /// carrier.
     pub fn local_carrier_limit(&self) -> usize {
         self.config.multipath.local_carriers.map_or_else(
-            || 2 * self.config.initial_capacity().envelope(),
+            || {
+                let unretired = self.atts.iter().filter(|a| !a.unattached()).count();
+                2 * self.cap().max(unretired)
+            },
             NonZeroUsize::get,
         )
     }
@@ -582,7 +616,7 @@ mod tests {
     use crate::proto::session::{Config, Role};
 
     #[test]
-    fn limits_keep_the_initial_protocol_envelope_and_carrier_default() {
+    fn limits_follow_the_policy_in_force() {
         let now = Instant::now();
         let mut config = Config::multipath(crate::PipeAuth {
             psk: Some(crate::JoinSecret::new([1; 32])),
@@ -591,32 +625,22 @@ mod tests {
         config.multipath.steady_attachments = 32;
         let mut core = SessionCore::new(config, Role::Client, None, now).unwrap();
         let initial = core.session_policy().limits;
-        assert_eq!(initial.envelope(), 40);
-        assert_eq!(initial.replay_width(), 80);
+        assert_eq!(initial.attachment_limit(), 40);
         assert_eq!(initial.join_headroom, 8);
-        assert_eq!(initial.pending_peer_joins.get(), 4);
+        assert_eq!(initial.peer_join_limit(), 40);
+        assert_eq!(SessionPolicy::default().limits.peer_join_limit(), 9);
         assert_eq!(core.local_carrier_limit(), 80);
-        let mut limit = core.session_policy().clone();
-        limit.revision = 1;
-        limit.limits.steady_attachments = 1;
-        limit.limits.join_headroom = 0;
-        core.set_session_policy(limit, now).unwrap();
-        assert_eq!(core.cap(), 1);
-        assert_eq!(core.config().initial_capacity(), initial);
-        assert_eq!(core.local_carrier_limit(), 80);
-        let mut next = core.session_policy().clone();
-        next.revision = 2;
-        next.limits = initial;
-        next.limits.join_headroom += 1;
-        assert!(matches!(
-            core.set_session_policy(next.clone(), now),
-            Err(SessionPolicyError::Capacity(_))
-        ));
-        assert_eq!(core.session_policy().revision, 1);
-        next.limits = initial;
-        core.set_session_policy(next, now).unwrap();
-        assert_eq!(core.cap(), 40);
-        assert_eq!(core.session_policy().revision, 2);
+        // Lowered, then raised past the initial limits.
+        for (steady, limit) in [(1, 1), (200, 200)] {
+            let mut policy = core.session_policy();
+            policy.revision += 1;
+            policy.limits.steady_attachments = steady;
+            policy.limits.join_headroom = 0;
+            core.set_session_policy(policy, now).unwrap();
+            assert_eq!(core.cap(), limit);
+            assert_eq!(core.local_carrier_limit(), 2 * limit);
+            assert!(core.multipath_offered());
+        }
         let mut policy = core.session_policy();
         assert!(policy.limits.local_carriers.is_none());
         assert!(matches!(
@@ -628,12 +652,12 @@ mod tests {
         policy.stability.hold_for = std::time::Duration::MAX;
         policy.limits.local_carriers = NonZeroUsize::new(3);
         core.set_session_policy(policy, now).unwrap();
-        assert_eq!(core.stats().local_carrier_limit, 3);
+        assert_eq!(core.local_carrier_limit(), 3);
         let mut restored = core.session_policy();
         assert!(!restored.revoke_join_authorization);
         restored.revision += 1;
         restored.limits.local_carriers = None;
         core.set_session_policy(restored, now).unwrap();
-        assert_eq!(core.local_carrier_limit(), 80);
+        assert_eq!(core.local_carrier_limit(), 400);
     }
 }

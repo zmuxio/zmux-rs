@@ -691,7 +691,9 @@ impl TransmitBuf {
                 }
             }
             #[cfg(all(feature = "tokio", not(loom)))]
-            while let Some(mut entry) = self.handoffs.pop_front_if(|e| e.record < to) {
+            while self.handoffs.front().is_some_and(|e| e.record < to)
+                && let Some(mut entry) = self.handoffs.pop_front()
+            {
                 entry.record -= from;
                 dst.handoffs.push_back(entry);
             }

@@ -104,27 +104,30 @@ async fn settle(
         } else {
             roles.is_some_and(|r| r.primary.len() == primaries && r.standby.len() == 3 - primaries)
         };
-        let stats = session.observation().pipe_stats();
-        let standby = stats.iter().filter(|p| p.standby).count();
+        let stats = session.snapshot().pipes;
+        let standby = stats
+            .iter()
+            .filter(|p| p.send.as_ref().unwrap().standby)
+            .count();
         if snapshot.revision == revision
-            && snapshot.members.len() == 3
+            && session.snapshot().capacity.members.len() == 3
             && reported
             && stats.len() == 3
             && standby == 3 - primaries
             && stats.iter().all(|p| {
-                p.receive_standby == p.standby
+                p.receive.as_ref().unwrap().standby_requested == p.send.as_ref().unwrap().standby
                     && session
                         .pipe(p.pipe)
                         .unwrap()
                         .options()
                         .local_receive_preference
-                        .is_some_and(|r| r.standby == p.standby)
+                        .is_some_and(|r| r.standby == p.send.as_ref().unwrap().standby)
             })
             && peer
-                .observation()
-                .pipe_stats()
+                .snapshot()
+                .pipes
                 .iter()
-                .filter(|p| p.standby)
+                .filter(|p| p.send.as_ref().unwrap().standby)
                 .count()
                 == 3 - primaries
         {

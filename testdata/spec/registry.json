@@ -1466,7 +1466,8 @@
       "6": "frames",
       "7": "join decision",
       "8": "proof",
-      "9": "key share"
+      "9": "key share",
+      "10": "replaces"
     },
     "session_epoch_phase": {
       "0": "offer",
@@ -1513,6 +1514,7 @@
     "budget_refill_per_second": 32,
     "sender_probe_rate_per_second": 16,
     "pipe_ping_rate_per_second": 8,
+    "join_pipe_ping_rate_per_second": 4,
     "suspect_floor_ms": 250,
     "fail_floor_ms": 2000,
     "first_record_timeout_ms": 2000,

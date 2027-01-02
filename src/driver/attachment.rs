@@ -25,6 +25,19 @@ impl JoinResources {
         self.releases.load(Ordering::Acquire)
     }
 
+    /// Ends one authorization and lets a Join that waits take its place.
+    pub(super) fn release_authorization(&self) {
+        self.authorizing.release();
+        self.wake();
+    }
+
+    /// Tells those that wait for room to look again.
+    pub(super) fn wake(&self) {
+        if let Some(wait) = self.wait.get() {
+            wait.send_replace(());
+        }
+    }
+
     fn release_carrier(&self) {
         self.release_carriers(1);
     }
@@ -32,9 +45,7 @@ impl JoinResources {
     fn release_carriers(&self, count: usize) {
         self.carriers.release_count(count);
         self.releases.fetch_add(1, Ordering::Release);
-        if let Some(wait) = self.wait.get() {
-            wait.send_replace(());
-        }
+        self.wake();
     }
 }
 
@@ -85,19 +96,29 @@ pub(crate) struct PipeOutcome {
     /// Assigned under the same session lock as cancellation, before installation.
     pub(super) id: OnceLock<crate::PipeId>,
     pub(super) join: OnceLock<Result<(), PipeError>>,
-    pub(super) first_rtt: OnceLock<Result<(), Box<PipeError>>>,
     #[cfg(feature = "blocking")]
     pub(super) successor: AtomicU64,
     pub(super) released: super::wait::PipeDone,
-    pub(super) sample: OnceLock<Arc<super::carrier_stats::Cache>>,
     pub(super) accounting: OnceLock<Arc<crate::proto::session::accounting::Ledger>>,
     pub(super) fault: Mutex<Option<Box<FaultJournal>>>,
+    /// The session task asks the pipe's connection for its failure once the
+    /// peer's notice ended the pipe ([`PipeOutcome::carrier_told`]).
+    #[cfg(feature = "tokio")]
+    pub(super) asks_connection: std::sync::atomic::AtomicBool,
 }
 
 #[derive(Default)]
 pub(super) struct FaultJournal {
     pub(super) latest: Option<Box<crate::PipeHealthChange>>,
     pub(super) observer: Option<std::sync::Weak<super::choice::MemberFaults>>,
+    /// A drop that waits for what the pipe's connection tells.
+    #[cfg(feature = "tokio")]
+    due: Option<super::choice::DueDrop>,
+    /// The error of a carrier that failed before this endpoint closed it,
+    /// where the peer's notice of the end came first.
+    cause: Option<crate::CarrierError>,
+    /// The peer's notice ended the pipe.
+    noticed: bool,
 }
 
 #[derive(Default)]
@@ -227,12 +248,77 @@ impl PipeOutcome {
         if change.reason.is_fault() && !change.before.reason.is_fault() {
             journal.get_or_insert_default().latest = Some(Box::new(change.clone()));
         }
+        let noticed = matches!(change.failure, Some(crate::PipeFailure::Abandoned(_)));
+        if noticed {
+            journal.get_or_insert_default().noticed = true;
+        }
         if let Some(observer) = journal
             .as_ref()
             .and_then(|j| j.observer.as_ref())
             .and_then(std::sync::Weak::upgrade)
         {
+            #[cfg(feature = "tokio")]
+            if noticed
+                && change.physical_failure.is_none()
+                && self.asks_connection.load(Ordering::Relaxed)
+            {
+                let due = observer.observe_notice(change);
+                if let Some(journal) = journal.as_mut()
+                    && due.is_some()
+                {
+                    journal.due = due;
+                }
+                return;
+            }
             observer.observe(change);
+        }
+    }
+
+    /// Whether the peer's notice ended the pipe.
+    pub(super) fn noticed(&self) -> bool {
+        let journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        journal.as_ref().is_some_and(|journal| journal.noticed)
+    }
+
+    /// The carrier is about to close: a drop that waited for its connection
+    /// is charged, with the failure the connection told, if any.
+    #[cfg(feature = "tokio")]
+    pub(super) fn carrier_told(&self, failure: Option<Arc<crate::CarrierFailureEvent>>) {
+        let due = self
+            .fault
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_mut()
+            .and_then(|journal| journal.due.take());
+        if let Some(due) = due {
+            due.charge(failure);
+        }
+    }
+
+    /// Keeps the carrier's own error as the pipe's end cause, in place of
+    /// the peer's notice that overtook it.
+    pub(super) fn keep_cause(&self, error: &crate::CarrierError) {
+        let mut journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(journal) = journal.as_mut().filter(|journal| journal.noticed) {
+            journal.cause.get_or_insert_with(|| error.clone());
+        }
+    }
+
+    /// What [`Self::keep_cause`] kept.
+    #[cfg(feature = "tokio")]
+    pub(super) fn cause(&self) -> Option<crate::CarrierError> {
+        let journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        journal.as_ref()?.cause.clone()
+    }
+
+    /// How the pipe ended, given what the core says.
+    pub(super) fn end_cause(&self, closed: Result<(), PipeError>) -> Result<(), PipeError> {
+        let journal = self.fault.lock().unwrap_or_else(PoisonError::into_inner);
+        match (&closed, journal.as_ref().and_then(|j| j.cause.as_ref())) {
+            (Err(PipeError::Failed(crate::PipeFailure::Abandoned(_))), Some(error)) => Err(
+                PipeError::Failed(crate::PipeFailure::Carrier(error.clone())),
+            ),
+            _ => closed,
         }
     }
 }
@@ -260,7 +346,6 @@ struct Members {
 #[derive(Default)]
 struct MemberWork {
     resources: Vec<Box<dyn Send>>,
-    #[cfg(feature = "tokio")]
     workers: Vec<std::sync::Weak<Worker>>,
     #[cfg(feature = "tokio")]
     pool: Option<Box<PooledCarrier>>,
@@ -299,7 +384,6 @@ impl PoolDefaults {
     }
 }
 
-#[cfg(feature = "tokio")]
 type Worker = Mutex<Vec<Arc<Attachment>>>;
 
 impl Attachment {
@@ -325,14 +409,12 @@ impl Attachment {
     }
 
     /// Registers cleanup that may start before setup knows its final session.
-    #[cfg(feature = "tokio")]
     pub(super) fn worker(self: &Arc<Self>) -> impl Send + Sync + 'static + use<> {
         let worker = Arc::new(Mutex::new(vec![self.clone()]));
         self.register(Arc::downgrade(&worker));
         worker
     }
 
-    #[cfg(feature = "tokio")]
     fn register(&self, worker: std::sync::Weak<Worker>) {
         let mut members = self.members.lock().unwrap_or_else(PoisonError::into_inner);
         let work = members.get_or_insert_default().work.get_or_insert_default();
@@ -345,7 +427,6 @@ impl Attachment {
     /// Bring a newly classified carrier's existing workers into this group.
     /// Only workers hold strong references to groups. Merging groups can
     /// therefore never introduce an ownership cycle.
-    #[cfg(feature = "tokio")]
     pub(super) fn adopt(self: &Arc<Self>, original: Option<&Arc<Self>>) {
         let Some(original) = original.filter(|g| !Arc::ptr_eq(g, self)) else {
             return;
@@ -435,14 +516,7 @@ impl Attachment {
         sources: crate::adapter::CarrierHalfSources,
     ) -> Result<(), crate::InvalidConfig> {
         use crate::PipeHalf;
-        let adapter_connection = [
-            sources.send.connection.as_ref(),
-            sources.receive.connection.as_ref(),
-        ]
-        .into_iter()
-        .flatten()
-        .find(|connection| connection.is_verified())
-        .cloned();
+        let adapter_connection = sources.verified_connection().cloned();
         let sources = self.accounting_sources(sources);
         let policy = core.config().runtime.accounting;
         let send = core.pipe_state(id, PipeHalf::Outbound).is_some();
@@ -453,6 +527,7 @@ impl Attachment {
         }
         if let Some(cache) = self.sample_cache() {
             core.set_pipe_counters(id, cache);
+            core.set_pipe_route(id, cache);
         }
         if !policy.enabled {
             return Ok(());
@@ -477,11 +552,7 @@ impl Attachment {
     }
 
     pub(crate) fn outcome(&self) -> &Arc<PipeOutcome> {
-        let end = self.outcome.get_or_init(Arc::default);
-        if let Some(cache) = self.sample_cache() {
-            end.sample.get_or_init(|| cache.clone());
-        }
-        end
+        self.outcome.get_or_init(Arc::default)
     }
 
     pub(super) fn register_sample(
@@ -494,15 +565,19 @@ impl Attachment {
         {
             let _ = self.sample.set(registration);
         }
-        if let Some(cache) = self.sample_cache()
-            && let Some(end) = self.outcome.get()
-        {
-            end.sample.get_or_init(|| cache.clone());
-        }
     }
 
     pub(super) fn sample_cache(&self) -> Option<&Arc<super::carrier_stats::Cache>> {
         self.sample.get().map(|registration| &registration.cache)
+    }
+
+    /// Asks the carrier's connection whether it moved, when that is due. The
+    /// caller holds no session lock.
+    #[cfg(feature = "tokio")]
+    pub(super) fn check_route(&self) {
+        if let Some(cache) = self.sample_cache() {
+            cache.check_route();
+        }
     }
 
     pub(super) fn detach_sample(&self) {
@@ -571,6 +646,8 @@ impl Drop for Attachment {
             resources.release_carrier();
         }
         if let Some(outcome) = self.outcome.get() {
+            #[cfg(feature = "tokio")]
+            outcome.carrier_told(None);
             outcome.released.finish_into(&mut WakeList::default());
         }
     }

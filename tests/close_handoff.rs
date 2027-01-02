@@ -282,7 +282,7 @@ fn close_hands_off_before_the_process_ends() {
                 .unwrap()
                 .unwrap()
         });
-        client_rt
+        let _ = client_rt
             .block_on(async { tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b"")).await })
             .expect("close waited for a timer");
         drop(client_rt);
@@ -316,7 +316,7 @@ async fn close_is_bounded_when_a_carrier_takes_nothing() {
         tokio::time::advance((bound / 2).checked_sub(Duration::from_millis(1)).unwrap()).await;
         assert!(is_pending(first.as_mut()).await);
         tokio::time::advance(Duration::from_millis(1)).await;
-        tokio::time::timeout(GUARD, first)
+        let _ = tokio::time::timeout(GUARD, first)
             .await
             .expect("the hand-off deadline ended the close");
         // The session ended locally, with the first call's error.
@@ -343,7 +343,7 @@ async fn close_is_bounded_when_a_carrier_takes_nothing() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn close_returns_once_the_carrier_took_it() {
     let (client, server, listener, _stall) = setup_client(config(), untimed_close(config())).await;
-    tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
+    let _ = tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
         .await
         .expect("close waited for a timer");
     let e = tokio::time::timeout(Duration::from_secs(2), server.closing())
@@ -361,7 +361,7 @@ async fn close_hands_over_and_shuts_in_the_background() {
     for slow in [false, true] {
         let (client, server, listener, stall) = setup(config()).await;
         stall.slow_shutdown.store(slow, Ordering::SeqCst);
-        tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
+        let _ = tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
             .await
             .expect("close waited for a timer");
         let e = tokio::time::timeout(Duration::from_secs(2), server.closing())
@@ -375,10 +375,11 @@ async fn close_hands_over_and_shuts_in_the_background() {
             stall.shut.load(Ordering::SeqCst)
                 || (slow
                     && client
-                        .observation()
-                        .pipe_stats()
+                        .snapshot()
+                        .pipes
                         .iter()
-                        .all(|p| p.inbound == Some(zmux::InboundState::Ended))),
+                        .all(|p| p.receive.as_ref().map(|r| r.state)
+                            == Some(zmux::InboundState::Ended))),
             "slow shutdown {slow}"
         );
         listener.close();
@@ -393,7 +394,7 @@ async fn the_drain_goes_on_after_close_returned() {
     c.test_hooks().linger_timeout = Some(linger);
     let (client, _server, listener, stall) = setup(c).await;
     stall.mute.store(true, Ordering::SeqCst);
-    tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
+    let _ = tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
         .await
         .expect("the carrier accepted the close");
     let mut closed = pin!(client.closed());
@@ -464,7 +465,7 @@ async fn shutdown_waits_for_connection_close_on_each_joined_carrier() {
         client.info().state,
         first.shut.load(Ordering::SeqCst),
         second.shut.load(Ordering::SeqCst),
-        client.observation().pipe_stats()
+        client.snapshot().pipes
     );
     result.unwrap().unwrap();
     other.await.unwrap();
@@ -505,13 +506,13 @@ async fn a_graceful_pipe_keeps_its_writer_until_the_carrier_accepts_shutdown() {
 }
 
 fn live_joins(s: &Session) -> usize {
-    s.observation()
-        .pipe_stats()
+    s.snapshot()
+        .pipes
         .iter()
         .filter(|p| p.pipe.get() != 0)
         .filter(|p| {
             matches!(
-                p.outbound,
+                p.send.as_ref().map(|s| s.state),
                 Some(OutboundState::Joining | OutboundState::Active | OutboundState::Suspect)
             )
         })
@@ -572,7 +573,7 @@ async fn reply_then_confirm() {
         .await
         .unwrap()
         .unwrap();
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -607,7 +608,7 @@ async fn add_pipe_times_out_and_leaves_no_pipe() {
     w.finish().unwrap();
     let (_w, mut r) = server.accept_bi().await.unwrap();
     assert_eq!(r.read_to_end(16).await.unwrap(), b"still");
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -624,7 +625,7 @@ async fn a_cancelled_add_pipe_aborts_the_pipe() {
         assert!(is_pending(joining.as_mut()).await);
     }
     assert_eq!(live_joins(&client), 0);
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     listener.close();
 }
 
@@ -713,7 +714,7 @@ async fn close_after_a_shutdown_is_bounded() {
     assert_eq!(client.info().state, zmux::SessionState::Closing);
     // The linger is an hour: a close that returns waited for neither it
     // nor the stalled carrier.
-    tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
+    let _ = tokio::time::timeout(GUARD, client.close(VarInt::ZERO, b""))
         .await
         .expect("close waited past its hand-off limit");
     // No pipe accepted the close. Shutdown finishes without a linger
@@ -753,7 +754,7 @@ async fn an_abort_ends_a_coded_close_s_flush_and_the_close_decides() {
     client.abort(VarInt::from_u32(7), b"other");
     // The close's hand-off limit is an hour and the carrier still takes
     // nothing: only the abort can have ended it.
-    tokio::time::timeout(GUARD, closing)
+    let _ = tokio::time::timeout(GUARD, closing)
         .await
         .expect("the abort ended the flush");
     assert!(!stall.shut.load(Ordering::SeqCst));
@@ -774,13 +775,13 @@ async fn an_abort_ends_a_coded_close_s_flush_and_the_close_decides() {
 async fn a_close_after_an_abort_returns_at_once_and_changes_nothing() {
     let (client, server, listener, _stall) = setup(config()).await;
     client.abort(VarInt::from_u32(7), b"gone");
-    tokio::time::timeout(Duration::ZERO, client.close(VarInt::from_u32(0x2a), b"bye"))
+    let _ = tokio::time::timeout(Duration::ZERO, client.close(VarInt::from_u32(0x2a), b"bye"))
         .await
         .expect("a close after an abort waits for nothing");
     let e = tokio::time::timeout(GUARD, server.closing()).await.unwrap();
     assert!(closed_with(&e, 7, b"gone"), "{e:?}");
     // A second close after the first changes neither code nor reason.
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     assert!(matches!(
         client.close_reason(),
         Some(SessionError::ApplicationClosed { code, .. }) if code == VarInt::from_u32(7)
@@ -804,7 +805,7 @@ async fn a_coded_close_gives_up_unsent_data_at_one_second() {
     w.write_all(&[7; 64 * 1024]).await.unwrap();
     // Returns while the carrier still takes nothing: the hand-off bound gave
     // the data up, nothing was delivered.
-    tokio::time::timeout(GUARD, client.close(VarInt::from_u32(0x2a), b"bye"))
+    let _ = tokio::time::timeout(GUARD, client.close(VarInt::from_u32(0x2a), b"bye"))
         .await
         .expect("the bound ended the close");
     assert!(!stall.shut.load(Ordering::SeqCst));
@@ -824,7 +825,7 @@ async fn data_before_a_peer_close_stays_readable_until_read() {
     let (mut w, _r) = client.open_bi(None).await.unwrap();
     w.write_all(&[3; 100_000]).await.unwrap();
     let (_sw, mut r) = server.accept_bi().await.unwrap();
-    client.close(VarInt::from_u32(0x2a), b"bye").await;
+    let _ = client.close(VarInt::from_u32(0x2a), b"bye").await;
     let e = tokio::time::timeout(GUARD, server.closing()).await.unwrap();
     assert!(closed_with(&e, 0x2a, b"bye"), "{e:?}");
     // The peer close arrived before the application starts reading.
@@ -860,7 +861,7 @@ async fn dropping_unread_data_after_a_peer_close_ends_the_session() {
         let (mut w, _r) = client.open_bi(None).await.unwrap();
         w.write_all(&[3; 10_000]).await.unwrap();
         let (mut sw, mut r) = server.accept_bi().await.unwrap();
-        client.close(VarInt::from_u32(0x2a), b"bye").await;
+        let _ = client.close(VarInt::from_u32(0x2a), b"bye").await;
         tokio::time::timeout(GUARD, server.closing()).await.unwrap();
         // The drain: a pending local write fails with the session's error.
         assert!(matches!(
@@ -934,7 +935,7 @@ async fn the_close_code_hook_hears_every_end() {
     .await;
     assert_eq!(*removed.lock().unwrap(), [0]);
     assert!(first.lock().unwrap().is_empty());
-    client.close(VarInt::from_u32(0x2a), b"bye").await;
+    let _ = client.close(VarInt::from_u32(0x2a), b"bye").await;
     tokio::time::timeout(GUARD, client.closed()).await.unwrap();
     tokio::time::timeout(GUARD, server.closed()).await.unwrap();
     assert_eq!(*first.lock().unwrap(), [0x2a]);
@@ -1026,7 +1027,7 @@ async fn the_close_code_hook_follows_the_carriers_release() {
         [true],
         "told before its carrier went"
     );
-    client.close(VarInt::from_u32(7), b"bye").await;
+    let _ = client.close(VarInt::from_u32(7), b"bye").await;
     tokio::time::timeout(GUARD, client.closed()).await.unwrap();
     tokio::time::timeout(GUARD, server.closed()).await.unwrap();
     assert_eq!(
@@ -1054,10 +1055,10 @@ async fn a_peer_close_during_a_flush_keeps_the_read_drain() {
     w.write_all(&[7; 128 * 1024]).await.unwrap();
     let mut closing = pin!(client.close(VarInt::from_u32(1), b"mine"));
     assert!(is_pending(closing.as_mut()).await);
-    server.close(VarInt::from_u32(0x2a), b"bye").await;
+    let _ = server.close(VarInt::from_u32(0x2a), b"bye").await;
     let e = tokio::time::timeout(GUARD, client.closing()).await.unwrap();
     assert!(closed_with(&e, 0x2a, b"bye"), "{e:?}");
-    tokio::time::timeout(GUARD, closing).await.unwrap();
+    let _ = tokio::time::timeout(GUARD, closing).await.unwrap();
     // Past the hand-off limit of the stalled close.
     tokio::time::advance(Duration::from_millis(1300)).await;
     let mut got = 0;
@@ -1170,10 +1171,13 @@ async fn aborted_stream_drain_cannot_become_a_success() {
     let mut waiter = pin!(client.shutdown(VarInt::ZERO, b""));
     assert!(is_pending(waiter.as_mut()).await);
     client.abort(VarInt::ZERO, b"");
-    assert!(matches!(waiter.await, Err(SessionError::DrainIncomplete)));
+    assert!(matches!(
+        waiter.await,
+        Err(SessionError::DrainIncomplete(_))
+    ));
     assert!(matches!(
         client.shutdown(VarInt::ZERO, b"").await,
-        Err(SessionError::DrainIncomplete)
+        Err(SessionError::DrainIncomplete(_))
     ));
     assert_eq!(client.stats().drain_outcome, zmux::DrainOutcome::Incomplete);
     listener.close();
@@ -1183,9 +1187,9 @@ async fn aborted_stream_drain_cannot_become_a_success() {
 async fn capacity_waiters_share_the_updated_policy_and_members() {
     let (client, _server, listener, _stall) = setup(config()).await;
     let membership = client.membership();
-    let before = membership.capacity();
-    let mut first = pin!(membership.capacity_changed(before.observed));
-    let mut second = pin!(client.membership().capacity_changed(before.observed));
+    let before = client.snapshot().capacity;
+    let mut first = pin!(membership.changed());
+    let mut second = pin!(client.membership().changed());
     assert!(is_pending(first.as_mut()).await);
     assert!(is_pending(second.as_mut()).await);
     let mut policy = membership.session_policy();
@@ -1194,7 +1198,8 @@ async fn capacity_waiters_share_the_updated_policy_and_members() {
     let revision = policy.revision;
     let limits = policy.limits;
     membership.set_session_policy(policy).unwrap();
-    for snapshot in [first.await, second.await] {
+    for () in [first.await, second.await] {
+        let snapshot = client.snapshot().capacity;
         assert_ne!(snapshot.observed, before.observed);
         assert_eq!(snapshot.policy_revision, revision);
         assert_eq!(snapshot.limits, limits);
@@ -1212,12 +1217,12 @@ async fn peer_close_before_a_stalled_final_write_cannot_confirm_output() {
         send.write_all(b"not handed off").await.unwrap();
         send.finish().unwrap();
         stall.write_blocked.notified().await;
-        server.close(VarInt::ZERO, b"").await;
+        let _ = server.close(VarInt::ZERO, b"").await;
         client.closed().await;
-        assert_eq!(
+        assert!(matches!(
             client.shutdown(VarInt::ZERO, b"").await,
-            Err(SessionError::DrainIncomplete)
-        );
+            Err(SessionError::DrainIncomplete(_))
+        ));
         assert!(matches!(
             client.stats().drain_outcome,
             zmux::DrainOutcome::Incomplete | zmux::DrainOutcome::Unknown
@@ -1239,10 +1244,10 @@ async fn shutdown_observes_peer_failure_through_termination() {
         let mut shutdown = pin!(server.shutdown(VarInt::ZERO, b""));
         assert!(is_pending(shutdown.as_mut()).await);
         let remote = client.close(VarInt::from_u32(42), b"failed");
-        local.await;
+        let _ = local.await;
         assert!(is_pending(shutdown.as_mut()).await);
         stall.set(false);
-        remote.await;
+        let _ = remote.await;
         let err = shutdown.await.unwrap_err();
         assert!(closed_by_peer(&err, 42), "{err:?}");
         assert_eq!(server.shutdown(VarInt::ZERO, b"").await, Err(err));
@@ -1271,7 +1276,7 @@ async fn listener_shutdown_checks_every_accepted_session() {
         let mut r2 = b.accept_uni().await.unwrap();
         let mut shutdown = pin!(listener.shutdown(VarInt::ZERO, b""));
         assert!(is_pending(shutdown.as_mut()).await);
-        first.close(VarInt::from_u32(43), b"").await;
+        let _ = first.close(VarInt::from_u32(43), b"").await;
         a.closed().await;
         assert!(is_pending(shutdown.as_mut()).await);
         w2.finish().unwrap();
@@ -1309,8 +1314,8 @@ async fn reply_without_confirmation_releases_the_attachment() {
             ));
         }
         assert_eq!(live_joins(&client), 0);
-        assert_eq!(client.membership().capacity().reserved_attachments, 0);
-        client.close(VarInt::ZERO, b"").await;
+        assert_eq!(client.snapshot().capacity.reserved_attachments, 0);
+        let _ = client.close(VarInt::ZERO, b"").await;
         listener.close();
     }
 }
@@ -1323,7 +1328,7 @@ async fn pending_accept_drains_the_queue_before_reporting_close() {
     let mut send = client.open_uni(None).await.unwrap();
     send.write_all(b"tail").await.unwrap();
     send.finish().unwrap();
-    client.close(VarInt::from_u32(42), b"bye").await;
+    let _ = client.close(VarInt::from_u32(42), b"bye").await;
     let peer = tokio::time::timeout(GUARD, server.closing()).await.unwrap();
     assert!(closed_by_peer(&peer, 42));
     let mut recv = pending.await.unwrap();

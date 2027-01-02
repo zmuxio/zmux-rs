@@ -184,7 +184,7 @@ impl<'a> Harness<'a> {
         });
         config.clock_domain = zmux::ClockDomain::with_source(clock.clone());
         if let Some(Profile::ShortDropResilient) = profile {
-            config = config.with_short_drop_resilience();
+            config = config.with_short_drop_resilience(zmux::control::ShortDropPolicy::default());
             if let Some(backoff) = backoff {
                 assert_eq!(config.backoff.min, Duration::from_millis(backoff.min_ms));
                 assert_eq!(config.backoff.max, Duration::from_millis(backoff.max_ms));

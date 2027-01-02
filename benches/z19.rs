@@ -139,8 +139,8 @@ fn main() {
             tight += u32::from(H7_BUDGET - used < 65536);
         }
         let st = net.a.stats();
-        unsent = unsent.max(st.send_buffered);
-        retained = retained.max(st.retained);
+        unsent = unsent.max(st.send.bytes_unsent);
+        retained = retained.max(st.send.bytes_retained);
         if net.cost.read_bytes > 0 {
             first_read.get_or_insert(steps);
         }

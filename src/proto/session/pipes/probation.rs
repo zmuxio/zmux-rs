@@ -9,6 +9,8 @@ pub(super) struct Probation {
     started: Option<Instant>,
     /// Its backoff exponent `k_p`.
     k: u32,
+    /// Frozen for this return, even if another pipe fails.
+    uptime: Option<Duration>,
     /// The probation history of a pipe of fate group 0 (others keep it
     /// per fate group).
     history: History,
@@ -26,8 +28,8 @@ impl Probation {
     }
 
     /// When the current probation started, and its exponent.
-    pub(super) fn current(&self) -> Option<(Instant, u32)> {
-        self.started.map(|s| (s, self.k))
+    pub(super) fn current(&self) -> Option<(Instant, u32, Option<Duration>)> {
+        self.started.map(|s| (s, self.k, self.uptime))
     }
 
     /// The pipe's own history (fate group 0).
@@ -39,13 +41,13 @@ impl Probation {
         &mut self.history
     }
 
-    /// A probation with exponent `k` starts now, when `enabled`; the ACTIVE
-    /// period that begins counts for the uptime cap when `counted`.
-    pub(super) fn start(&mut self, k: u32, enabled: bool, counted: bool, now: Instant) {
-        self.k = k;
+    /// Snapshot the path history at activation.
+    pub(super) fn start(&mut self, history: History, enabled: bool, now: Instant) {
+        self.k = history.k;
+        self.uptime = history.u_max();
         self.started = enabled.then_some(now);
         self.ping = None;
-        self.up_since = counted.then_some(now);
+        self.up_since = history.trouble.then_some(now);
     }
 
     /// The probation was disabled: one in progress ends now; whether one
@@ -105,10 +107,8 @@ pub(crate) struct History {
     /// The path has history: a pipe of it has been suspect or has failed
     /// (the 1 s floor of the base applies).
     trouble: bool,
-    /// `U_max`: the longest ACTIVE period that began once the path had
-    /// history and ended in a suspicion or failure; it caps probation at
-    /// max(base, 2 x `U_max`), and is forgotten with k.
-    u_max: Option<Duration>,
+    /// Last two qualifying ACTIVE periods, newest first.
+    uptime: [Option<Duration>; 2],
 }
 
 impl History {
@@ -125,7 +125,7 @@ impl History {
 
     /// `U_max`, while it is remembered.
     pub(crate) fn u_max(&self) -> Option<Duration> {
-        self.u_max
+        self.uptime[0].max(self.uptime[1])
     }
 
     /// When the last probation ended.
@@ -157,37 +157,31 @@ impl History {
         up_since: Option<Instant>,
         at: Instant,
     ) {
-        if let Some(from) = up_since {
-            let up = at.saturating_duration_since(from);
-            self.u_max = Some(self.u_max.map_or(up, |u| u.max(up)));
+        self.decay(!in_probation, at);
+        if self.trouble
+            && let Some(from) = up_since
+        {
+            self.uptime = [Some(at.saturating_duration_since(from)), self.uptime[0]];
         }
         self.trouble = true;
-        if in_probation || self.recent(at) {
-            self.pending = true;
-        }
+        self.pending |= in_probation || self.recent(at);
+        self.ended = None;
     }
 
-    /// The exponent of a probation that starts now: k, raised when a
-    /// suspicion or failure is pending.
-    pub(crate) fn next_k(&mut self) -> u32 {
+    /// Consume pending trouble once and stop the healthy clock.
+    pub(crate) fn begin(&mut self, now: Instant) -> Self {
+        self.decay(true, now);
+        self.ended = None;
         if std::mem::take(&mut self.pending) {
             self.k = (self.k + 1).min(Self::MAX_K);
         }
-        self.k
+        *self
     }
 
-    /// k returns to 0, and `U_max` is forgotten, once 10 bases passed since
-    /// the last probation ended without a new suspicion (`quiet`: none
-    /// pending, none running).
+    /// A full healthy interval forgets the floor as well as the backoff.
     pub(crate) fn decay(&mut self, quiet: bool, now: Instant) {
-        if quiet
-            && !self.pending
-            && (self.k > 0 || self.u_max.is_some())
-            && self.ended.is_some()
-            && !self.recent(now)
-        {
-            self.k = 0;
-            self.u_max = None;
+        if quiet && !self.pending && self.ended.is_some() && !self.recent(now) {
+            *self = Self::default();
         }
     }
 

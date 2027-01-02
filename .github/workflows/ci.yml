@@ -207,17 +207,18 @@ jobs:
       - name: Check every crate and target
         run: cargo check --locked --workspace --all-features --all-targets --target ${{ matrix.target }}
 
+  # aes (of aes-gcm) and uuid (of libcrux's hax-lib) need 1.89.
   msrv:
-    name: Minimum Rust version (1.95)
+    name: Minimum Rust version (1.89)
     runs-on: ubuntu-latest
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - name: Install Rust 1.95
+      - name: Install Rust 1.89
         shell: bash
         run: |
-          rustup toolchain install 1.95 --profile minimal
-          rustup default 1.95
+          rustup toolchain install 1.89 --profile minimal
+          rustup default 1.89
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |

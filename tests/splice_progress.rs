@@ -537,8 +537,8 @@ fn a_reinjected_copy_counts_once() {
         aw.write_all(&PREFIX).await.unwrap();
         assert_eq!(read_exact(&mut br, PREFIX.len()).await, PREFIX);
         let before_cut = rb.stats();
-        assert!(before_cut.retained >= PREFIX.len() as u64);
-        assert_eq!(before_cut.bytes_reinjected, 0);
+        assert!(before_cut.send.bytes_retained >= PREFIX.len() as u64);
+        assert_eq!(rb.diagnostics().bytes_reinjected, 0);
         cut.fail();
         assert!(
             watchdog(10, "primary failed", primary.closed())
@@ -550,9 +550,9 @@ fn a_reinjected_copy_counts_once() {
         // return path stalled until B has observed the replay.
         aw.write_all(&[5]).await.unwrap();
         assert_eq!(read_exact(&mut br, 1).await, [5]);
-        assert_eq!(b.stats().bytes_duplicate_received, PREFIX.len() as u64);
+        assert_eq!(b.diagnostics().bytes_duplicate, PREFIX.len() as u64);
         assert!(
-            rb.stats().bytes_reinjected >= PREFIX.len() as u64,
+            rb.diagnostics().bytes_reinjected >= PREFIX.len() as u64,
             "the outbound session reinjected the prefix"
         );
         backup_acks.stall(false);

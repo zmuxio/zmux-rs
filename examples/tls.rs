@@ -39,7 +39,7 @@ async fn run(mut output: impl Write) -> Result<(), Box<dyn Error>> {
         return Err("unexpected reply".into());
     }
 
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     writeln!(output, "{}", String::from_utf8(received)?)?;
     Ok(())
 }

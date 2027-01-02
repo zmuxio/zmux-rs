@@ -2,18 +2,29 @@
 //! history have independent bounds and never change reliable pipe positions.
 
 use std::collections::{BTreeMap, VecDeque};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use crate::proto::frame::{DatagramAck, DatagramChannelKind, Frame};
+use crate::proto::frame::{DatagramAck, DatagramChannelKind, Frame, MAX_DATAGRAM_ACK_SIZE};
+use crate::proto::memory::{Ledger, Reservation};
 use crate::proto::varint;
+use crate::util::Reclaim;
 
 use super::output::Records;
-use super::{PipeError, PipeId, SessionCore};
+use super::reading::{Reading, after};
+use super::{DatagramFeedback, PipeError, PipeId, SessionCore};
 
 const TUPLE_INTERVAL: Duration = Duration::from_millis(25);
 const RATE_WINDOW: Duration = Duration::from_secs(1);
-const ARRIVAL_HISTORY_TTL: Duration = Duration::from_secs(60);
 const OBSERVATION_WINDOW: Duration = Duration::from_secs(10);
+/// Decided dispatches stay this many at a time, so that a quiet path still
+/// has evidence to show.
+const HISTORY: usize = 1024;
+/// The bytes of ranges after which a report ends, with room for its header
+/// and one more range. A report with more of them may omit older arrivals.
+const REPORT_ROOM: usize = MAX_DATAGRAM_ACK_SIZE - 64;
+/// The most ranges one report can carry.
+const REPORT_RANGES: usize = REPORT_ROOM / 2 + 2;
 const ADAPTIVE_LATCH: Duration = Duration::from_millis(100);
 type Path = (u64, DatagramChannelKind);
 
@@ -67,64 +78,42 @@ impl std::fmt::Display for DatagramLossSourceExpired {
 
 impl std::error::Error for DatagramLossSourceExpired {}
 
-/// Source of the timing sample for an outgoing datagram path.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub enum DatagramEvidenceSource {
-    /// A peer `DATAGRAM_ACK` matched to this path and carrier mode.
-    DatagramAck,
-}
-
-/// Bounded evidence for one outgoing pipe and carrier mode. Awaiting and
-/// expired reports do not establish packet loss.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DatagramFeedback {
-    /// Locally accepted dispatches still in the history.
-    pub tracking: u64,
-    /// Recent dispatches with no matched arrival report.
-    pub awaiting: u64,
-    /// Recent dispatches with a matched arrival report.
-    pub arrived: u64,
-    /// Dispatches still in the history whose report window has ended.
-    pub expired: u64,
-    /// Time to the report, minus its reported dwell at the peer. The
-    /// forward and reverse paths may be different.
-    pub report_rtt: Option<Duration>,
-    /// Variation in report timing.
-    pub report_variation: Option<Duration>,
-    /// Instant of the most recent sample.
-    pub sampled_at: Option<Instant>,
-    /// Age of that sample at observation.
-    pub sample_age: Option<Duration>,
-    /// Number of samples collected.
-    pub samples: u64,
-    /// Provider of the latest evidence.
-    pub sample_source: Option<DatagramEvidenceSource>,
-}
-
-/// Reportable arrivals on one inbound pipe and carrier mode before
-/// deduplication or application admission.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[non_exhaustive]
-pub struct DatagramArrivals {
-    /// Number of frames, including reportable duplicates and stale sequences.
-    pub frames: u64,
-    /// Payload bytes in those frames.
-    pub bytes: u64,
-    /// Time of the most recent arrival.
-    pub last_at: Instant,
-}
-
 #[derive(Clone, Copy, Debug)]
 struct Report {
     at: Instant,
     delay: Option<Duration>,
 }
 
+/// A report that overtook the carrier's outcome.
+#[derive(Clone, Copy, Debug)]
+struct Early {
+    /// Microseconds from the dispatch to the report.
+    after: u32,
+    /// The reported delay in microseconds.
+    delay: Option<u32>,
+}
+
+impl Early {
+    fn new(dispatched: Instant, report: Report) -> Self {
+        // A longer wait or delay than the observation window tells nothing.
+        let micros = |d: Duration| u32::try_from(d.as_micros()).unwrap_or(u32::MAX);
+        Self {
+            after: micros(report.at.saturating_duration_since(dispatched)),
+            delay: report.delay.map(micros),
+        }
+    }
+
+    fn report(self, dispatched: Instant) -> Report {
+        Report {
+            at: dispatched + Duration::from_micros(self.after.into()),
+            delay: self.delay.map(|d| Duration::from_micros(d.into())),
+        }
+    }
+}
+
 #[derive(Debug)]
 enum DispatchState {
-    Pending(Option<Report>),
+    Pending(Option<Early>),
     Refused,
     Awaiting,
     Arrived,
@@ -134,7 +123,66 @@ enum DispatchState {
 struct Dispatch {
     sequence: u64,
     at: Instant,
+    /// The low bits of the path's generation.
+    generation: u32,
     state: DispatchState,
+}
+
+/// A queue of evidence that the memory budget funds as it grows.
+#[derive(Debug)]
+struct History<T> {
+    items: VecDeque<T>,
+    space: Option<Reservation>,
+}
+
+impl<T> Default for History<T> {
+    fn default() -> Self {
+        Self {
+            items: VecDeque::new(),
+            space: None,
+        }
+    }
+}
+
+impl<T> History<T> {
+    /// Makes room for one more entry unless the budget refuses it.
+    fn room(&mut self, budget: Option<&Arc<Ledger>>) -> bool {
+        let Self { items, space } = self;
+        items.len() < items.capacity()
+            || budget.is_none_or(|budget| {
+                budget.grow_observations::<T>(space, items.capacity(), |n| items.reserve_exact(n))
+            })
+    }
+
+    /// Returns the space that the remaining entries no longer need.
+    fn settle(&mut self) {
+        if self.items.is_empty() {
+            *self = Self::default();
+            return;
+        }
+        self.items.reclaim();
+        if let Some(space) = &mut self.space {
+            let bytes = (self.items.capacity() * size_of::<T>()) as u64;
+            if bytes < space.bytes() {
+                space.resize(bytes);
+            }
+        }
+    }
+}
+
+/// Dispatches that left the history, in about half an observation window.
+#[derive(Clone, Copy, Debug)]
+struct Retired {
+    since: Instant,
+    arrived: u64,
+    unconfirmed: u64,
+}
+
+/// How long a path may take to report on a dispatch.
+#[derive(Clone, Copy)]
+struct ReportTime {
+    rtt: Duration,
+    spacing: Duration,
 }
 
 #[derive(Debug)]
@@ -159,8 +207,16 @@ impl Timing {
         if self.evidence(at).is_none() {
             self.since = at;
         }
-        self.variation += ((self.rtt - sample).abs() - self.variation) / 4;
-        self.rtt += (sample - self.rtt) / 8;
+        let gap = at.duration_since(self.at()).max(TUPLE_INTERVAL);
+        let adjust = |delta: i64, window: Duration| {
+            let span = i64::try_from(gap.min(window).as_micros()).unwrap();
+            delta * span / i64::try_from(window.as_micros()).unwrap()
+        };
+        self.variation += adjust(
+            (self.rtt - sample).abs() - self.variation,
+            4 * TUPLE_INTERVAL,
+        );
+        self.rtt += adjust(sample - self.rtt, 8 * TUPLE_INTERVAL);
         self.recent.rotate_left(1);
         self.recent[2] = Some(at);
         self.samples = self.samples.saturating_add(1);
@@ -224,9 +280,17 @@ fn latch(
     above_entry.then_some(now)
 }
 
+/// The dispatches of one path and channel in sequence order. The history
+/// covers everything a report can still confirm. Older ones remain as counts.
 #[derive(Debug, Default)]
 struct Dispatches {
-    recent: VecDeque<Dispatch>,
+    recent: History<Dispatch>,
+    /// The older and the newer counts.
+    retired: [Option<Retired>; 2],
+    /// Since when nothing was lost from the evidence.
+    gap: Option<Instant>,
+    /// One past the highest sequence reported on.
+    covered: u64,
     timing: Option<Timing>,
     source: Source,
     loss: Option<Loss>,
@@ -234,32 +298,119 @@ struct Dispatches {
 }
 
 impl Dispatches {
-    fn push(&mut self, dispatch: Dispatch, limit: usize) {
-        let mut index = self.recent.len();
-        if self
-            .recent
+    fn forget(&mut self) {
+        self.recent = History::default();
+        self.retired = [None; 2];
+        self.gap = None;
+    }
+
+    /// Adds a dispatch in sequence order. A copy can follow a newer original.
+    fn push(
+        &mut self,
+        dispatch: Dispatch,
+        now: Instant,
+        path: ReportTime,
+        budget: Option<&Arc<Ledger>>,
+    ) {
+        if self.recent.items.len() > HISTORY {
+            self.retire(now, path, HISTORY);
+        }
+        let recent = &self.recent.items;
+        let mut index = recent.len();
+        if recent
             .back()
             .is_some_and(|last| last.sequence >= dispatch.sequence)
         {
-            index = match self
-                .recent
-                .binary_search_by_key(&dispatch.sequence, |d| d.sequence)
-            {
+            index = match recent.binary_search_by_key(&dispatch.sequence, |d| d.sequence) {
                 Ok(_) => return,
                 Err(index) => index,
             };
         }
-        if self.recent.len() == limit {
-            if index == 0 {
+        if !self.recent.room(budget) {
+            // The oldest entries make room. What they held can no longer be
+            // told from a loss.
+            self.gap = Some(now);
+            let drop = self.recent.items.len().div_ceil(4);
+            if drop == 0 {
                 return;
             }
-            self.recent.pop_front();
-            index -= 1;
+            self.recent.items.drain(..drop);
+            index = index.saturating_sub(drop);
         }
-        self.recent.insert(index, dispatch);
+        self.recent.items.insert(index, dispatch);
     }
 
-    fn observe(dispatch: &mut Dispatch, timing: &mut Option<Timing>, report: Report) {
+    /// Moves the oldest entries to the counts once a report cannot change
+    /// them: they are settled, or older than a report takes. The newest
+    /// `keep` stay.
+    fn retire(&mut self, now: Instant, path: ReportTime, keep: usize) {
+        let mut cutoff = None;
+        let mut gone = 0;
+        let excess = self.recent.items.len().saturating_sub(keep);
+        for dispatch in self.recent.items.iter().take(excess) {
+            let arrived = match dispatch.state {
+                DispatchState::Pending(_) => break,
+                DispatchState::Refused => {
+                    gone += 1;
+                    continue;
+                }
+                DispatchState::Arrived => true,
+                DispatchState::Awaiting => false,
+            };
+            let wait = || Self::confirmation(self.timing.as_ref(), now, path);
+            if !arrived && dispatch.at + *cutoff.get_or_insert_with(wait) > now {
+                break;
+            }
+            gone += 1;
+            let [older, newer] = &mut self.retired;
+            if newer.is_none_or(|n| dispatch.at >= n.since + OBSERVATION_WINDOW / 2) {
+                *older = newer.replace(Retired {
+                    since: dispatch.at,
+                    arrived: 0,
+                    unconfirmed: 0,
+                });
+            }
+            let counts = newer.as_mut().expect("counts since this dispatch");
+            if arrived {
+                counts.arrived += 1;
+            } else {
+                counts.unconfirmed += 1;
+            }
+        }
+        if gone != 0 {
+            self.recent.items.drain(..gone);
+            self.recent.settle();
+        }
+    }
+
+    /// Gives up what reports can no longer change. Returns when the rest is
+    /// decided.
+    fn trim(&mut self, now: Instant, path: ReportTime) -> Option<Instant> {
+        self.retire(now, path, 0);
+        let wait = Self::confirmation(self.timing.as_ref(), now, path);
+        // Past that time the carrier's own outcome is missing.
+        let at = self.recent.items.back()?.at + wait;
+        Some(if at > now { at } else { now + wait })
+    }
+
+    /// One round trip, the wait for a turn under the limit of reports per
+    /// second, and the spacing.
+    fn confirmation(timing: Option<&Timing>, now: Instant, path: ReportTime) -> Duration {
+        let measured = timing
+            .filter(|t| fresh(t.at(), now))
+            .map_or(Duration::ZERO, |t| {
+                Duration::from_micros((t.rtt + 4 * t.variation).cast_unsigned())
+            });
+        (path.rtt.max(measured) + RATE_WINDOW + path.spacing).min(OBSERVATION_WINDOW)
+    }
+
+    fn observe(
+        dispatch: &mut Dispatch,
+        timing: &mut Option<Timing>,
+        report: Report,
+        generation: u32,
+        now: Instant,
+    ) {
         // An acknowledgement stamped before the dispatch still counts as arrival, but times nothing.
         let elapsed = report.at.checked_duration_since(dispatch.at);
         if elapsed.is_some_and(|elapsed| elapsed >= OBSERVATION_WINDOW) {
@@ -267,11 +418,14 @@ impl Dispatches {
         }
         match &mut dispatch.state {
             DispatchState::Pending(early) => {
-                early.get_or_insert(report);
+                early.get_or_insert(Early::new(dispatch.at, report));
                 return;
             }
             DispatchState::Awaiting => dispatch.state = DispatchState::Arrived,
             DispatchState::Refused | DispatchState::Arrived => return,
+        }
+        if dispatch.generation != generation || !fresh(report.at, now) {
+            return;
         }
         let Some(sample) = elapsed
             .zip(report.delay)
@@ -299,36 +453,81 @@ impl Dispatches {
     }
 }
 
+/// Consecutive arrived sequences. The time is the arrival of the highest.
+#[derive(Debug)]
+struct Run {
+    low: u64,
+    high: u64,
+    at: Instant,
+}
+
+/// What a report can carry: runs in sequence order, at most twice the number
+/// that fits, each for one observation window.
 #[derive(Debug, Default)]
 struct Arrivals {
-    sequences: BTreeMap<u64, Instant>,
+    runs: History<Run>,
     dirty: bool,
-    observed: Option<DatagramArrivals>,
+    /// The pipe ended: no more arrive.
+    ended: bool,
 }
 
 impl Arrivals {
-    fn observe(&mut self, now: Instant, bytes: usize) {
-        let counts = self.observed.get_or_insert(DatagramArrivals {
-            frames: 0,
-            bytes: 0,
-            last_at: now,
-        });
-        counts.frames += 1;
-        counts.bytes += bytes as u64;
-        counts.last_at = now;
-        self.dirty = true;
-    }
-
-    fn empty(&self) -> bool {
-        self.observed.is_none() && self.sequences.is_empty()
+    fn record(&mut self, sequence: u64, now: Instant, budget: Option<&Arc<Ledger>>) {
+        let runs = &mut self.runs.items;
+        // The first run that ends at or above the sequence.
+        let i = if runs.back().is_none_or(|run| run.high < sequence) {
+            runs.len()
+        } else {
+            runs.partition_point(|run| run.high < sequence)
+        };
+        let above = match runs.get_mut(i) {
+            Some(run) if run.low <= sequence => {
+                if run.high == sequence {
+                    run.at = now;
+                }
+                return;
+            }
+            run => run.is_some_and(|run| run.low == sequence + 1),
+        };
+        let below = i
+            .checked_sub(1)
+            .filter(|&below| runs[below].high + 1 == sequence);
+        match (below, above) {
+            (Some(below), true) => {
+                runs[i].low = runs[below].low;
+                runs.remove(below);
+            }
+            (Some(below), false) => {
+                runs[below].high = sequence;
+                runs[below].at = now;
+            }
+            (None, true) => runs[i].low = sequence,
+            (None, false) => {
+                // The next report would not reach the oldest runs.
+                let drop = if runs.len() >= 2 * REPORT_RANGES {
+                    REPORT_RANGES
+                } else if self.runs.room(budget) {
+                    0
+                } else if self.runs.items.is_empty() {
+                    return;
+                } else {
+                    self.runs.items.len().div_ceil(2)
+                };
+                self.runs.items.drain(..drop);
+                let run = Run {
+                    low: sequence,
+                    high: sequence,
+                    at: now,
+                };
+                self.runs.items.insert(i.saturating_sub(drop), run);
+            }
+        }
     }
 }
 
 #[derive(Debug, Default)]
 pub(super) struct Feedback {
     arrivals: BTreeMap<Path, Arrivals>,
-    arrival_count: usize,
-    arrivals_expire_at: Option<Instant>,
     sent_at: VecDeque<Instant>,
     tuple_sent: BTreeMap<Path, Instant>,
     dispatched: BTreeMap<Path, Dispatches>,
@@ -341,12 +540,9 @@ impl Feedback {
             .retain(|&a, (b, _)| a != path && *b != path);
     }
 
-    /// Starts a new evidence sequence on `path`: its dispatch history, loss
-    /// and timing evidence and the pairings that depend on them end.
-    fn restart(&mut self, path: Path, source: Source) {
+    fn reset_evidence(&mut self, path: Path, source: Source) {
         let dispatches = self.dispatched.entry(path).or_default();
         dispatches.revision += 1;
-        dispatches.recent.clear();
         dispatches.timing = None;
         dispatches.loss = None;
         dispatches.source = source;
@@ -356,8 +552,13 @@ impl Feedback {
     /// The engine replaced the identity of `path`: its registered source
     /// generation expires.
     fn reset_outbound(&mut self, path: Path) {
+        self.dispatched.entry(path).or_default().forget();
+        self.expire_source(path);
+    }
+
+    fn expire_source(&mut self, path: Path) {
         let generation = self.source(path).generation;
-        self.restart(
+        self.reset_evidence(
             path,
             Source {
                 generation,
@@ -377,7 +578,8 @@ impl Feedback {
         if generation <= self.source(path).generation {
             return false;
         }
-        self.restart(
+        self.dispatched.entry(path).or_default().forget();
+        self.reset_evidence(
             path,
             Source {
                 generation,
@@ -501,24 +703,6 @@ impl Feedback {
     }
 
     fn prune(&mut self, now: Instant) {
-        if self.arrivals_expire_at.is_some_and(|at| now >= at) {
-            self.arrival_count = 0;
-            self.arrivals_expire_at = None;
-            self.arrivals.retain(|_, arrivals| {
-                arrivals.sequences.retain(|_, at| {
-                    let expiry = *at + ARRIVAL_HISTORY_TTL;
-                    if now >= expiry {
-                        return false;
-                    }
-                    self.arrivals_expire_at =
-                        Some(self.arrivals_expire_at.map_or(expiry, |at| at.min(expiry)));
-                    self.arrival_count += 1;
-                    true
-                });
-                arrivals.dirty &= !arrivals.sequences.is_empty();
-                !arrivals.empty()
-            });
-        }
         while self
             .sent_at
             .front()
@@ -539,88 +723,91 @@ impl SessionCore {
         pipe: u64,
         channel: DatagramChannelKind,
         sequence: u64,
-        bytes: usize,
     ) {
         let now = self.now;
-        let width = self.config.datagram.dedup_window;
-        let history = self.datagram_feedback_mut();
-        let path = (pipe, channel);
-        if let Some(arrivals) = history.arrivals.get_mut(&path)
-            && arrivals.sequences.contains_key(&sequence)
-        {
-            arrivals.observe(now, bytes);
-            return;
-        }
-        if history.arrival_count >= width {
-            let victim = if history
-                .arrivals
-                .get(&path)
-                .is_some_and(|a| !a.sequences.is_empty())
-            {
-                path
-            } else {
-                *history
-                    .arrivals
-                    .iter()
-                    .find(|(_, a)| !a.sequences.is_empty())
-                    .expect("bounded arrival history")
-                    .0
-            };
-            let arrivals = history.arrivals.get_mut(&victim).expect("victim tuple");
-            arrivals.sequences.pop_first();
-            arrivals.dirty &= !arrivals.sequences.is_empty();
-            if arrivals.empty() && victim != path {
-                history.arrivals.remove(&victim);
-            }
-            history.arrival_count -= 1;
-        }
-        let arrivals = history.arrivals.entry(path).or_default();
-        arrivals.sequences.insert(sequence, now);
-        history
-            .arrivals_expire_at
-            .get_or_insert(now + ARRIVAL_HISTORY_TTL);
-        history.arrival_count += 1;
-        arrivals.observe(now, bytes);
-    }
-
-    /// Reportable arrivals on this live inbound path and carrier mode.
-    pub fn datagram_arrivals(
-        &self,
-        pipe: PipeId,
-        channel: DatagramChannelKind,
-    ) -> Option<DatagramArrivals> {
-        self.dgram()
+        let d = self.dgram_mut();
+        let arrivals = d
             .feedback
-            .as_ref()?
+            .get_or_insert_with(Box::default)
             .arrivals
-            .get(&(pipe.0, channel))?
-            .observed
+            .entry((pipe, channel))
+            .or_default();
+        arrivals.record(sequence, now, d.send.ledger.as_ref());
+        arrivals.dirty = true;
+        arrivals.ended = false;
     }
 
     pub(super) fn note_datagram_dispatch(&mut self, path: Path, sequence: u64) {
-        let width = self.config.datagram.dedup_window;
         let now = self.now;
-        let h = self
-            .datagram_feedback_mut()
-            .dispatched
-            .entry(path)
-            .or_default();
+        let time = self.datagram_report_time(path.0);
+        let pressure = self.streams.memory_pressure();
         let state = if path.1 == DatagramChannelKind::Native {
             DispatchState::Pending(None)
         } else {
             DispatchState::Awaiting
         };
-        h.push(
-            Dispatch {
-                sequence,
-                at: now,
-                state,
-            },
-            width,
-        );
+        let dispatch = Dispatch {
+            sequence,
+            at: now,
+            generation: self.path_generation(path.0),
+            state,
+        };
+        let d = self.dgram_mut();
+        let history = d.feedback.get_or_insert_with(Box::default);
+        let dispatches = history.dispatched.entry(path).or_default();
+        dispatches.push(dispatch, now, time, d.send.ledger.as_ref());
+        if pressure && d.trim_at.is_none() {
+            d.trim_at = Some(now + Dispatches::confirmation(dispatches.timing.as_ref(), now, time));
+        }
+    }
+
+    /// The low bits of the path's generation, which a dispatch remembers.
+    fn path_generation(&self, pipe: u64) -> u32 {
+        self.att(pipe).map_or(0, |a| {
+            let low = a.path_generation() & u64::from(u32::MAX);
+            u32::try_from(low).expect("32 bits")
+        })
+    }
+
+    fn datagram_report_time(&self, pipe: u64) -> ReportTime {
+        ReportTime {
+            rtt: self
+                .rtt_of(self.out_ref(pipe))
+                .unwrap_or_else(|| self.rtt_or_default()),
+            spacing: self.datagram_ack_interval(pipe),
+        }
+    }
+
+    /// Under memory pressure, gives up the evidence that reports can no longer
+    /// change and the window width that recent arrivals no longer justify.
+    /// What is undecided stays until its time has passed, so nothing turns
+    /// into a gap: while the pressure lasts, a timer comes back for it.
+    pub(super) fn trim_datagram_state(&mut self) {
+        let now = self.now;
+        let pressure = self.streams.memory_pressure();
+        let Some(d) = self.dgram.as_deref_mut() else {
+            return;
+        };
+        d.trim_at = None;
+        if !pressure {
+            return;
+        }
+        let mut next = d
+            .window
+            .as_mut()
+            .and_then(|window| window.trim(now, d.send.ledger.as_ref()));
+        if let Some(mut history) = d.feedback.take() {
+            for (&(pipe, _), dispatches) in &mut history.dispatched {
+                let decided = dispatches.trim(now, self.datagram_report_time(pipe));
+                next = next.into_iter().chain(decided).min();
+            }
+            self.dgram_mut().feedback = Some(history);
+        }
+        self.dgram_mut().trim_at = next;
     }
 
     pub(super) fn settle_native_dispatch(&mut self, pipe: PipeId, sequence: u64, accepted: bool) {
+        let generation = self.path_generation(pipe.0);
         let Some(h) = self
             .dgram
             .as_deref_mut()
@@ -629,8 +816,9 @@ impl SessionCore {
         else {
             return;
         };
-        if let Ok(index) = h.recent.binary_search_by_key(&sequence, |d| d.sequence)
-            && let Some(dispatch) = h.recent.get_mut(index)
+        let recent = &mut h.recent.items;
+        if let Ok(index) = recent.binary_search_by_key(&sequence, |d| d.sequence)
+            && let Some(dispatch) = recent.get_mut(index)
             && let DispatchState::Pending(early) = dispatch.state
         {
             dispatch.state = if accepted {
@@ -638,13 +826,15 @@ impl SessionCore {
             } else {
                 DispatchState::Refused
             };
-            if let Some(report) = early {
-                Dispatches::observe(dispatch, &mut h.timing, report);
+            if let Some(early) = early {
+                let report = early.report(dispatch.at);
+                Dispatches::observe(dispatch, &mut h.timing, report, generation, self.now);
             }
         }
     }
 
     pub(super) fn on_datagram_ack(&mut self, ack: DatagramAck<'_>) {
+        let generation = self.path_generation(ack.pipe);
         let now = self.now;
         let Some(h) = self
             .dgram
@@ -658,8 +848,9 @@ impl SessionCore {
         // tracked dispatch rather than one per sequence value.
         let mut ranges = ack.ranges().peekable();
         let largest = ranges.peek().expect("first ACK range").1;
-        let end = h.recent.partition_point(|d| d.sequence <= largest);
-        for dispatch in h.recent.range_mut(..end).rev() {
+        let recent = &mut h.recent.items;
+        let end = recent.partition_point(|d| d.sequence <= largest);
+        for dispatch in recent.range_mut(..end).rev() {
             while ranges
                 .next_if(|&(start, _)| start > dispatch.sequence)
                 .is_some()
@@ -670,25 +861,35 @@ impl SessionCore {
             if dispatch.sequence <= end {
                 let delay =
                     (dispatch.sequence == largest).then(|| Duration::from_micros(ack.delay_micros));
-                Dispatches::observe(dispatch, &mut h.timing, Report { at: now, delay });
+                Dispatches::observe(
+                    dispatch,
+                    &mut h.timing,
+                    Report { at: now, delay },
+                    generation,
+                    now,
+                );
             }
         }
+        // A full report may omit older arrivals. Only the dispatches above
+        // every earlier report then remain without any.
+        if ack.pairs_len() > REPORT_ROOM
+            && let Some((floor, _)) = ack.ranges().last()
+            && let missed = recent.partition_point(|d| d.sequence < h.covered)
+            && recent.get(missed).is_some_and(|d| d.sequence < floor)
+        {
+            h.gap = Some(now);
+        }
+        h.covered = h.covered.max(largest + 1);
     }
 
-    /// Bounded arrival evidence for this outgoing pipe and carrier mode.
-    pub fn datagram_feedback(
-        &self,
-        pipe: PipeId,
-        channel: DatagramChannelKind,
-    ) -> Option<DatagramFeedback> {
-        self.datagram_feedback_at(pipe, channel, self.now)
-    }
-
-    pub(crate) fn datagram_feedback_at(
+    /// What the peer reported about the datagrams sent on `pipe` over
+    /// `channel`. Their times hold for `life`.
+    pub(super) fn datagram_feedback_at(
         &self,
         pipe: PipeId,
         channel: DatagramChannelKind,
         now: Instant,
+        life: Duration,
     ) -> Option<DatagramFeedback> {
         let now = now.max(self.now);
         let h = self
@@ -697,8 +898,17 @@ impl SessionCore {
             .as_ref()?
             .dispatched
             .get(&(pipe.0, channel))?;
-        let mut quality = DatagramFeedback::default();
-        for dispatch in &h.recent {
+        let recent = |at: Instant| now.saturating_duration_since(at) < OBSERVATION_WINDOW;
+        let mut quality = DatagramFeedback {
+            incomplete: h.gap.is_some_and(recent),
+            ..DatagramFeedback::default()
+        };
+        for counts in h.retired.iter().flatten().filter(|r| recent(r.since)) {
+            quality.tracking += counts.arrived + counts.unconfirmed;
+            quality.arrived += counts.arrived;
+            quality.awaiting += counts.unconfirmed;
+        }
+        for dispatch in &h.recent.items {
             if matches!(
                 dispatch.state,
                 DispatchState::Pending(_) | DispatchState::Refused
@@ -706,7 +916,7 @@ impl SessionCore {
                 continue;
             }
             quality.tracking += 1;
-            if now.saturating_duration_since(dispatch.at) >= OBSERVATION_WINDOW {
+            if !recent(dispatch.at) {
                 quality.expired += 1;
             } else if matches!(dispatch.state, DispatchState::Arrived) {
                 quality.arrived += 1;
@@ -714,16 +924,16 @@ impl SessionCore {
                 quality.awaiting += 1;
             }
         }
-        if let Some(timing) = h.timing.as_ref().filter(|timing| fresh(timing.at(), now)) {
-            quality.report_rtt = Some(Duration::from_micros(timing.rtt.cast_unsigned()));
-            quality.report_variation =
-                Some(Duration::from_micros(timing.variation.cast_unsigned()));
-            quality.sampled_at = Some(timing.at());
-            quality.sample_age = Some(now.saturating_duration_since(timing.at()));
+        if let Some(timing) = &h.timing {
+            let reading = |us: i64| {
+                let (value, at) = (Duration::from_micros(us.cast_unsigned()), timing.at());
+                Reading::new(value, at, after(at, life), Duration::ZERO, now)
+            };
             quality.samples = timing.samples;
-            quality.sample_source = Some(DatagramEvidenceSource::DatagramAck);
+            quality.round_trip = reading(timing.rtt);
+            quality.variation = reading(timing.variation);
         }
-        (quality.tracking > 0).then_some(quality)
+        (quality.tracking > 0 || quality.incomplete).then_some(quality)
     }
 
     /// Records a dated delta from a provider that can attribute final outcomes to this path.
@@ -863,6 +1073,22 @@ impl SessionCore {
             })
     }
 
+    /// What was measured on the former path of `pipe` ends.
+    pub(super) fn expire_datagram_path(&mut self, pipe: u64) {
+        self.clear_native_plan(pipe);
+        if let Some(history) = self
+            .dgram
+            .as_deref_mut()
+            .and_then(|d| d.feedback.as_deref_mut())
+        {
+            for channel in [DatagramChannelKind::Record, DatagramChannelKind::Native] {
+                // Old dispatches can still prove arrival.
+                history.expire_source((pipe, channel));
+            }
+        }
+        self.channel_kick();
+    }
+
     pub(super) fn reset_datagram_outbound(&mut self, path: Path) {
         if let Some(history) = self
             .dgram
@@ -896,8 +1122,9 @@ impl SessionCore {
                 history.dispatched.remove(&path);
                 history.clear_pairings(path);
                 if let Some(arrivals) = history.arrivals.get_mut(&path) {
-                    arrivals.observed = None;
-                    if arrivals.empty() {
+                    // The last arrivals can still go out on another pipe.
+                    arrivals.ended = true;
+                    if !arrivals.dirty {
                         history.arrivals.remove(&path);
                     }
                 }
@@ -915,7 +1142,6 @@ impl SessionCore {
 
     fn datagram_ack_interval(&self, pipe: u64) -> Duration {
         self.rtt_of(self.out_ref(pipe))
-            .srtt
             .map_or(TUPLE_INTERVAL, |rtt| TUPLE_INTERVAL.max(rtt / 4))
     }
 
@@ -951,15 +1177,17 @@ impl SessionCore {
     /// Only future rate gates need a timer. Once eligible, write opportunity
     /// or the appearance of a reverse pipe wakes the pending report.
     pub(super) fn datagram_feedback_deadline(&self) -> Option<Instant> {
-        let history = self.dgram().feedback.as_deref()?;
         self.datagram_ack_deadline()
             .filter(|at| *at > self.now)
             .into_iter()
-            .chain(history.arrivals_expire_at)
+            .chain(self.dgram().trim_at)
             .min()
     }
 
     pub(super) fn expire_datagram_feedback(&mut self) {
+        if self.dgram().trim_at.is_some_and(|at| at <= self.now) {
+            self.trim_datagram_state();
+        }
         let Some(mut history) = self.dgram.as_deref_mut().and_then(|d| d.feedback.take()) else {
             return;
         };
@@ -1004,18 +1232,22 @@ impl SessionCore {
             };
             let h = self.datagram_feedback_mut();
             let arrivals = h.arrivals.get_mut(&path).expect("selected arrival tuple");
-            let Some((&largest, &at)) = arrivals.sequences.last_key_value() else {
-                break;
+            let runs = &mut arrivals.runs;
+            runs.items.retain(|run| fresh(run.at, now));
+            runs.settle();
+            let Some(last) = runs.items.back() else {
+                arrivals.dirty = false;
+                if arrivals.ended {
+                    h.arrivals.remove(&path);
+                }
+                continue;
             };
-            let delay = u64::try_from(now.saturating_duration_since(at).as_micros())
+            let delay = u64::try_from(now.saturating_duration_since(last.at).as_micros())
                 .unwrap_or(varint::MAX)
                 .min(varint::MAX);
-            // Bound the locally generated frame's work and size to one
-            // small record, even if its arrivals were all disjoint.
-            let mut pairs = [0; 256];
-            let (first_range, n) =
-                encode_ranges(arrivals.sequences.keys().rev().copied(), &mut pairs);
-            let ack = DatagramAck::new(path.0, path.1, delay, largest, first_range, &pairs[..n])
+            let (largest, first_range) = (last.high, last.high - last.low);
+            let pairs = encode_ranges(&runs.items, w.max_record());
+            let ack = DatagramAck::new(path.0, path.1, delay, largest, first_range, &pairs)
                 .expect("bounded arrival ranges");
             if !w.try_frame(&Frame::DatagramAck(ack)) {
                 break;
@@ -1023,37 +1255,29 @@ impl SessionCore {
             h.sent_at.push_back(now);
             h.tuple_sent.insert(path, now);
             arrivals.dirty = false;
+            if arrivals.ended {
+                h.arrivals.remove(&path);
+            }
         }
     }
 }
 
-fn encode_ranges(mut descending: impl Iterator<Item = u64>, out: &mut [u8]) -> (u64, usize) {
-    let mut next = descending.next();
-    let mut previous: Option<u64> = None;
-    let mut first_range = 0;
-    let mut written = 0;
-    while let Some(end) = next {
-        let mut start = end;
-        next = descending.next();
-        while next.is_some_and(|sequence| sequence + 1 == start) {
-            start = next.expect("contiguous sequence");
-            next = descending.next();
+/// The ranges below the last run, newest first, as far as one report goes.
+fn encode_ranges(runs: &VecDeque<Run>, max_record: usize) -> Vec<u8> {
+    let room = REPORT_ROOM.min(max_record.saturating_sub(64));
+    let mut out = Vec::new();
+    let mut previous = runs.back().map_or(0, |run| run.low);
+    for run in runs.iter().rev().skip(1) {
+        if out.len() > room {
+            break;
         }
-        let len = end - start;
-        if let Some(previous) = previous {
-            let gap = previous - end - 2;
-            let bytes = varint::len(gap) + varint::len(len);
-            if out.len() - written < bytes {
-                break;
-            }
-            written += varint::encode(gap, &mut out[written..]).expect("space for gap");
-            written += varint::encode(len, &mut out[written..]).expect("space for length");
-        } else {
-            first_range = len;
-        }
-        previous = Some(start);
+        let mut pair = [0; 16];
+        let gap = varint::encode(previous - run.high - 2, &mut pair).expect("a sequence gap");
+        let len = varint::encode(run.high - run.low, &mut pair[gap..]).expect("a run of sequences");
+        out.extend_from_slice(&pair[..gap + len]);
+        previous = run.low;
     }
-    (first_range, written)
+    out
 }
 
 /// Feeds a peer `DATAGRAM_ACK` to the timing owner, as a received frame does.
@@ -1192,6 +1416,123 @@ mod tests {
         assert!(feedback.try_pair(A, c, later));
     }
 
+    /// The evidence of path `A`, whose pipe these cores do not have.
+    fn record_feedback(core: &SessionCore) -> DatagramFeedback {
+        core.datagram_feedback_at(PipeId(A.0), A.1, core.now, OBSERVATION_WINDOW)
+            .unwrap()
+    }
+
+    /// A full report leaves a gap only where no earlier report has been.
+    #[test]
+    fn a_full_report_gap() {
+        let span = REPORT_ROOM as u64 + 2;
+        for (reported, gap) in [(3000, false), (2000, true)] {
+            let now = Instant::now();
+            let config = super::super::Config::default();
+            let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
+            let last = 3000 + span;
+            for sequence in 0..=last {
+                core.note_datagram_dispatch(A, sequence);
+            }
+            core.tick(now + Duration::from_millis(1));
+            let report = |largest, pairs| DatagramAck::new(A.0, A.1, 0, largest, 0, pairs).unwrap();
+            core.on_datagram_ack(report(reported, &[]));
+            // Every other sequence, as far back as a report goes.
+            let pairs = vec![0; REPORT_ROOM + 2];
+            core.on_datagram_ack(report(last, &pairs));
+            let feedback = record_feedback(&core);
+            assert_eq!(feedback.incomplete, gap, "after {reported}");
+        }
+    }
+
+    /// The history covers what a report can still confirm, and a refused
+    /// record is missing evidence.
+    #[test]
+    fn evidence_within_the_budget() {
+        for funded in [true, false] {
+            let mut now = Instant::now();
+            let budget = crate::MemoryBudget::new(None);
+            let config = super::super::Config {
+                memory_budget: Some(budget.clone()),
+                ..Default::default()
+            };
+            let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
+            core.dgram_mut();
+            if !funded {
+                budget.set_limit(Some(budget.used() + (2 << 10)));
+            }
+            let packets = 20_000;
+            for sequence in 0..packets {
+                now += Duration::from_micros(10);
+                core.tick(now);
+                core.note_datagram_dispatch(A, sequence);
+            }
+            let feedback = record_feedback(&core);
+            assert_eq!(feedback.incomplete, !funded);
+            assert_eq!(feedback.tracking == packets, funded);
+        }
+    }
+
+    /// A lost datagram does not hold the confirmed ones behind it, and
+    /// leaving the history does not turn it into an arrival.
+    #[test]
+    fn retired_dispatches_keep_their_counts() {
+        let mut now = Instant::now();
+        let config = super::super::Config::default();
+        let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
+        let packets = 300_000;
+        for sequence in 0..packets {
+            now += Duration::from_micros(10);
+            core.tick(now);
+            core.note_datagram_dispatch(A, sequence);
+            // The first of every 25 ms is lost.
+            if sequence % 2500 == 2499 {
+                let ack = DatagramAck::new(A.0, A.1, 0, sequence, 2498, &[]).unwrap();
+                core.on_datagram_ack(ack);
+            }
+        }
+        let feedback = record_feedback(&core);
+        assert_eq!(feedback.tracking, packets);
+        assert_eq!(feedback.awaiting, packets / 2500);
+        assert_eq!(feedback.arrived, packets - packets / 2500);
+        assert!(!feedback.incomplete);
+        let history = core.dgram().feedback.as_deref().unwrap();
+        assert!(history.dispatched[&A].recent.items.len() < 150_000);
+    }
+
+    /// Under memory pressure what reports can no longer change goes at once,
+    /// the rest when its time has passed, without a gap.
+    #[test]
+    fn pressure_returns_quiet_evidence() {
+        let mut now = Instant::now();
+        let budget = crate::MemoryBudget::new(None);
+        let config = super::super::Config {
+            memory_budget: Some(budget.clone()),
+            ..Default::default()
+        };
+        let mut core = SessionCore::new(config, super::super::Role::Client, None, now).unwrap();
+        core.dgram_mut();
+        for sequence in 0..5000 {
+            now += Duration::from_micros(10);
+            core.tick(now);
+            core.note_datagram_dispatch(A, sequence);
+        }
+        let used = budget.used();
+        budget.set_limit(Some(1));
+        core.handle_timeout(now);
+        let feedback = record_feedback(&core);
+        assert_eq!((feedback.tracking, feedback.incomplete), (5000, false));
+        let end = now + 2 * OBSERVATION_WINDOW;
+        while let Some(at) = core.dgram().trim_at {
+            assert!(at > now && at <= end, "no progress");
+            now = at;
+            core.handle_timeout(now);
+        }
+        let history = core.dgram().feedback.as_deref().unwrap();
+        assert!(history.dispatched[&A].recent.items.is_empty());
+        assert!(budget.used() < used);
+    }
+
     #[test]
     fn generation_zero_and_a_replaced_source_are_distinct_rejections() {
         let now = Instant::now();
@@ -1269,6 +1610,7 @@ mod tests {
 
     fn ack(dispatches: &mut Dispatches, sequence: u64, now: Instant, sample: u64) {
         let mut dispatch = Dispatch {
+            generation: 0,
             sequence,
             at: now.checked_sub(Duration::from_micros(sample + 7)).unwrap(),
             state: DispatchState::Awaiting,
@@ -1277,8 +1619,8 @@ mod tests {
             at: now,
             delay: Some(Duration::from_micros(7)),
         };
-        Dispatches::observe(&mut dispatch, &mut dispatches.timing, report);
-        Dispatches::observe(&mut dispatch, &mut dispatches.timing, report);
+        Dispatches::observe(&mut dispatch, &mut dispatches.timing, report, 0, now);
+        Dispatches::observe(&mut dispatch, &mut dispatches.timing, report, 0, now);
     }
 
     #[test]
@@ -1368,5 +1710,101 @@ mod tests {
         );
         assert!(!evaluate(&mut feedback, now + OBSERVATION_WINDOW));
         assert_eq!(feedback.dispatched[&B].timing.as_ref().unwrap().samples, 1);
+    }
+
+    #[test]
+    fn stale_latency_stops_triggering_adaptive_copies() {
+        let mut f = Feedback::default();
+        let start = Instant::now() + Duration::from_secs(1);
+        for i in 0..=14 {
+            let now = start + Duration::from_secs(i * 3);
+            ack(
+                f.dispatched.entry(A).or_default(),
+                2 * i,
+                now,
+                if i < 5 { 500_000 } else { 10_000 },
+            );
+            ack(f.dispatched.entry(B).or_default(), 2 * i + 1, now, 10_000);
+            let impaired = evaluate(&mut f, now);
+            if i >= 4 {
+                assert_eq!(impaired, i < 6);
+            }
+            if i >= 6 {
+                assert_eq!(
+                    f.dispatched[&A]
+                        .timing
+                        .as_ref()
+                        .unwrap()
+                        .evidence(now)
+                        .unwrap()
+                        .1,
+                    10_000
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn timing_weights_elapsed_microseconds_and_truncates_toward_zero() {
+        let now = Instant::now() + Duration::from_secs(1);
+        let mut h = Dispatches::default();
+        ack(&mut h, 0, now, 1001);
+        ack(&mut h, 1, now + Duration::from_micros(50_500), 750);
+        let timing = h.timing.unwrap();
+        assert_eq!((timing.rtt, timing.variation), (938, 375));
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    #[test]
+    fn migration_preserves_arrivals_but_discards_old_timing() {
+        use crate::proto::session::{CarrierConnId, Config, Role};
+        use std::sync::Arc;
+        let now = Instant::now();
+        let cfg = Config {
+            enable_datagrams: true,
+            ..Config::default()
+        };
+        let mut core = SessionCore::new(cfg, Role::Client, None, now).unwrap();
+        let id = PipeId(0);
+        core.attach_pipe(id, crate::proto::record::Framing::ByteStream, now);
+        let first = CarrierConnId::new(&Arc::new(()));
+        core.set_pipe_connection(id, &first);
+        core.set_pipe_connection(id, &first);
+        assert_eq!(core.att(0).unwrap().path_generation(), 0);
+        let channel = DatagramChannelKind::Native;
+        let report = |seq| DatagramAck::new(0, channel, 0, seq, 0, &[]).unwrap();
+        for seq in 0..3 {
+            core.note_datagram_dispatch((0, channel), seq);
+        }
+        core.on_datagram_ack(report(0));
+        core.settle_native_dispatch(id, 0, true);
+        core.on_datagram_ack(report(1));
+        assert_eq!(
+            core.pipe_diagnostics(id)
+                .unwrap()
+                .datagrams_native
+                .unwrap()
+                .samples,
+            1
+        );
+        core.set_pipe_connection(id, &CarrierConnId::new(&Arc::new(())));
+        assert_eq!(core.att(0).unwrap().path_generation(), 1);
+        core.settle_native_dispatch(id, 1, true);
+        core.settle_native_dispatch(id, 2, true);
+        core.on_datagram_ack(report(2));
+        let quality = core.pipe_diagnostics(id).unwrap().datagrams_native.unwrap();
+        assert_eq!((quality.arrived, quality.samples), (3, 0));
+        core.note_datagram_dispatch((0, channel), 3);
+        core.on_datagram_ack(report(3));
+        core.tick(now + OBSERVATION_WINDOW);
+        core.settle_native_dispatch(id, 3, true);
+        assert_eq!(
+            core.pipe_diagnostics(id)
+                .unwrap()
+                .datagrams_native
+                .unwrap()
+                .samples,
+            0
+        );
     }
 }

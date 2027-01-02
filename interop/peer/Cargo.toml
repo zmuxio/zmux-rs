@@ -2,7 +2,7 @@
 name = "zmux-interop-peer"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 description = "A scripted zmux peer for cross-implementation interoperability tests over TCP and QUIC"
 

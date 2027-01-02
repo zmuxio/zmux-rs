@@ -2,56 +2,69 @@
 
 use super::DatagramRoute;
 
-/// Original datagrams dropped locally, grouped by cause.
+/// Datagrams dropped, by reason.
+///
+/// Every datagram given to the session is queued, sent or counted here once.
+/// Sent means handed to the carrier: a loss that the carrier keeps to itself,
+/// such as that of a QUIC DATAGRAM frame dropped in the QUIC library or on the
+/// network, is not a drop.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct DatagramDrops {
-    /// The required native representation was unavailable.
+    /// It required the datagram channel of a carrier, and no pipe has one.
     pub no_native_path: u64,
-    /// A queue's packet or byte budget refused or evicted the datagram.
+    /// It did not fit the queue, or made room for a newer one.
     pub queue_overflow: u64,
-    /// The application datagram limiter refused it.
+    /// The limiter of the application refused it.
     pub limiter: u64,
-    /// CoDel dropped a head that spent too long in the queue.
+    /// It stayed in the queue above the delay target.
     pub codel: u64,
-    /// Its deadline elapsed or the estimated delivery could not meet it.
+    /// Its deadline passed, or the best path would have delivered it later.
     pub deadline: u64,
-    /// The send sequence space ran out.
+    /// The sequence numbers of its direction are used up.
     pub sequence_exhausted: u64,
-    /// The owning Flow closed before dispatch.
-    pub closed_flow: u64,
-    /// The negotiated size limit no longer fits the queued datagram.
-    pub size: u64,
-    /// The carrier returned an error for an attempted handoff.
-    pub carrier_rejected: u64,
-    /// The channel closed before the handoff.
-    pub carrier_cancelled: u64,
+    /// Its stream or the session ended first.
+    pub flow_closed: u64,
+    /// No remaining path takes its size, or its channel refused it for its
+    /// size.
+    pub too_large: u64,
+    /// The memory budget had no room for it when it was to leave the queue.
+    pub memory: u64,
+    /// The carrier's channel refused it.
+    pub carrier: u64,
+    /// It was queued during the handshake, and the peer then turned out not to
+    /// take it.
+    pub not_negotiated: u64,
 }
 
-/// The reason an original datagram was dropped locally.
+/// Why a datagram was dropped.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum DatagramDrop {
-    /// The required native representation was unavailable.
+    /// It required the datagram channel of a carrier, and no pipe has one.
     NoNativePath,
-    /// The configured packet or byte allowance was exhausted.
+    /// It did not fit the queue, or made room for a newer one.
     QueueOverflow,
-    /// The application limiter refused the datagram.
+    /// The limiter of the application refused it.
     Limiter,
-    /// The send queue dropped an item whose delay stayed above its target.
+    /// It stayed in the queue above the delay target.
     Codel,
-    /// The datagram could no longer meet its deadline.
+    /// Its deadline passed, or the best path would have delivered it later.
     Deadline,
-    /// No sequence remains in this direction.
+    /// The sequence numbers of its direction are used up.
     SequenceExhausted,
-    /// The owning Flow closed before dispatch.
-    ClosedFlow,
-    /// The encoded datagram no longer fits the negotiated protocol bound.
-    Size,
-    /// The carrier rejected handoff.
-    CarrierRejected,
-    /// The channel closed before handoff.
-    CarrierCancelled,
+    /// Its stream or the session ended first.
+    FlowClosed,
+    /// No remaining path takes its size, or its channel refused it for its
+    /// size.
+    TooLarge,
+    /// The memory budget had no room for it when it was to leave the queue.
+    Memory,
+    /// The carrier's channel refused it.
+    Carrier,
+    /// It was queued during the handshake, and the peer then turned out not to
+    /// take it.
+    NotNegotiated,
 }
 
 impl DatagramDrops {
@@ -62,10 +75,11 @@ impl DatagramDrops {
         codel: 0,
         deadline: 0,
         sequence_exhausted: 0,
-        closed_flow: 0,
-        size: 0,
-        carrier_rejected: 0,
-        carrier_cancelled: 0,
+        flow_closed: 0,
+        too_large: 0,
+        memory: 0,
+        carrier: 0,
+        not_negotiated: 0,
     };
 
     pub(in crate::proto::session) fn count(&mut self, reason: DatagramDrop, count: u64) {
@@ -76,24 +90,29 @@ impl DatagramDrops {
             DatagramDrop::Codel => &mut self.codel,
             DatagramDrop::Deadline => &mut self.deadline,
             DatagramDrop::SequenceExhausted => &mut self.sequence_exhausted,
-            DatagramDrop::ClosedFlow => &mut self.closed_flow,
-            DatagramDrop::Size => &mut self.size,
-            DatagramDrop::CarrierRejected => &mut self.carrier_rejected,
-            DatagramDrop::CarrierCancelled => &mut self.carrier_cancelled,
+            DatagramDrop::FlowClosed => &mut self.flow_closed,
+            DatagramDrop::TooLarge => &mut self.too_large,
+            DatagramDrop::Memory => &mut self.memory,
+            DatagramDrop::Carrier => &mut self.carrier,
+            DatagramDrop::NotNegotiated => &mut self.not_negotiated,
         };
         *counter += count;
     }
 
-    pub(in crate::proto::session) fn without_limiter(self) -> u64 {
+    /// The drops of all reasons.
+    #[must_use]
+    pub const fn total(&self) -> u64 {
         self.no_native_path
             + self.queue_overflow
+            + self.limiter
             + self.codel
             + self.deadline
             + self.sequence_exhausted
-            + self.closed_flow
-            + self.size
-            + self.carrier_rejected
-            + self.carrier_cancelled
+            + self.flow_closed
+            + self.too_large
+            + self.memory
+            + self.carrier
+            + self.not_negotiated
     }
 }
 

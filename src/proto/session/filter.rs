@@ -83,10 +83,6 @@ impl<T: Copy + Ord, const MAX: bool> WinFilter<T, MAX> {
 }
 
 impl MinFilter {
-    pub(super) fn observation(&self) -> Option<(Instant, Duration)> {
-        self.best
-    }
-
     /// Adds an RTT sample taken at `now`, for a minimum
     /// over `span`.
     pub(crate) fn sample(&mut self, now: Instant, rtt: Duration, span: Duration) {
@@ -127,6 +123,10 @@ impl SlidingMax {
         if !close {
             self.s.push_back((now, v));
         }
+        self.expire(now, span);
+    }
+
+    fn expire(&mut self, now: Instant, span: Duration) {
         while self
             .s
             .front()
@@ -136,22 +136,32 @@ impl SlidingMax {
         }
     }
 
+    /// Forgets every sample.
+    pub(crate) fn clear(&mut self) {
+        self.s.clear();
+    }
+
+    /// Gives back what the samples within `span` of `now` do not need.
+    pub(crate) fn release(&mut self, now: Instant, span: Duration) {
+        self.expire(now, span);
+        self.s.shrink_to_fit();
+    }
+
     /// Heap bytes held.
     pub(crate) fn memory(&self) -> usize {
         self.s.capacity() * size_of::<(Instant, u64)>()
     }
 }
 
-pub(super) fn nanos(span: Duration) -> f64 {
+fn nanos(span: Duration) -> f64 {
     f64_of(u64::try_from(span.as_nanos()).unwrap_or(u64::MAX))
 }
 
 /// The shortest rate interval.
-pub(super) const RATE_INTERVAL_FLOOR: Duration = Duration::from_millis(1);
+const RATE_INTERVAL_FLOOR: Duration = Duration::from_millis(1);
 
 /// A rate over intervals of max(RTT, 1 ms): the largest of the last 4
-/// (the send rate of the low-water mark,
-/// and the arrival rate of auto-tuning).
+/// (the send rate of the low-water mark).
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct IntervalRate {
     rates: [f64; 4],
@@ -166,35 +176,24 @@ pub(crate) struct IntervalRate {
 impl IntervalRate {
     /// Per second; `None` before the first interval ended.
     pub(crate) fn get(&self) -> Option<u64> {
-        (self.filled > 0).then(|| u64_sat(self.maximum()))
+        (self.filled > 0).then(|| u64_sat(self.rates.iter().copied().fold(0., f64::max)))
     }
 
-    pub(super) fn maximum(&self) -> f64 {
-        self.rates.iter().copied().fold(0., f64::max)
-    }
-
-    /// The slot of the current interval (0 to 3).
-    pub(crate) fn slot(&self) -> usize {
-        usize::from(self.cur)
-    }
-
-    /// The count reached `total` at `now`; `rtt` sets the interval. Returns
-    /// whether an interval ended (the next slot is current then).
-    pub(crate) fn update(&mut self, now: Instant, total: u64, rtt: Option<Duration>) -> bool {
+    /// The count reached `total` at `now`; `rtt` sets the interval.
+    pub(crate) fn update(&mut self, now: Instant, total: u64, rtt: Option<Duration>) {
         let Some((t0, n0)) = self.start else {
             self.start = Some((now, total));
-            return false;
+            return;
         };
         let span = now.saturating_duration_since(t0);
         if span < RATE_INTERVAL_FLOOR.max(rtt.unwrap_or_default()) {
-            return false;
+            return;
         }
         let cur = usize::from(self.cur);
         self.rates[cur] = f64_of(total.saturating_sub(n0)) * 1e9 / nanos(span);
         self.filled = (self.filled + 1).min(4);
         self.cur = (self.cur + 1) % 4;
         self.start = Some((now, total));
-        true
     }
 }
 

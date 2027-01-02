@@ -179,7 +179,7 @@ async fn a_join_before_registration_joins_once_registered() {
         pipe.wait_joined().await.unwrap();
         assert_eq!(listener.stats().joins, 1);
         drop(server);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("in time");

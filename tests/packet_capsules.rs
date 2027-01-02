@@ -101,7 +101,7 @@ async fn zero_window(ca: Config, cb: Config, opts: PacketOptions) -> Rig {
     let fill = capsule(&vec![0; usize::try_from(credit).unwrap() - 6]);
     watchdog(10, "fill", send.write_all(&fill)).await.unwrap();
     eventually(10, "peer credit used", || {
-        far_recv.stats().bytes_received == credit
+        far_recv.stats().receive.unwrap().bytes_received == credit
     })
     .await;
     let p = PacketStream::wrap(send, recv, opts);
@@ -144,7 +144,9 @@ async fn receive(q: &mut PacketStream, n: usize) -> Vec<u32> {
 /// duplicates, the packets less those evicted.
 async fn bounded_zero_window(datagrams: bool, policy: SendPolicy) {
     const BUDGET: usize = 8 * P;
-    let c = budget(config(datagrams), BUDGET);
+    // A committed capsule keeps its entry until it is sent.
+    let entries = 8 * zmux::__private::session::SessionCore::DATAGRAM_COSTS.0;
+    let c = budget(config(datagrams), BUDGET + entries);
     let mut r = zero_window(c.clone(), c, options(policy, P)).await;
     // q reads nothing yet: the first capsule is committed (nothing is
     // unsent), the rest wait in the queue.
@@ -169,13 +171,13 @@ async fn bounded_zero_window(datagrams: bool, policy: SendPolicy) {
     assert_eq!(s.queued_capsules, 29);
     assert_eq!(s.pending_capsule_bytes as usize, BUDGET);
     assert_eq!(s.sent_capsules, 1);
-    let d = r.a.observation().datagram_stats();
-    assert_eq!(d.capsules_dropped_send.queue_overflow, 22);
+    let d = r.a.diagnostics();
+    assert_eq!(d.capsules.drops.queue_overflow, 22);
     assert_eq!(
-        d.drops.queue_overflow, 0,
+        d.datagrams.send_drops.queue_overflow, 0,
         "capsule drops are not datagram drops"
     );
-    assert_eq!(d.capsules_sent, 1);
+    assert_eq!(d.capsules.sent, 1);
     let got = reopen(&mut r.q, 8).await;
     let mut want = vec![0];
     want.extend(23..30);
@@ -183,8 +185,8 @@ async fn bounded_zero_window(datagrams: bool, policy: SendPolicy) {
     let s = r.p.stats();
     assert_eq!(s.sent_capsules, 8);
     assert_eq!(s.pending_capsule_bytes, 0);
-    let d = r.a.observation().datagram_stats();
-    assert_eq!((d.capsules_sent, d.capsule_bytes_sent), (8, 8 * P as u64));
+    let d = r.a.diagnostics().capsules;
+    assert_eq!((d.sent, d.bytes_sent), (8, 8 * P as u64));
     r.p.close().await.unwrap();
     assert_eq!(watchdog(10, "end", r.q.receive_packet()).await, Ok(None));
 }
@@ -238,7 +240,7 @@ fn z3_t5_a_capsule_above_the_buffer_limit_commits_once_and_stages_in_order() {
             p.try_send_packet(0, pkt(0, 65535), DatagramSendOptions::default()),
             Ok(Sent::Capsule)
         );
-        assert!(a.stats().send_buffered <= bound);
+        assert!(a.stats().send.bytes_unsent <= bound);
         let got = watchdog(10, "packet", q.receive_packet())
             .await
             .unwrap()
@@ -291,13 +293,7 @@ fn z3_t7_a_queued_capsule_expires_at_its_deadline() {
         assert_eq!(reopen(&mut r.q, 2).await, [0, 2]);
         let s = r.p.stats();
         assert_eq!((s.dropped_deadline, s.sent_capsules), (1, 2));
-        assert_eq!(
-            r.a.observation()
-                .datagram_stats()
-                .capsules_dropped_send
-                .deadline,
-            1
-        );
+        assert_eq!(r.a.diagnostics().capsules.drops.deadline, 1);
         ticker.abort();
     });
 }
@@ -318,13 +314,7 @@ fn z3_t8_a_reset_drops_the_queue_as_a_closed_flow() {
         r.p.reset(VarInt::from_u32(7)).unwrap();
         let s = r.p.stats();
         assert_eq!((s.dropped_closed, s.pending_capsule_bytes), (4, 0));
-        assert_eq!(
-            r.a.observation()
-                .datagram_stats()
-                .capsules_dropped_send
-                .closed_flow,
-            4
-        );
+        assert_eq!(r.a.diagnostics().capsules.drops.flow_closed, 4);
         assert!(matches!(
             r.p.try_send_packet(0, pkt(9, P), DatagramSendOptions::default()),
             Err(PacketError::Closed)
@@ -453,11 +443,11 @@ fn z3_t3_datagrams_and_capsules_share_the_stream_budget() {
                 .all(|f| *f != Sent::Datagram)
         );
         let s = p.stats();
-        let d = a.observation().datagram_stats();
+        let d = a.diagnostics();
         assert!(s.dropped_overflow > 0);
         assert_eq!(
             s.dropped_overflow,
-            d.drops.queue_overflow + d.capsules_dropped_send.queue_overflow,
+            d.datagrams.send_drops.queue_overflow + d.capsules.drops.queue_overflow,
             "each eviction once per scope"
         );
         let reader = tokio::spawn(async move {
@@ -486,11 +476,11 @@ fn z3_t3_datagrams_and_capsules_share_the_stream_budget() {
 
 #[test]
 fn z3_t12_the_stream_budget_is_the_single_authority() {
-    // Lock 6: the default per-stream budget is 512 KiB, the entries 32.
+    // The default per-stream budget is 512 KiB, without a count.
     let d = DatagramConfig::default();
     assert_eq!(d.stream_receive_bytes, Some(512 * 1024));
     assert_eq!(zmux::DEFAULT_DATAGRAM_STREAM_BYTES, 512 * 1024);
-    assert_eq!(Config::default().datagram.stream_queue, Some(32));
+    assert_eq!(Config::default().datagram.stream_queue, None);
     let mut c = Config::default();
     c.datagram.stream_receive_bytes = Some(0);
     c.validate().unwrap();
@@ -499,7 +489,8 @@ fn z3_t12_the_stream_budget_is_the_single_authority() {
 
     paused(async {
         let mut c = config(true);
-        c.datagram.stream_receive_bytes = Some(2 * P);
+        let entry = P + zmux::__private::session::SessionCore::DATAGRAM_COSTS.0;
+        c.datagram.stream_receive_bytes = Some(2 * entry);
         let mut r = zero_window(c.clone(), c, options(SendPolicy::StreamOnly, P)).await;
         for i in 0..5 {
             r.p.try_send_packet(0, pkt(i, P), DatagramSendOptions::default())
@@ -519,7 +510,7 @@ fn z3_t12_the_stream_budget_is_the_single_authority() {
 fn a_committed_unsent_capsule_takes_a_stream_entry() {
     paused(async {
         let mut c = config(true);
-        c.datagram.stream_queue = Some(3);
+        c.datagram.stream_queue = std::num::NonZeroUsize::new(3);
         let mut r = zero_window(c.clone(), c, options(SendPolicy::StreamOnly, P)).await;
         assert_eq!(
             r.p.try_send_packet(0, pkt(0, P), DatagramSendOptions::default()),

@@ -149,7 +149,12 @@ mod blocking {
 
     #[test]
     fn blocking_refuses_sessions_beyond_the_backlog() {
-        let l = Listener::new(Config::default(), limits(1), None).unwrap();
+        let l = Listener::new(
+            Config::default(),
+            limits(1),
+            zmux::blocking::ListenerHooks::default(),
+        )
+        .unwrap();
         let addr = serve(&l);
         let _first = dial(addr);
         let second = dial(addr);
@@ -168,7 +173,12 @@ mod blocking {
     #[test]
     fn blocking_shutdown_timeout_falls_back_to_close() {
         for _ in 0..200 {
-            let l = Listener::new(Config::default(), patient::patient(), None).unwrap();
+            let l = Listener::new(
+                Config::default(),
+                patient::patient(),
+                zmux::blocking::ListenerHooks::default(),
+            )
+            .unwrap();
             let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
             let addr = tcp.local_addr().unwrap();
             let listener = l.clone();
@@ -192,7 +202,7 @@ mod blocking {
             assert!(matches!(
                 server.shutdown(VarInt::ZERO, b""),
                 Err(zmux::blocking::WaitError::Failed(
-                    zmux::SessionError::DrainIncomplete
+                    zmux::SessionError::DrainIncomplete(_)
                 ))
             ));
         }
@@ -201,7 +211,12 @@ mod blocking {
     #[test]
     fn blocking_shutdown_starts_every_session_before_waiting_for_drain() {
         let watchdog = Duration::from_secs(60);
-        let l = Listener::new(Config::default(), patient::patient(), None).unwrap();
+        let l = Listener::new(
+            Config::default(),
+            patient::patient(),
+            zmux::blocking::ListenerHooks::default(),
+        )
+        .unwrap();
         let addr = serve(&l);
         let mut clients = Vec::new();
         let mut held = Vec::new();

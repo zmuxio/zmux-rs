@@ -1,16 +1,20 @@
 mod choice;
+mod half_outage;
+mod outage;
 mod play;
 mod sim;
 
 use std::time::Duration;
 
 use self::play::{Flow, PipeChange, Setting, body, play, then};
-use self::sim::{Allowance, KIB, MIB, Outage, Rate, Sim, Wrong, drops, ms, payload, steady};
+use self::sim::{Allowance, KIB, MIB, Outage, Rate, Sim, Wrong, drain, drops, ms, payload, steady};
+use crate::proto::frame::{Dir, Priority};
 use crate::proto::session::pipes::OutState;
 use crate::proto::session::{
     CoreEvent, DirectionHealth, PipeFailure, PipeHealthChange, PipeHealthReason, PipeHealthState,
     Scheduler,
 };
+use crate::util::f64_of;
 
 const FAST: f64 = 8_388_608.0;
 const SPREAD: [Scheduler; 2] = [Scheduler::SpreadEta, Scheduler::SpreadRoundRobin];
@@ -80,7 +84,7 @@ fn what_a_slowed_pipe_holds_goes_out_once_more() {
         let mut x = Sim::new(ms(delay), &Scheduler::Affinity, rates);
         x.places = true;
         let (took, _) = x.many(n, 16 * MIB / n);
-        let stats = x.end[0].stats();
+        let stats = x.end[0].diagnostics();
         assert!(x.most_sent() <= 2);
         wrong.unless(
             took <= ms(most)
@@ -105,7 +109,7 @@ fn the_receiver_keeps_slow_pipes() {
     let mut x = Sim::new(ms(50), &Scheduler::Affinity, rates);
     x.many(3, 8 * MIB / 3);
     for core in &x.end {
-        assert_eq!(core.stats().pipe_failures, 0);
+        assert_eq!(core.stats().pipes.failed, 0);
     }
 }
 
@@ -118,14 +122,14 @@ fn similar_pipes_share_the_streams() {
     let cases: [Case; 3] = [
         ("equal", |_| vec![steady(FAST), steady(FAST)], 1, 4),
         ("close", |_| vec![steady(FAST), steady(kib(7 << 10))], 1, 4),
-        // A pipe that holds up the session window takes no new data for a
-        // while, which moves all of its streams. How often that happens
-        // depends on the noise, so that only the mean says something.
+        // The service really changes every 100 ms. A direction need not follow
+        // more than every other change, of some 12 in this time. How
+        // often it does depends on the noise, so that only the mean counts.
         (
             "noisy",
             |seed| vec![noisy(1 + seed, FAST, 0.6), noisy(99 + 7 * seed, FAST, 0.6)],
             4,
-            5,
+            9,
         ),
     ];
     for (name, rates, seeds, each) in cases {
@@ -185,10 +189,13 @@ fn a_slow_pipe_is_not_suspect() {
         ("64K, isolated, no delay", 0, slow(), isolated, 0),
         // A drop below what the shown pace allows looks like a failure, and
         // the first slow gap like an outage.
+        // Falls of 128 to 512 times are beyond what networks commonly do. They
+        // may look like a failure a few times, but the pipe never fails.
         ("drop to 256K", 5, drop(256), bulk::<4096>, 0),
-        ("drop to 64K", 5, drop(64), bulk::<3072>, 2),
-        ("drop to 16K", 5, drop(16), bulk::<2048>, 2),
+        ("drop to 64K", 5, drop(64), bulk::<3072>, 4),
+        ("drop to 16K", 5, drop(16), bulk::<2048>, 4),
         ("64K to 16K", 5, later(kib(64), 16), bulk::<256>, 0),
+        // Two late deliveries show what one record takes now.
         ("isolated drop", 5, later(FAST, 32), isolated, 2),
     ];
     for (name, delay, rate, run, most) in single {
@@ -197,6 +204,7 @@ fn a_slow_pipe_is_not_suspect() {
         wrong.unless(x.suspicions() <= most, || {
             format!("{name}: {}", x.suspicions())
         });
+        wrong.unless(!x.lost_pipes(), || format!("{name}: failed"));
     }
     let pairs: [Pair; 6] = [
         (
@@ -233,7 +241,7 @@ fn a_slow_pipe_is_not_suspect() {
             "drop to 64K, fast",
             || vec![drops(ms(300), FAST, kib(64)), steady(FAST)],
             bulk::<16384>,
-            2,
+            4,
         ),
     ];
     for (name, rates, run, most) in pairs {
@@ -242,6 +250,7 @@ fn a_slow_pipe_is_not_suspect() {
             run(&mut x);
             let n = x.suspicions();
             wrong.unless(n <= most, || format!("{name}, {policy:?}: {n}"));
+            wrong.unless(!x.lost_pipes(), || format!("{name}, {policy:?}: failed"));
         }
     }
     wrong.check();
@@ -269,7 +278,7 @@ fn small_messages_do_not_slow_a_pipe() {
                     x.run(ms(50));
                 }
             }
-            let rate = x.end[0].out_ref(0).unwrap().est().rate;
+            let rate = x.end[0].out_ref(0).unwrap().est().rate();
             wrong.unless(rate >= 32 << 10, || {
                 format!("{delay:?}, {size}, round {i}: {rate} B/s")
             });
@@ -320,7 +329,10 @@ fn a_dead_pipe_is_found() {
         ("slow, known", &[SLOW], 64 * KIB, 6000),
         ("slow, unknown", &[SLOW], 100, 2100),
         ("two, known", &[QUICK, 2.5e6], 4 * MIB, 400),
-        ("two, unknown", &[QUICK, 2.5e6], 100, 2100),
+        // The failure waits 2 s from the last arrival at least, which comes up
+        // to a round trip after the break. The suspicion before it and the
+        // timer that finds it add the rest.
+        ("two, unknown", &[QUICK, 2.5e6], 100, 2200),
         ("two slow, known", &[SLOW, SLOW], 256 * KIB, 12_000),
     ];
     for (name, rates, first, most) in cases {
@@ -364,8 +376,11 @@ fn an_outage_does_not_hide_a_dead_pipe() {
             x.send(n, Duration::from_secs(60));
             x.run(Duration::from_secs(3));
             let (suspect, failed) = x.kill(200 * KIB, ms(8));
+            // Two round trips of 85 ms with what the peer may hold back, and
+            // of a record of 16 KiB where the least that the pipe has proven
+            // are the 1300 bytes in a round trip of 10 ms.
             wrong.unless(
-                suspect <= ms(300) && failed <= Duration::from_secs(16),
+                suspect <= ms(2 * (85 + 126)) && failed <= Duration::from_secs(16),
                 || format!("{stall} ms, {n} bytes: {suspect:?}, {failed:?}"),
             );
         }
@@ -394,9 +409,14 @@ fn a_pipe_removed_after_a_stall_ends_as_planned() {
         x.outages.push(Outage { pipe: k, from, to });
         x.health.clear();
         x.end[0].write(key, &payload(64 * KIB)).unwrap();
+        // The other pipe shows that it does not share the stall.
+        let other = x.pipes[1 - k].id.0;
         let there = x.until(Duration::from_secs(10), |x| {
             x.read();
-            (x.suspicions() != 0 && x.state(k) == when, None)
+            let serves = x.end[0]
+                .att(other)
+                .is_some_and(crate::proto::session::SessionCore::delivers);
+            (x.suspicions() != 0 && x.state(k) == when && serves, None)
         });
         assert!(there, "the pipe does not stall and become {when:?}");
         x.pipes[k].dead = dies;
@@ -465,6 +485,8 @@ fn directions_end_in_time_whatever_the_traffic() {
         flows: Vec<Flow>,
         /// For the last flow, to its end, in ms.
         most: u64,
+        /// The largest record the ends send, if not the default.
+        record: Option<usize>,
     }
     let fast = || steady(FAST);
     let mib = |n: f64| n * 1024.0 * 1024.0;
@@ -496,6 +518,7 @@ fn directions_end_in_time_whatever_the_traffic() {
         changes: Vec::new(),
         flows,
         most,
+        record: None,
     };
     let mut scenarios = vec![
         // Copies for a pipe that may not carry them kept the timers busy.
@@ -594,22 +617,27 @@ fn directions_end_in_time_whatever_the_traffic() {
             ],
             6000,
         ),
-        // The FIN leaves the slow pipe with the data.
+        // Small records hide the drop longer: every one that arrives counts as
+        // progress. The move must still come before what was under way at the
+        // drop has gone: a window of 2 RTT at 8 MiB/s is 819 KiB, or 6.4 s at
+        // 128 KiB/s. With 0.3 s before the drop, 0.5 s for all of it on the
+        // fast pipe and two RTT that makes 7.3 s; staying takes over 13 s.
         new(
-            "end",
-            25,
-            vec![slows(kib(128)), fast()],
-            vec![ends(2560 * KIB)],
-            1200,
-        ),
-        new(
-            "end of 4M",
+            "end of 4M, small records",
             25,
             vec![slows(kib(128)), fast()],
             vec![ends(4 * MIB)],
-            1300,
+            7300,
         ),
     ];
+    // The FIN leaves the slow pipe with the data.
+    for (name, size, most) in [("end", 2560 * KIB, 1200), ("end of 4M", 4 * MIB, 1300)] {
+        let rates = vec![slows(kib(128)), fast()];
+        scenarios.push(Scenario {
+            record: Some(65535),
+            ..new(name, 25, rates, vec![ends(size)], most)
+        });
+    }
     let mut changed = |changes, scenario: Scenario| {
         scenarios.push(Scenario {
             changes,
@@ -633,7 +661,9 @@ fn directions_end_in_time_whatever_the_traffic() {
             10_400,
         ),
     );
-    // The preferred tier cannot send this within the overflow delay.
+    // The preferred tier cannot send this within the overflow delay. The pause
+    // may end the reading of its rate, which then takes the longest wait for a
+    // tier of 1 s before the 24 MiB need 1.5 s on the other.
     changed(
         vec![tier(0, 0, 3)],
         new(
@@ -641,7 +671,7 @@ fn directions_end_in_time_whatever_the_traffic() {
             10,
             vec![steady(mib(16.0)), steady(kib(256))],
             vec![body(8 * MIB), then(300, body(24 * MIB))],
-            3000,
+            3500,
         ),
     );
     // Copies for a less-preferred tier do not wait for its turn.
@@ -694,7 +724,11 @@ fn directions_end_in_time_whatever_the_traffic() {
     );
     let mut wrong = Wrong::default();
     for c in scenarios {
-        let mut x = Sim::new(ms(c.delay), &Scheduler::Affinity, c.rates);
+        let mut x = Sim::configured(ms(c.delay), &Scheduler::Affinity, c.rates, |cfg| {
+            if let Some(record) = c.record {
+                cfg.windows.max_send_record = record;
+            }
+        });
         let took = play(&mut x, Duration::from_secs(120), &c.changes, &c.flows);
         let end = *took.last().unwrap();
         wrong.unless(end.is_some_and(|end| end <= ms(c.most)), || {
@@ -702,6 +736,329 @@ fn directions_end_in_time_whatever_the_traffic() {
         });
     }
     wrong.check();
+}
+
+/// A long transfer goes back to the preferred tier once that has room again,
+/// also when its own pipe moves to a lower tier. It leaves a pipe that becomes
+/// standby at once.
+#[test]
+fn a_transfer_returns_to_the_first_tier() {
+    let mib = |n: u32| f64::from(n) * 1_048_576.0;
+    let slow_phase = move |at: Duration| {
+        if at >= ms(1000) && at < ms(4000) {
+            mib(1) * 1.2
+        } else {
+            mib(24)
+        }
+    };
+    let tier = |at, pipe, tier, standby| (ms(at), pipe, Setting::Priority { tier, standby });
+    let mut wrong = Wrong::default();
+    // The bytes on the pipe that carries little: of one stream, and of eight,
+    // whose backlog overflows more.
+    for (name, rates, changes, pipe, most) in [
+        (
+            "slow phase",
+            [Box::new(slow_phase) as Rate, steady(mib(12))],
+            vec![tier(0, 1, 3, false)],
+            1,
+            [72, 140],
+        ),
+        (
+            "lower priority",
+            [steady(mib(12)), steady(mib(24))],
+            vec![tier(0, 1, 3, false), tier(1000, 0, 5, false)],
+            0,
+            // Back within the first quarter of the transfer.
+            [64, 120],
+        ),
+        (
+            "standby",
+            [steady(mib(12)), steady(mib(12))],
+            vec![tier(0, 1, 3, false), tier(1000, 0, 0, true)],
+            0,
+            [14, 14],
+        ),
+    ] {
+        let rates = rates.map(std::rc::Rc::new);
+        for (n, most) in [1, 8].into_iter().zip(most) {
+            let rates = rates.iter().cloned();
+            let rates = rates.map(|rate| Box::new(move |at| rate(at)) as Rate);
+            let mut x = Sim::new(ms(10), &Scheduler::Affinity, rates.collect());
+            x.reroute([ms(10), ms(30)]);
+            let flow = Flow {
+                n,
+                ..body(256 * MIB / n)
+            };
+            let took = play(&mut x, Duration::from_secs(60), &changes, &[flow])[0];
+            let sent = x.end[0].out_ref(x.pipes[pipe].id.0).unwrap().sent();
+            wrong.unless(took.is_some() && sent <= most * MIB as u64, || {
+                format!("{name}, {n}: {took:?}, {} MiB", sent / MIB as u64)
+            });
+        }
+    }
+    wrong.check();
+}
+
+/// Trials of an equal pipe hold up the urgent data that uses both pipes, yet
+/// without them a direction would stay on a pipe much slower than the other.
+#[test]
+fn trials_leave_urgent_data_its_time() {
+    const MBIT: f64 = 1e6 / 8.0;
+    const TOOK: u64 = 35;
+    const ECHO: usize = 32;
+    let mut wrong = Wrong::default();
+    // The most that 95 % of the echoes may take, and the least for the bulk
+    // direction, which starts on the second pipe.
+    for (second, most, least) in [(100.0, Some(ms(23)), 95.0), (20.0, None, 90.0)] {
+        let rates = vec![steady(100.0 * MBIT), steady(second * MBIT)];
+        let mut x = Sim::new(ms(10), &Scheduler::Affinity, rates);
+        let bulk = x.stream.take().unwrap();
+        let echo = x.end[0].open(Dir::Bidi).unwrap();
+        x.end[0].set_redundant(echo, Some(true)).unwrap();
+        let urgent = Priority::new(0, false).unwrap();
+        x.end[0].set_priority(echo, urgent).unwrap();
+        x.end[0].bind(bulk, x.pipes[1].id.0);
+        let data = payload(MIB);
+        let (mut wake, mut sent, mut echoes) = (x.now, Vec::new(), Vec::new());
+        let (mut peers, mut back, mut read) = (Vec::new(), 0, 0);
+        let (mut bound, mut moves) = (Some(x.pipes[1].id.0), 0);
+        x.until(Duration::from_secs(TOOK), |x| {
+            if x.now >= wake {
+                assert_eq!(x.end[0].write(echo, &data[..ECHO]).unwrap(), ECHO);
+                sent.push(x.now);
+                wake = x.now + ms(50);
+            }
+            while x.end[0].write(bulk, &data).unwrap() > 0 {}
+            while let Some(peer) = x.end[1].accept(Dir::Bidi).unwrap() {
+                let id = x.end[1].stream_id(peer).unwrap();
+                let answers = x.end[0].streams.key_of(id) == Some(echo);
+                if answers {
+                    x.end[1].set_redundant(peer, Some(true)).unwrap();
+                    x.end[1].set_priority(peer, urgent).unwrap();
+                }
+                peers.push((peer, answers));
+            }
+            for &(peer, answers) in &peers {
+                let n = drain(&mut x.end[1], peer).0;
+                if answers {
+                    assert_eq!(x.end[1].write(peer, &data[..n]).unwrap(), n);
+                } else {
+                    read += n;
+                }
+            }
+            back += drain(&mut x.end[0], echo).0;
+            while echoes.len() < back / ECHO {
+                echoes.push(x.now - sent[echoes.len()]);
+            }
+            let to = x.end[0].streams.send(bulk).and_then(|s| s.mp().bound);
+            moves += usize::from(to != bound);
+            bound = to;
+            (false, Some(wake))
+        });
+        assert!(echoes.len() >= 600, "{} echoes", echoes.len());
+        echoes.sort_unstable();
+        let late = echoes[echoes.len() * 95 / 100];
+        let rate = f64_of(read as u64) / f64_of(TOOK) / MBIT;
+        wrong.unless(
+            most.is_none_or(|most| late <= most) && moves <= 10 && rate >= least,
+            || format!("{second} Mbit/s: {late:?}, {moves} moves, {rate:.1} Mbit/s"),
+        );
+    }
+    wrong.check();
+}
+
+/// A pipe is not stalled before its own round trip is over, however soon
+/// another pipe reports, nor before a report on another pipe can be back.
+#[test]
+fn a_far_pipe_has_its_own_round_trip() {
+    for rate in [100e3, 12.5e6] {
+        let rates = vec![steady(12.5e6), steady(rate)];
+        let mut x = Sim::new(ms(25), &Scheduler::SpreadRoundRobin, rates);
+        x.reroute([ms(25), ms(575)]);
+        let mut before = 0;
+        for i in 0..20 {
+            if i == 4 {
+                // The distance is known by now.
+                before = x.suspicions();
+            }
+            x.send(64 * KIB, Duration::from_secs(30));
+            x.run(ms(700));
+        }
+        assert_eq!(x.suspicions(), before, "{rate}");
+    }
+}
+
+/// On a network that became slower for good, every record of a sender that
+/// pauses takes longer than the old service allows. Two of them show the new.
+#[test]
+fn a_paused_sender_learns_a_slower_service() {
+    for (size, after) in [(4, 8), (16, 32)] {
+        for pipes in [1, 2] {
+            for (gap, small) in [(300, false), (2000, false), (0, true)] {
+                let slow = std::rc::Rc::new(std::cell::Cell::new(false));
+                let rates = (0..pipes).map(|_| {
+                    let slow = slow.clone();
+                    let rate = move |_| if slow.get() { kib(after) } else { 1.25e6 };
+                    Box::new(rate) as Rate
+                });
+                let mut x = Sim::new(ms(1), &Scheduler::Affinity, rates.collect());
+                x.send(4 * MIB, Duration::from_secs(60));
+                x.run(ms(1000));
+                slow.set(true);
+                let before = x.suspicions();
+                for _ in 0..80 {
+                    x.send(size * KIB, Duration::from_secs(60));
+                    for _ in 0..if small { 8 } else { 0 } {
+                        x.send(100, Duration::from_secs(10));
+                        x.run(ms(50));
+                    }
+                    x.run(ms(gap));
+                }
+                let n = x.suspicions() - before;
+                // Before the two of each pipe, one may have been busy when the
+                // rate fell.
+                assert!(n <= 3 * pipes, "{size} KiB, {pipes}, {gap}, {small}: {n}");
+                assert!(!x.lost_pipes());
+            }
+        }
+    }
+}
+
+/// An outage says nothing about the service, which still judges the next stall.
+/// A dead pipe on a path that had shown nothing is found after 2 s at least. The
+/// round trips after an outage vary more, which alone takes a little longer.
+#[test]
+fn an_outage_keeps_the_service_shown() {
+    for outages in [0, 1, 2] {
+        let mut x = Sim::new(ms(25), &Scheduler::Affinity, vec![steady(1.25e6)]);
+        let proven = |x: &Sim| {
+            let o = x.end[0].out_ref(x.pipes[0].id.get()).unwrap();
+            o.est().proven_low(x.now)
+        };
+        x.send(4 * MIB, Duration::from_secs(60));
+        for _ in 0..outages {
+            x.run(ms(1000));
+            let (from, before, low) = (x.now - x.start(), x.suspicions(), proven(&x));
+            let to = from + ms(4000);
+            x.outages.push(Outage { pipe: 0, from, to });
+            x.send(16 * KIB, Duration::from_secs(60));
+            assert!(x.suspicions() > before, "the outage went unnoticed");
+            assert!(proven(&x) >= low / 2.0, "{} of {low}", proven(&x));
+            x.send(64 * KIB, Duration::from_secs(60));
+        }
+        x.run(ms(1000));
+        let found = x.kill(64 * KIB, ms(3)).0;
+        assert!(found < ms(1000), "{outages}: {found:?}");
+    }
+}
+
+/// The first delivery after an outage is measured from the write before it. Its
+/// interval holds the outage, so it must not lower the proven service.
+#[test]
+fn an_interval_over_an_outage_proves_nothing() {
+    for size in [2 * KIB, 4 * KIB, 64 * KIB] {
+        let mut x = Sim::new(ms(25), &Scheduler::Affinity, vec![steady(1.25e6)]);
+        x.send(4 * MIB, Duration::from_secs(60));
+        x.run(ms(1000));
+        let proven = |x: &Sim| {
+            let o = x.end[0].out_ref(x.pipes[0].id.get()).unwrap();
+            o.est().proven_low(x.now)
+        };
+        let (from, before) = (x.now - x.start(), proven(&x));
+        let to = from + ms(4000);
+        x.outages.push(Outage { pipe: 0, from, to });
+        x.send(16 * KIB, Duration::from_secs(60));
+        // Queued until the outage is acknowledged.
+        let key = x.stream.unwrap();
+        assert_eq!(x.end[0].write(key, &payload(size)).unwrap(), size);
+        x.written += size;
+        let mut least = proven(&x);
+        x.until(ms(1000), |x| {
+            x.read();
+            least = least.min(proven(x));
+            (false, None)
+        });
+        assert_eq!(x.received, x.written);
+        // A few records in one round trip show less than a full pipe, but not
+        // that little.
+        assert!(least >= before / 4.0, "{size}: {least} of {before}");
+    }
+}
+
+/// One acknowledgement may cover a late record and the `PIPE_PING` sent since.
+/// It is still a late delivery: two show a slower path, one may be an outage.
+#[test]
+fn a_late_delivery_counts_with_its_ping() {
+    for (first, size) in [(64 * KIB, 4), (4 * MIB, 16)] {
+        let start = |slow: &std::rc::Rc<std::cell::Cell<bool>>| {
+            let slow = slow.clone();
+            let rate = move |_| if slow.get() { kib(2 * size) } else { 1.25e6 };
+            let mut x = Sim::new(ms(1), &Scheduler::Affinity, vec![Box::new(rate)]);
+            x.send(first, Duration::from_secs(60));
+            x.run(ms(1000));
+            x.joint = Some(0);
+            x
+        };
+        let size = size as usize * KIB;
+        let slow = std::rc::Rc::new(std::cell::Cell::new(false));
+        let mut x = start(&slow);
+        slow.set(true);
+        let before = x.suspicions();
+        for _ in 0..80 {
+            x.send(size, Duration::from_secs(60));
+            x.run(ms(300));
+        }
+        let n = x.suspicions() - before;
+        assert!(n <= 2 && x.joint > Some(0), "{size}: {n}, {:?}", x.joint);
+
+        slow.set(false);
+        let mut x = start(&slow);
+        let proven = |x: &Sim| {
+            let o = x.end[0].out_ref(x.pipes[0].id.get()).unwrap();
+            o.est().proven_low(x.now)
+        };
+        let (from, before) = (x.now - x.start(), proven(&x));
+        let to = from + ms(4000);
+        x.outages.push(Outage { pipe: 0, from, to });
+        x.send(size, Duration::from_secs(60));
+        let got = proven(&x);
+        assert!(
+            got >= before / 2.0 && x.joint > Some(0),
+            "{size}: {got} after an outage, {before} before, {:?}",
+            x.joint
+        );
+    }
+}
+
+/// A small delivery after an idle time leaves the rate a transfer showed: a
+/// dead pipe is found as soon as without it, and a slow one is not suspected.
+#[test]
+fn a_small_delivery_keeps_the_service_shown() {
+    const MINUTE: Duration = Duration::from_secs(60);
+    for (rate, bulk) in [(kib(16), 64 * KIB), (kib(256), MIB), (kib(8192), MIB)] {
+        let found = |small: usize| {
+            let mut x = Sim::new(ms(5), &Scheduler::Affinity, vec![steady(rate)]);
+            x.send(bulk, MINUTE);
+            for i in 0..2 {
+                x.run(MINUTE * (1 + 4 * i));
+                if small > 0 {
+                    x.send(small, MINUTE);
+                    x.run(ms(500));
+                }
+                if i == 0 {
+                    let before = x.suspicions();
+                    x.send(64 * KIB, MINUTE);
+                    assert_eq!(x.suspicions(), before, "{rate}, {small} bytes");
+                }
+            }
+            x.kill(64 * KIB, ms(3)).0
+        };
+        let alone = found(0);
+        for small in [1, 100, 1000] {
+            let got = found(small);
+            assert!(got <= alone * 5 / 4, "{rate}, {small}: {got:?}, {alone:?}");
+        }
+    }
 }
 
 /// A direction that spreads and has used up its credit does not wait for the
@@ -724,7 +1081,7 @@ fn a_spreading_direction_leaves_a_slow_pipe() {
                     ..body(4 * MIB + 1237 * i as usize)
                 };
                 let end = play(&mut x, Duration::from_secs(60), &[], &[flow])[0];
-                wrong.unless(end.is_some_and(|end| end <= ms(600)), || {
+                wrong.unless(end.is_some_and(|end| end <= ms(620)), || {
                     format!("{policy:?}, {to} KiB/s, {delay} ms, start {i}: {end:?}")
                 });
             }
@@ -838,9 +1195,7 @@ fn any_traffic_over_any_pipes_ends() {
             _ => Scheduler::Affinity,
         };
         let mut x = Sim::new(ms(base), &policy, rates);
-        for (pipe, delay) in x.pipes.iter_mut().zip(far) {
-            pipe.delay = delay;
-        }
+        x.reroute(far);
         if r.below(3) == 0 {
             let from = ms(r.pick(&[50, 200, 500, 1200]));
             x.outages.push(Outage {

@@ -14,7 +14,6 @@ enum Phase {
     /// The outer handshake.
     Arrival,
     /// The admission reads and decides.
-    #[cfg(feature = "tokio")]
     Admission,
     /// An ordinary transform, then the first record.
     First,
@@ -39,7 +38,6 @@ pub(crate) enum Bound {
     /// Arrival plus the handshake timeout.
     Carrier,
     /// The admission's peek timeout.
-    #[cfg(feature = "tokio")]
     Peek,
     /// The first-record timeout.
     First,
@@ -54,7 +52,6 @@ pub(crate) enum Bound {
 }
 
 /// The end of an interval that started; `None` never comes.
-#[cfg(feature = "tokio")]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Until(pub(crate) Option<Instant>);
 
@@ -68,7 +65,6 @@ struct Times {
     arrived: Instant,
     /// `None` is unbounded, here and below.
     carrier: Option<Instant>,
-    #[cfg(feature = "tokio")]
     peek: Option<Until>,
     /// The end of the carrier's last handshake.
     exchange: Option<Instant>,
@@ -86,7 +82,6 @@ impl Times {
     fn at(&self, bound: Bound) -> Option<Instant> {
         match bound {
             Bound::Carrier => self.carrier,
-            #[cfg(feature = "tokio")]
             Bound::Peek => self.peek.and_then(|peek| peek.0),
             Bound::First => self
                 .first_at
@@ -108,10 +103,8 @@ impl Times {
     /// The limits in force; on a tie the first one counts.
     fn bounds(&self) -> &'static [Bound] {
         match self.phase {
-            #[cfg(feature = "tokio")]
             Phase::Arrival if self.peek.is_some() => &[Bound::Peek, Bound::Carrier],
             Phase::Arrival | Phase::Handshake => &[Bound::Carrier],
-            #[cfg(feature = "tokio")]
             Phase::Admission => &[Bound::Peek],
             Phase::First => &[Bound::First],
             Phase::Committing => &[],
@@ -178,7 +171,6 @@ impl SetupClock {
             carrier: limits
                 .handshake_timeout
                 .and_then(|t| arrived.checked_add(t)),
-            #[cfg(feature = "tokio")]
             peek: None,
             exchange: None,
             first_at: None,
@@ -226,7 +218,6 @@ impl SetupClock {
     }
 
     /// The carrier's own handshake completed at `now`.
-    #[cfg(feature = "tokio")]
     pub(crate) fn outer_complete(&self, now: Instant) {
         let mut t = self.lock();
         if t.phase == Phase::Arrival {
@@ -235,7 +226,6 @@ impl SetupClock {
     }
 
     /// The admission's deadline, its interval started at the first call.
-    #[cfg(feature = "tokio")]
     pub(crate) fn admission(&self, now: Instant, timeout: Option<Duration>) -> Option<Instant> {
         let mut t = self.lock();
         let at = t
@@ -250,7 +240,6 @@ impl SetupClock {
     }
 
     /// The admission's deadline, once it started.
-    #[cfg(feature = "tokio")]
     pub(crate) fn admission_deadline(&self) -> Option<Until> {
         self.lock().peek
     }
@@ -258,13 +247,7 @@ impl SetupClock {
     /// The first record's interval starts at `now`, unless it runs already.
     pub(crate) fn begin_first(&self, now: Instant) {
         let mut t = self.lock();
-        let next = match t.phase {
-            Phase::Arrival => true,
-            #[cfg(feature = "tokio")]
-            Phase::Admission => true,
-            _ => false,
-        };
-        if next {
+        if matches!(t.phase, Phase::Arrival | Phase::Admission) {
             t.exchange.get_or_insert(now);
             t.first_at = Some(now);
             t.enter(Phase::First);

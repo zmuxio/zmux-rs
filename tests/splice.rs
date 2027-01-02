@@ -26,8 +26,8 @@ use bytes::Bytes;
 use common::{Ctl, connect, duplex, eventually, multi_thread, settle, snapshot, watchdog};
 use tokio::task::JoinHandle;
 use zmux::helpers::{
-    ControlledSpliceOptions, SpliceAbort, SpliceEnd, SpliceError, SpliceOptions, SpliceResult,
-    splice,
+    ControlledSpliceOptions, PacketOptions, PacketStream, SpliceAbort, SpliceEnd, SpliceError,
+    SpliceOptions, SpliceResult, splice, splice_packets,
 };
 use zmux::{ApplicationErrorCode, TransportParameters};
 use zmux::{Cap, Config, Limiter, RecvStream, SendStream, Session, StreamError, VarInt};
@@ -172,7 +172,7 @@ fn both_directions_are_forwarded_and_finish() {
             assert_eq!(hop.ra.meter().bytes_read(), hop.rb.meter().bytes_written());
             assert_eq!(hop.rb.meter().bytes_read(), hop.ra.meter().bytes_written());
             eventually(5, "streams released", || {
-                hop.ra.stats().streams_active == 0 && hop.rb.stats().streams_active == 0
+                hop.ra.stats().streams.active == 0 && hop.rb.stats().streams.active == 0
             })
             .await;
             hop.close();
@@ -262,7 +262,7 @@ fn a_reset_towards_a_peer_without_reset_stream_at_follows_the_forwarded_bytes() 
                 e,
                 Some(StreamError::Reset { code, reliable_size: 0 }) if code == VarInt::from_u32(0x43)
             ));
-            assert!(hop.b.stats().bytes_received >= data.len() as u64);
+            assert!(hop.b.stats().receive.bytes_received >= data.len() as u64);
             hop.close();
         }
         settle(base, 10, "reset without RESET_STREAM_AT").await;
@@ -639,7 +639,7 @@ fn a_splice_cancelled_in_a_limiter_wait_leaves_nothing_behind() {
                 Some(VarInt::ZERO)
             );
             assert_eq!(
-                hop.b.stats().streams_opened_remote,
+                hop.b.stats().streams.opened_by_peer,
                 0,
                 "invisible downstream"
             );
@@ -667,7 +667,7 @@ fn a_window_remainder_below_the_step_is_forwarded_without_new_credit() {
             s.write_all(&[7u8; 32 * 1024]).await.unwrap();
             let inbound = hop.ra.accept_bi().await.unwrap();
             // Everything A sent is at the relay before the splice starts.
-            let readable = || inbound.1.stats().bytes_received;
+            let readable = || inbound.1.stats().receive.unwrap().bytes_received;
             eventually(5, "A's data at the relay", || readable() == 32 * 1024).await;
             // The outbound stream reaches B, which finishes its side at
             // once: B is quiet from then on and sends no credit.
@@ -685,7 +685,7 @@ fn a_window_remainder_below_the_step_is_forwarded_without_new_credit() {
             opts.chunk = 3 * 1024;
             let relay = tokio::spawn(splice(inbound, (out_s, out_r), opts));
             // B's whole window, but for the preamble, arrives.
-            let received = || fr.stats().bytes_received;
+            let received = || fr.stats().receive.unwrap().bytes_received;
             eventually(5, "the window remainder", || received() >= 16 * 1024 - 256).await;
             assert!(received() <= 16 * 1024, "{}", received());
             drop((s, r, fs, fr));
@@ -848,7 +848,7 @@ fn a_limiter_error_on_a_never_flushed_downstream_ends_the_splice() {
         assert_eq!(done.b_to_a.end, SpliceEnd::Finished);
         let (got, e) = watchdog(10, "A reads", read_until_end(&mut r)).await;
         assert!(got.is_empty() && e.is_none(), "{got:?} {e:?}");
-        assert_eq!(hop.b.stats().streams_opened_remote, 0, "never seen by B");
+        assert_eq!(hop.b.stats().streams.opened_by_peer, 0, "never seen by B");
         hop.close();
     });
 }
@@ -1171,11 +1171,7 @@ fn check_transparent_capsule_error(raw: &[u8], prefix_size: u64) -> (bool, u64) 
     common::paused(async {
         let hop = Hop::default().await;
         let ((mut a, mut reverse), ra, rb, (mut b, mut read)) = prepared_hop(&hop).await;
-        let relay = tokio::spawn(zmux::helpers::splice_packets(
-            ra,
-            rb,
-            SpliceOptions::default(),
-        ));
+        let relay = tokio::spawn(splice_packets(ra, rb, SpliceOptions::default()));
         a.write_all(raw).await.unwrap();
         assert_eq!(
             watchdog(
@@ -1299,7 +1295,7 @@ fn stalled_target_accepts_only_one_bounded_transform_group() {
             let window = 64 * 1024;
             outbound.0.write_all(&vec![0; window]).await.unwrap();
             eventually(10, "target window exhausted", || {
-                target.stats().bytes_received == window as u64
+                target.stats().receive.unwrap().bytes_received == window as u64
             })
             .await;
             let mut opts = ControlledSpliceOptions::default();
@@ -1339,7 +1335,10 @@ fn stalled_target_accepts_only_one_bounded_transform_group() {
             let view = control.a_to_b.fixture_view();
             assert_eq!(view.hook_calls, 1);
             assert!((1..=1 << 20).contains(&view.group_peak_root_bytes));
-            assert_eq!(target.stats().bytes_received, window as u64);
+            assert_eq!(
+                target.stats().receive.unwrap().bytes_received,
+                window as u64
+            );
             assert_eq!(read_n(&mut target, window).await, vec![0; window]);
             let expected: &[u8] = if packets { &[5, 1, 42] } else { &[42] };
             assert_eq!(
@@ -1351,4 +1350,68 @@ fn stalled_target_accepts_only_one_bounded_transform_group() {
             hop.close();
         }
     });
+}
+
+/// Datagrams that reached the relay ahead of the source's FIN reach the
+/// receiver ahead of its end, as datagrams or as capsules, also when a
+/// limiter grants each one.
+#[test]
+fn datagrams_received_before_the_fin_are_forwarded_first() {
+    for next_hop_datagrams in [false, true] {
+        for limited in [false, true] {
+            common::paused(async move {
+                let mut with = Config::default();
+                with.enable_datagrams = true;
+                let mut next = Config::default();
+                next.enable_datagrams = next_hop_datagrams;
+                let hop = Hop::new(with, next.clone(), next).await;
+                let a = hop.a.open_bi(None).await.unwrap();
+                a.0.pin_id().unwrap();
+                let ra = hop.ra.accept_bi().await.unwrap();
+                let rb = hop.rb.open_bi(None).await.unwrap();
+                rb.0.pin_id().unwrap();
+                let b = hop.b.accept_bi().await.unwrap();
+
+                let mut source = PacketStream::wrap(a.0, a.1, PacketOptions::default());
+                let sent = ["one", "two", "three"];
+                for p in sent {
+                    source
+                        .send_packet(0, p.into(), zmux::DatagramSendOptions::default())
+                        .await
+                        .unwrap();
+                }
+                source.close().await.unwrap();
+                // Time is paused: once it moves, everything sent has arrived.
+                tokio::time::sleep(Duration::from_millis(1)).await;
+                assert_eq!(hop.ra.stats().datagrams.received, 3);
+
+                let mut opts = SpliceOptions::default();
+                if limited {
+                    opts.a_to_b = Some(Arc::new(Count::default()));
+                }
+                let relay = tokio::spawn(splice_packets(ra, rb, opts));
+                let mut sink = PacketStream::wrap(b.0, b.1, PacketOptions::default());
+                let mut got = Vec::new();
+                while let Some(packet) =
+                    watchdog(10, "packet", sink.receive_packet()).await.unwrap()
+                {
+                    got.push(String::from_utf8(packet.payload.to_vec()).unwrap());
+                }
+                got.sort_unstable();
+                assert_eq!(
+                    got,
+                    ["one", "three", "two"],
+                    "datagrams {next_hop_datagrams}, limited {limited}"
+                );
+                let datagrams = hop.b.stats().datagrams.received;
+                assert_eq!(datagrams, if next_hop_datagrams { 3 } else { 0 });
+                sink.close().await.unwrap();
+                let result = watchdog(10, "relay", relay).await.unwrap().unwrap();
+                assert_eq!(result.a_to_b.end, SpliceEnd::Finished);
+                assert_eq!(result.a_to_b.datagram_bytes, 11);
+                assert_eq!(result.a_to_b.drops.total(), 0);
+                hop.close();
+            });
+        }
+    }
 }

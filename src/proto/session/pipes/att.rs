@@ -4,9 +4,11 @@
 
 use std::time::{Duration, Instant};
 
-use super::{InPipe, InState, OutPipe, OutState, TierState};
+use super::{InPipe, InState, OutPipe, OutState, PipeHalf, TierState};
 use crate::proto::TransportErrorCode as T;
 use crate::proto::session::health::HealthTracker;
+use crate::proto::session::measure::{ArrivalWindow, LeastRtt, quiet_before};
+use crate::proto::session::reading::Reading;
 
 /// What a pipe held when the session retired it, for the handles that
 /// outlive it: its options and how it ended.
@@ -25,6 +27,22 @@ pub(crate) struct HoldSettle {
     pub(crate) peer_applied: bool,
     /// The hold settled.
     pub(crate) settled: bool,
+}
+
+/// The attachment another one replaces, in the space of a `u64`.
+#[derive(Debug, Clone, Copy)]
+struct Replaces(Option<std::num::NonZeroU64>);
+
+impl Replaces {
+    const NONE: Self = Self(None);
+
+    fn of(id: u64) -> Self {
+        Self(std::num::NonZeroU64::new(id + 1))
+    }
+
+    fn get(self) -> Option<u64> {
+        self.0.map(|id| id.get() - 1)
+    }
 }
 
 /// An attachment: one pipe ID with up to one pipe in each direction.
@@ -48,8 +66,30 @@ pub(crate) struct Attachment {
     ///
     /// [`SessionCore::set_pipe_write_overhead`]: crate::proto::session::SessionCore::set_pipe_write_overhead
     write_overhead: u16,
-    /// When a traffic frame was last sent or received on it.
-    traffic_at: Option<Instant>,
+    /// The carrier's loss was read at least once on this path.
+    loss_known: bool,
+    /// What its use showed. A pipe that carried nothing has none.
+    usage: Option<Box<Usage>>,
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    watch: Option<Box<CarrierWatch>>,
+}
+
+/// What statistics and the sampling of carriers need of the past of a pipe:
+/// the first reader gets it too, so it is kept from the first use on.
+#[derive(Debug, Default)]
+struct Usage {
+    /// When a traffic frame last went each way.
+    traffic_out: Option<Instant>,
+    traffic_in: Option<Instant>,
+    /// How often its carrier took another path, and when last.
+    path_generation: u64,
+    path_changed_at: Option<Instant>,
+    /// The round trip of the path without queueing.
+    least_rtt: LeastRtt,
+    /// How fast records arrive on the present path.
+    arrival: ArrivalWindow,
+    /// Payload of the datagrams sent and received on it, copies included.
+    datagram_bytes: [u64; 2],
 }
 
 /// Peer evidence can only advance a pending local join. Retirement and
@@ -61,8 +101,8 @@ enum PeerAttachment {
     Ended,
 }
 
-/// The counter samples of the physical carrier a pipe sends on, for the loss in
-/// the session's reports.
+/// The counter samples of the physical carrier of a pipe, for its loss and
+/// the one in the session's reports.
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[derive(Debug)]
 pub(crate) struct CarrierCounters {
@@ -71,8 +111,27 @@ pub(crate) struct CarrierCounters {
     pub(crate) carrier: super::super::CarrierConnId,
     /// The cache's publication number when its sample was last compared.
     pub(crate) examined: Option<u32>,
-    /// When acknowledged bytes ask for the next sample.
+    /// The cache's publication number when its loss was last looked at.
+    pub(crate) noticed: u32,
+    /// The next sample is taken no earlier.
     pub(crate) sample_due: Instant,
+    /// When a pipe with traffic samples again.
+    pub(crate) turn: Option<Instant>,
+    /// The last turn, and whether data was under way then.
+    pub(crate) turned: Option<Instant>,
+    pub(crate) open: bool,
+}
+
+/// What the session follows of the physical carrier of a pipe.
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+#[derive(Debug, Default)]
+struct CarrierWatch {
+    /// The connection that the carrier names as its own.
+    connection: Option<super::super::CarrierConnId>,
+    /// A carrier that can move to another network path, and how many of its
+    /// moves the session followed.
+    route: Option<(std::sync::Arc<crate::driver::carrier_stats::Cache>, u32)>,
+    counters: Option<CarrierCounters>,
 }
 
 /// The multipath part of an attachment: its fate group, join and failure
@@ -91,9 +150,6 @@ struct AttMp {
     health: HealthTracker,
     fate_group: u64,
     replica_domain: Option<std::num::NonZeroU64>,
-    physical_connection: Option<Box<super::super::CarrierConnId>>,
-    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    counters: Option<Box<CarrierCounters>>,
     /// A peer ID used without attachment state (refused join, or abandoned
     /// before it was seen): only its `PIPE_ABANDON` is kept, while the ID is
     /// in the replay window.
@@ -110,9 +166,10 @@ struct AttMp {
     mode: Option<crate::proto::seal::RecordMode>,
     /// The Group of the join's key share, once the join has chosen it.
     key_group: Option<u64>,
-    /// Our joins refused in a row before this one was confirmed: they
-    /// continue if the peer abandons it for a resource limit.
-    refusals_at_join: u32,
+    /// The refusal round our join was allowed to start in.
+    join_round: u32,
+    /// Our join was confirmed in that same round.
+    join_kept: bool,
     /// The code of the local `PIPE_ABANDON`, once decided.
     abandon_code: Option<u64>,
     /// `PIPE_ABANDON` to (re)send.
@@ -127,6 +184,13 @@ struct AttMp {
     abandon_received: Option<u64>,
     /// Unilateral retirement deadline.
     retire_at: Option<Instant>,
+    /// The attachment this one takes the place of once the peer uses it.
+    replaces: Replaces,
+    /// The attachment that took its place.
+    replaced_by: Option<u64>,
+    /// An inbound-only pipe missed a probe interval, and since when records
+    /// arrive on another one.
+    isolated: Option<Instant>,
     /// Priority, standby and weight.
     tier: TierState,
     /// The settling of the local hold.
@@ -159,9 +223,6 @@ impl AttMp {
             health: HealthTracker::new(),
             fate_group,
             replica_domain: None,
-            physical_connection: None,
-            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-            counters: None,
             unattached: false,
             joined: false,
             peer: PeerAttachment::Attached,
@@ -169,7 +230,8 @@ impl AttMp {
             seq,
             mode: None,
             key_group: None,
-            refusals_at_join: 0,
+            join_round: 0,
+            join_kept: false,
             abandon_code: None,
             abandon_pending: false,
             abandon_on_self: false,
@@ -177,6 +239,9 @@ impl AttMp {
             abandon_acked: false,
             abandon_received: None,
             retire_at: None,
+            replaces: Replaces::NONE,
+            replaced_by: None,
+            isolated: None,
             tier: TierState::new(),
             hold_settle: HoldSettle {
                 generation: 0,
@@ -251,7 +316,10 @@ impl Attachment {
             carrier: None,
             carrier_reports_failure: false,
             write_overhead: 0,
-            traffic_at: None,
+            loss_known: false,
+            usage: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            watch: None,
         }
     }
 
@@ -278,13 +346,127 @@ impl Attachment {
     }
 
     /// A traffic frame was sent or received on it.
-    pub(crate) fn note_traffic(&mut self, now: Instant) {
-        self.traffic_at = Some(now);
+    pub(crate) fn note_traffic(&mut self, half: PipeHalf, now: Instant) {
+        let usage = self.usage.get_or_insert_default();
+        *match half {
+            PipeHalf::Outbound => &mut usage.traffic_out,
+            PipeHalf::Inbound => &mut usage.traffic_in,
+        } = Some(now);
     }
 
-    /// When a traffic frame was last sent or received on it.
+    /// When a traffic frame last went either way.
     pub(crate) fn traffic_at(&self) -> Option<Instant> {
-        self.traffic_at
+        let usage = self.usage.as_deref()?;
+        usage.traffic_out.max(usage.traffic_in)
+    }
+
+    /// How often its carrier took another path.
+    pub(crate) fn path_generation(&self) -> u64 {
+        self.usage.as_deref().map_or(0, |u| u.path_generation)
+    }
+
+    /// Since when its carrier is on the present path, unless on its first.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn path_changed_at(&self) -> Option<Instant> {
+        self.usage.as_deref()?.path_changed_at
+    }
+
+    pub(crate) fn loss_known(&self) -> bool {
+        self.loss_known
+    }
+
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn note_loss(&mut self) {
+        self.loss_known = true;
+    }
+
+    /// Its carrier took another path.
+    pub(crate) fn next_path(&mut self, now: Instant) {
+        self.loss_known = false;
+        let usage = self.usage.get_or_insert_default();
+        usage.path_generation += 1;
+        usage.path_changed_at = Some(now);
+        usage.least_rtt = LeastRtt::default();
+        usage.arrival = ArrivalWindow::default();
+    }
+
+    /// A round trip that a `PIPE_ACK` gave. `alone`: nothing of this end was
+    /// under way with what it timed.
+    pub(crate) fn acked_rtt(&mut self, rtt: Duration, sent: Instant, alone: bool, now: Instant) {
+        let usage = self.usage.get_or_insert_default();
+        let unqueued = alone && quiet_before(usage.traffic_in, sent, rtt);
+        usage.least_rtt.observe(rtt, now, unqueued);
+    }
+
+    /// A round trip that a `QX_PING` gave.
+    pub(crate) fn pinged_rtt(&mut self, rtt: Duration, sent: Instant, now: Instant) {
+        let traffic = self.usage.as_deref().and_then(|u| u.traffic_out);
+        let alone = quiet_before(traffic, sent, rtt);
+        self.acked_rtt(rtt, sent, alone, now);
+    }
+
+    /// The round trip of the path without queueing.
+    ///
+    /// The limiter's reference covers what it paces by, so a queue that it
+    /// cannot attribute, such as that of the peer's own data, raises it. It
+    /// confirms the least round trip, also under load, but never replaces it by
+    /// a larger one.
+    pub(crate) fn base_rtt(&self, now: Instant) -> Reading<Duration> {
+        let usage = self.usage.as_deref();
+        let least = usage.map(|u| u.least_rtt.reading(now)).unwrap_or_default();
+        let Some((est, (base, valid))) = self
+            .out()
+            .and_then(|o| Some((o.est(), o.est().base_reading()?)))
+        else {
+            return least;
+        };
+        let read = |rtt| Reading::new(rtt, valid.at, valid.expires, Duration::ZERO, now);
+        let (Some(known), Some(until)) = (least.last(), least.valid_until()) else {
+            return read(base);
+        };
+        if base <= known && (valid.holds(now) || until < valid.expires) {
+            return read(base);
+        }
+        let agrees = base <= known.saturating_add(est.arrival_error().unwrap_or_default());
+        if agrees && until < valid.expires {
+            read(known)
+        } else {
+            least
+        }
+    }
+
+    /// A record of `n` bytes arrived. Whether that measured the speed anew.
+    pub(crate) fn record_arrived(&mut self, n: u64, now: Instant) -> bool {
+        let usage = self.usage.get_or_insert_default();
+        usage.arrival.advance(n, now)
+    }
+
+    /// How fast records arrive on the present path.
+    pub(crate) fn arrival(&self, now: Instant) -> Reading<u64> {
+        let usage = self.usage.as_deref();
+        usage.map(|u| u.arrival.reading(now)).unwrap_or_default()
+    }
+
+    /// Datagram payload went over it.
+    pub(crate) fn note_datagram(&mut self, half: PipeHalf, bytes: u64) {
+        let usage = self.usage.get_or_insert_default();
+        usage.datagram_bytes[usize::from(half == PipeHalf::Inbound)] += bytes;
+    }
+
+    pub(crate) fn datagram_bytes(&self, half: PipeHalf) -> u64 {
+        let usage = self.usage.as_deref();
+        usage.map_or(0, |u| {
+            u.datagram_bytes[usize::from(half == PipeHalf::Inbound)]
+        })
+    }
+
+    pub(crate) fn set_replaced_by(&mut self, id: u64) {
+        self.mp_mut().replaced_by = Some(id);
+    }
+
+    /// The attachment that took its place.
+    pub(crate) fn replaced_by(&self) -> Option<u64> {
+        self.mp().replaced_by
     }
 
     /// The bootstrap pair of a session without multipath (yet).
@@ -298,7 +480,10 @@ impl Attachment {
             carrier: None,
             carrier_reports_failure: false,
             write_overhead: 0,
-            traffic_at: None,
+            loss_known: false,
+            usage: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+            watch: None,
         }
     }
 
@@ -396,19 +581,71 @@ impl Attachment {
             .is_some_and(|m| matches!(m.peer, PeerAttachment::Ended))
     }
 
-    pub(crate) fn confirm_peer(&mut self) -> bool {
-        if !matches!(self.mp().peer, PeerAttachment::Pending(_)) {
-            return false;
-        }
-        let confirmed = match (self.out(), self.inp()) {
+    /// Whether the peer showed that it uses the attachment.
+    pub(crate) fn peer_evidence(&self) -> bool {
+        match (self.out(), self.inp()) {
             (Some(o), _) => o.acked_total() > 0,
             (None, Some(i)) => i.records_received() > 0,
             (None, None) => false,
-        };
-        if confirmed {
-            self.mp_mut().peer = PeerAttachment::Attached;
         }
-        confirmed
+    }
+
+    pub(crate) fn confirm_peer(&mut self) -> bool {
+        if !matches!(self.mp().peer, PeerAttachment::Pending(_)) || !self.peer_evidence() {
+            return false;
+        }
+        self.mp_mut().peer = PeerAttachment::Attached;
+        if let Some(o) = self.out_mut() {
+            o.join_arrived();
+        }
+        true
+    }
+
+    /// The attachment this one takes the place of once the peer uses it.
+    #[inline]
+    pub(crate) fn replaces(&self) -> Option<u64> {
+        self.mp().replaces.get()
+    }
+
+    pub(crate) fn replace(&mut self, old: u64) {
+        self.mp_mut().replaces = Replaces::of(old);
+    }
+
+    /// Takes the replacement once the peer uses this attachment.
+    pub(crate) fn take_replaces(&mut self) -> Option<u64> {
+        let old = self.replaces()?;
+        self.peer_evidence().then(|| {
+            self.mp_mut().replaces = Replaces::NONE;
+            old
+        })
+    }
+
+    /// Since when another inbound pipe shows that the silence of this one is
+    /// its own.
+    pub(crate) fn isolated(&self) -> Option<Instant> {
+        self.mp().isolated
+    }
+
+    /// The first evidence counts until it is withdrawn.
+    pub(crate) fn set_isolated(&mut self, at: Option<Instant>) {
+        let isolated = &mut self.mp_mut().isolated;
+        *isolated = at.map(|at| isolated.unwrap_or(at));
+    }
+
+    /// When bytes or a carrier datagram last arrived on it, or it opened.
+    pub(crate) fn input_at(&self) -> Option<Instant> {
+        self.inp().map(InPipe::input_at)
+    }
+
+    pub(crate) fn input_arrived(&mut self, now: Instant) {
+        if let Some(p) = &mut self.inp {
+            p.input_arrived(now);
+        }
+    }
+
+    /// Whether its pair still has to show that it receives.
+    pub(crate) fn unheard(&self) -> bool {
+        self.out().is_some_and(OutPipe::unheard)
     }
 
     #[inline]
@@ -455,8 +692,14 @@ impl Attachment {
 
     /// Heap bytes the attachment holds.
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.out.as_ref().map_or(0, OutPipe::heap_bytes)
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        let watch = self.watch.as_deref().map_or(0, size_of_val);
+        #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+        let watch = 0;
+        watch
+            + self.out.as_ref().map_or(0, OutPipe::heap_bytes)
             + self.inp.as_ref().map_or(0, InPipe::heap_bytes)
+            + self.usage.as_deref().map_or(0, size_of_val)
             + self.mp.as_deref().map_or(0, |m| {
                 size_of::<AttMp>()
                     + m.tier.heap_bytes()
@@ -483,34 +726,81 @@ impl Attachment {
         (self.joiner_local, self.mp().fate_group)
     }
 
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn physical_connection(&self) -> Option<&super::super::CarrierConnId> {
-        self.mp().physical_connection.as_deref()
+        self.watch.as_deref()?.connection.as_ref()
+    }
+
+    #[cfg(not(all(any(feature = "tokio", feature = "blocking"), not(loom))))]
+    #[expect(clippy::unused_self, reason = "only a driver has carriers to name")]
+    pub(crate) const fn physical_connection(&self) -> Option<&super::super::CarrierConnId> {
+        None
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn set_physical_connection(&mut self, connection: super::super::CarrierConnId) {
-        let physical = &mut self.mp_mut().physical_connection;
-        if let Some(current) = physical {
-            **current = connection;
-        } else {
-            *physical = Some(Box::new(connection));
+        self.watch.get_or_insert_default().connection = Some(connection);
+    }
+
+    /// The connection under the pipe, as statistics name it: pipes that share
+    /// one have the same.
+    pub(crate) fn carrier_id(&self) -> Option<&super::super::CarrierConnId> {
+        #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+        if let Some(counters) = self.counters() {
+            return Some(&counters.carrier);
         }
+        self.physical_connection()
+    }
+
+    /// The carrier can move to another network path.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn set_route(
+        &mut self,
+        cache: &std::sync::Arc<crate::driver::carrier_stats::Cache>,
+    ) {
+        self.watch.get_or_insert_default().route = Some((cache.clone(), cache.moves()));
+    }
+
+    /// The carrier's route, if it can move.
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn route(&self) -> Option<&crate::driver::carrier_stats::Cache> {
+        Some(&self.watch.as_deref()?.route.as_ref()?.0)
+    }
+
+    /// Whether the carrier moved since the last call.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn moved(&mut self) -> bool {
+        self.watch
+            .as_deref_mut()
+            .and_then(|watch| watch.route.as_mut())
+            .is_some_and(|(cache, seen)| {
+                let moves = cache.moves();
+                std::mem::replace(seen, moves) != moves
+            })
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn set_counters(&mut self, counters: CarrierCounters) {
-        self.mp_mut().counters = Some(Box::new(counters));
+        self.watch.get_or_insert_default().counters = Some(counters);
     }
 
-    /// The counter samples of the physical carrier this endpoint sends on.
+    /// The samples so far were of a carrier that is gone.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn forget_samples(&mut self) {
+        if let Some(watch) = self.watch.as_deref_mut() {
+            watch.counters = None;
+        }
+    }
+
+    /// The counter samples of its physical carrier.
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn counters(&self) -> Option<&CarrierCounters> {
-        self.mp().counters.as_deref()
+        self.watch.as_deref()?.counters.as_ref()
     }
 
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn counters_mut(&mut self) -> Option<&mut CarrierCounters> {
-        self.mp.as_deref_mut()?.counters.as_deref_mut()
+        self.watch.as_deref_mut()?.counters.as_mut()
     }
 
     pub(crate) fn replica_domain(&self) -> Option<std::num::NonZeroU64> {
@@ -558,14 +848,20 @@ impl Attachment {
         self.mp().seq
     }
 
-    /// Our join was confirmed, with `refusals` of our joins refused in a
-    /// row before it: a request for the peer's direction changed while
-    /// JOINING goes out with its latest value only.
-    pub(crate) fn join_confirmed(&mut self, refusals: u32) {
+    /// Our join may start, after `round` rounds of refusals.
+    pub(crate) fn join_started(&mut self, round: u32) {
+        self.mp_mut().join_round = round;
+    }
+
+    /// Our join was confirmed after `round` rounds of refusals: a request
+    /// for the peer's direction changed while JOINING goes out with its
+    /// latest value only. Returns whether the join started in this round.
+    pub(crate) fn join_confirmed(&mut self, round: u32) -> bool {
         let m = self.mp_mut();
-        m.refusals_at_join = refusals;
         m.joined = true;
+        m.join_kept = m.join_round == round;
         m.tier.keep_latest_request();
+        m.join_kept
     }
 
     /// The record mode, fixed by its handshake.
@@ -588,9 +884,14 @@ impl Attachment {
         self.mp_mut().mode = Some(mode);
     }
 
-    /// Our joins refused in a row before this one was confirmed.
-    pub(crate) fn refusals_at_join(&self) -> u32 {
-        self.mp().refusals_at_join
+    /// The refusal round our join was allowed to start in.
+    pub(crate) fn join_round(&self) -> u32 {
+        self.mp().join_round
+    }
+
+    /// Whether our join was confirmed in the round it started in.
+    pub(crate) fn join_kept(&self) -> bool {
+        self.mp().join_kept
     }
 
     /// Marks the attachment failed: `false` when it had failed already. A
@@ -612,6 +913,18 @@ impl Attachment {
     /// Records why the attachment failed (the first cause stays).
     pub(crate) fn set_failure(&mut self, cause: crate::proto::session::PipeFailure) {
         self.mp_mut().failure.get_or_insert(cause);
+    }
+
+    /// Gives the cause behind the peer's `PIPE_ABANDON`.
+    #[cfg(any(feature = "blocking", feature = "tokio"))]
+    pub(crate) fn replace_notice(&mut self, cause: crate::proto::session::PipeFailure) {
+        let failure = &mut self.mp_mut().failure;
+        if matches!(
+            failure,
+            Some(crate::proto::session::PipeFailure::Abandoned(_))
+        ) {
+            *failure = Some(cause);
+        }
     }
 
     /// Why the attachment failed, once it did.
@@ -838,6 +1151,7 @@ impl Attachment {
             return false;
         }
         m.abandon_received = Some(code);
+        m.retire_at = None;
         true
     }
 
@@ -1037,12 +1351,5 @@ impl Attachment {
         self.out
             .as_ref()
             .is_some_and(OutPipe::graceful_shutdown_pending)
-    }
-
-    pub(crate) fn displaceable(&self, local: bool) -> bool {
-        self.joiner_local() == local
-            && !self.unattached()
-            && !self.deferred()
-            && !self.graceful_shutdown_pending()
     }
 }

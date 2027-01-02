@@ -31,14 +31,18 @@ The carrier wires:
 - the connection's TLS 1.3 exporter, for `config.multipath.pipe_auth` with `exporter: true` and for
   Bound joins (none when the handshake was not complete, as with
   0-RTT);
-- flow control for lanes: the peer may open `LaneWindows::lanes` lanes at once,
-  and the connection's receive window covers that many stream windows and a
-  pipe's own; with a listener the window is charged to its memory budget;
+- flow control: the peer may open `LaneWindows::lanes` lanes at once. A stream
+  may have up to `LaneWindows::stream_window` (16 MiB by default) in flight; the
+  connection's receive window starts smaller and grows while it holds the peer
+  back, up to `LaneWindows::max_receive_window`, charged to the listener's
+  memory budget, or to the sessions on the connection without a listener;
 - QUIC datagrams as the datagram channel of its pipes: a session with
   datagrams enabled sends each datagram that fits one there instead of in a
   record when the peer negotiated it, so that a lost packet loses that
   datagram rather than delaying the ones after it; `Options::transport_config`
   enables them;
+- datagrams and path MTU discovery up to `LaneWindows::max_udp_payload` bytes of
+  UDP payload (1452 by default); raise it on networks with larger frames;
 - failure signalling: a stream zmux drops without ending it is reset (or
   stopped) with `ZMUX_CARRIER_FAILED`, never ended with a FIN.
 

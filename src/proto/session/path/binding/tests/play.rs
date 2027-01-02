@@ -127,7 +127,7 @@ impl Play<'_> {
                 z.next += f.messages.map_or(Duration::ZERO, |(every, _)| every);
             }
             if z.written < z.ready {
-                let part = &self.zero[..z.ready - z.written];
+                let part = &self.zero[..self.zero.len().min(z.ready - z.written)];
                 z.written += x.end[0].write(z.key, part).unwrap();
             }
             if f.fin && !z.finished && z.written == f.total() {

@@ -127,7 +127,7 @@ async fn events_report_a_session_from_start_to_end() {
     let established = |e: &HostEvent| matches!(e, HostEvent::Trace { session, record: TraceRecord::Established } if *session == id);
     while !established(&next(&events).await) {}
     while !established(&next(&first).await) {}
-    let () = session.close(zmux::VarInt::ZERO, b"").await;
+    session.close(zmux::VarInt::ZERO, b"").await.unwrap();
     let closed = |e: &HostEvent| matches!(e, HostEvent::Trace { session, record: TraceRecord::Closed(_) } if *session == id);
     while !closed(&next(&events).await) {}
     // Closed by the reader: nothing more, at once.

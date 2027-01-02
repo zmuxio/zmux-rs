@@ -6,7 +6,6 @@ use super::{BS, MS, config, join, pump};
 use crate::proto::frame::Dir;
 use crate::proto::listener::{ListenerConfig, ListenerCore};
 use crate::proto::seal::RecordMode;
-use crate::proto::session::estimator::ReplayEstimates;
 use crate::proto::session::pipes::{DirectionState, OutPipe};
 use crate::proto::session::{
     CoreEvent, OutboundState, PipeEnd, PipeHalf, PipeHealthReason, PipeId, PipeOptions, PipeWrite,
@@ -126,7 +125,7 @@ impl Replay {
                 .insert(id, replay.core.out_ref(id.get()).unwrap().pings_sent());
             replay
                 .base_suspects
-                .insert(id, replay.core.pipe_info(id).unwrap().suspect_count);
+                .insert(id, replay.core.pipe_diagnostics(id).unwrap().suspect_count);
             replay.estimates(id, pipe);
         }
         replay
@@ -140,19 +139,9 @@ impl Replay {
         let srtt = us(&args["srtt_us"]);
         let jitter = us(&args["rttvar_us"]);
         let eta = us(&args["eta_us"]);
-        let est = self.core.out_mut(id.get()).unwrap().est_mut();
-        est.srtt = srtt;
-        est.rttvar = jitter;
-        let deviation = args
-            .get("deviation_us")
-            .map_or_else(|| est.replay().map_or(jitter, |prior| prior.deviation), us);
-        est.fixture.get_or_insert_with(Box::default).replay = Some(ReplayEstimates {
-            srtt,
-            rttvar: jitter,
-            eta,
-            deviation,
-        });
-        self.core.views_changed();
+        let deviation = args.get("deviation_us").map(us);
+        self.core
+            .fixture_replay_estimates(id, srtt, jitter, eta, deviation);
     }
 
     fn collect_health(&mut self) {
@@ -328,7 +317,9 @@ fn probe(replay: &mut Replay, pipe: &str, record: &str) {
 
 #[test]
 fn relative_stall_and_repair_rank_different_paths() {
-    let mut replay = Replay::new(&three_paths());
+    let mut setup = three_paths();
+    setup["pipes"][2]["eta_us"] = json!(50_000);
+    let mut replay = Replay::new(&setup);
     let p = replay.ids["p"];
     let q = replay.ids["q"];
     let r = replay.ids["r"];
@@ -344,7 +335,7 @@ fn relative_stall_and_repair_rank_different_paths() {
         Some((replay.start + MS * 360, PipeHealthReason::AckStall))
     );
     replay.quiesce();
-    replay.advance(replay.start + MS * 110);
+    replay.advance(replay.start + MS * 125);
     replay.quiesce();
     assert_eq!(replay.events[0]["pipe"], "r");
     assert_eq!(replay.events[0]["mode"], "opportunistic");
@@ -472,6 +463,8 @@ fn relative_stall_needs_a_cheaper_reference() {
         probe(&mut replay, "q", "q1");
         replay.advance(replay.start + MS * 10);
         replay.ack(q, "q1");
+        // It has not proven a rate yet, so the bytes may take long.
+        replay.core.out_mut(p.get()).unwrap().show_pace(0, MS);
         let out = replay.core.out_ref(p.get()).unwrap();
         let absolute = replay.core.absolute_stall_limit(out);
         assert!(absolute > MS * 250);
@@ -616,14 +609,16 @@ fn relative_stall_scheduling_penalty_preserves_health_and_stable_coverage() {
     let mut replay = Replay::new(&slow_prefix_setup());
     let p = replay.ids["p"];
     open_prefix(&mut replay);
+    let placeable = |core: &SessionCore| core.pipe_stats(p).unwrap().send.unwrap().accepts_new_data;
+    assert!(placeable(&replay.core));
     let before = replay.core.pipe_health(p).unwrap();
     let covered = replay.core.coverage_except(&[]);
     replay.core.out_mut(p.get()).unwrap().penalize().unwrap();
+    replay.core.views_changed();
     replay.core.sync_pipe_health(p.get());
     let after = replay.core.pipe_health(p).unwrap();
     assert_eq!(before.send, after.send);
-    assert!(before.eligible_for_new_data);
-    assert!(!after.eligible_for_new_data);
+    assert!(!placeable(&replay.core));
     assert_eq!(replay.core.coverage_except(&[]), covered);
     replay.collect_health();
     assert!(
@@ -634,27 +629,31 @@ fn relative_stall_scheduling_penalty_preserves_health_and_stable_coverage() {
     assert!(replay.member_faults.is_empty());
 }
 
+/// A copy waits for what the delay of the acknowledgements may hide, and no
+/// estimate of the source made later moves that.
 #[test]
-fn relative_stall_repair_uses_the_frozen_source_confirmation_deadline() {
+fn relative_stall_repair_allows_for_delayed_acknowledgements() {
     let mut setup = slow_prefix_setup();
-    let slow = setup["pipes"][0].clone();
-    setup["pipes"][0] = json!({
-        "id":"p", "srtt_us":50_000, "rttvar_us":5_000, "eta_us":40_000, "deviation_us":0
+    setup["pipes"][1] = json!({
+        "id":"q", "srtt_us":10_000, "rttvar_us":500, "eta_us":5_000
     });
     let mut replay = Replay::new(&setup);
     let (p, q) = (replay.ids["p"], replay.ids["q"]);
     open_prefix(&mut replay);
     probe(&mut replay, "q", "q1");
-    replay.advance(replay.start + MS * 40);
+    replay.advance(replay.start + MS * 20);
+    let mut slow = setup["pipes"][0].clone();
+    slow["srtt_us"] = json!(12_000_000);
     replay.estimates(p, &slow);
-    replay.advance(replay.start + MS * 80);
     replay.ack(q, "q1");
     replay.quiesce();
-    assert_eq!(replay.core.opp_deadline(), Some(replay.start + MS * 90));
-    replay.advance(replay.start + MS * 90);
+    replay.advance(replay.start + MS * 54);
+    replay.quiesce();
+    assert!(replay.events.is_empty(), "{:?}", replay.events);
+    replay.advance(replay.start + MS * 55);
     replay.quiesce();
     assert_eq!(replay.events[0]["mode"], "opportunistic");
-    assert_eq!(replay.events[0]["at_us"], 90_000);
+    assert_eq!(replay.events[0]["at_us"], 55_000);
 }
 
 // Hand the recovery probe to the writer but let each test control when

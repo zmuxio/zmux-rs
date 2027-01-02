@@ -273,9 +273,9 @@ async fn run(sc: &Scenario) {
         first_at(0.9),
         jain,
         client.info().rtt.map(|r| r.as_micros()),
-        stats.bytes_sent as f64 / 1e6,
+        stats.send.bytes_sent as f64 / 1e6,
     );
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 fn main() {

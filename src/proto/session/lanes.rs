@@ -68,6 +68,9 @@ impl SessionCore {
         let attached = self
             .out_mut(lane.pipe.0)
             .is_some_and(|o| o.lane_attached(lane.lane.0, framing));
+        if attached {
+            self.lane_coverage_changed(lane.pipe.0, now);
+        }
         if attached && let Some(at) = self.now.checked_add(self.config.join_wait()) {
             self.lane_open_timers
                 .get_or_insert_default()
@@ -95,10 +98,15 @@ impl SessionCore {
         self.out_ref(pipe.0)?.lanes()?.copy_lane()
     }
 
-    /// The peer's `initial_max_streams_bidi`, once its parameters arrived: a
-    /// stream carrier's lanes on this session are at most half of it.
+    /// The peer's initial bidirectional stream credit.
     pub fn peer_initial_streams_bidi(&self) -> Option<u64> {
         self.peer_tp.as_ref().map(|t| t.streams_bidi)
+    }
+
+    #[cfg(all(feature = "tokio", not(loom)))]
+    pub(crate) fn remaining_bidi_credit(&self) -> u64 {
+        let local = self.streams.local_dir(super::BIDI);
+        local.peer_max.saturating_sub(local.reserved)
     }
 
     /// The driver did not open lane `lane` this time, which is no refusal:
@@ -214,6 +222,7 @@ impl SessionCore {
             return;
         };
         if o.refuse_lane(n) {
+            self.lane_coverage_changed(pipe, now);
             self.cancel_lane_open(super::PipeId(pipe).lane(n));
             return;
         }
@@ -238,11 +247,11 @@ impl SessionCore {
     /// pipe).
     pub(super) fn lane_write(&mut self, pipe: u64, n: u64, write: &super::PipeWrite, now: Instant) {
         self.tick(now);
-        if write.end.is_none() {
-            return;
+        if let Some(l) = self.out_mut(pipe).and_then(OutPipe::lanes_mut) {
+            l.write_progress(n, write, now);
         }
-        if let Some(o) = self.out_mut(pipe) {
-            o.lane_write(n, write.refused, now);
+        if write.refused {
+            self.refresh_waiting();
         }
     }
 
@@ -325,6 +334,7 @@ impl SessionCore {
                 .out_mut(lane.pipe.0)
                 .is_some_and(|o| o.refuse_lane(lane.lane.0))
             {
+                self.lane_coverage_changed(lane.pipe.0, now);
                 self.push_event(CoreEvent::ResetLane(lane));
             }
         }
@@ -440,8 +450,7 @@ impl SessionCore {
         if self.on_lane_zero(key) {
             return LanePlace::Lane(n);
         }
-        let has_data_lane = lanes.iter().any(|(m, _)| lanes.data_lane(m));
-        if n == 0 && lanes.bound(key) == Some(0) && has_data_lane {
+        if n == 0 && lanes.bound(key) == Some(0) && lanes.has_data_lane() {
             return LanePlace::Wait { open: false };
         }
         if !self.closing_for_lanes()
@@ -466,6 +475,7 @@ impl SessionCore {
             && let Some(l) = self.out_mut(self.tx).and_then(OutPipe::lanes_mut)
         {
             l.note(key);
+            self.streams.touch(key);
         }
     }
 
@@ -519,14 +529,18 @@ impl SessionCore {
             .filter(|o| o.state() != OutState::Failed)
             .all(|o| {
                 (o.zero_covered() && o.lanes().is_none_or(OutLanes::others_covered))
-                    || self.replaced_stream_copies(o)
+                    || self.repeated_elsewhere(o)
             })
     }
 
-    /// An ACK of an earlier record can restore a suspect pipe. Check the
-    /// stream ranges and FIN independently of the pipe's current state.
-    fn replaced_stream_copies(&self, out: &OutPipe) -> bool {
-        let mut replaced = false;
+    /// Whether `CONNECTION_CLOSE` need not wait for `out`: acknowledgements on
+    /// other pipes cover the stream data it carries. An ACK of an earlier
+    /// record can restore a suspect pipe that carries such data. While the
+    /// pipe is suspect beside one that takes its repeats, records without
+    /// stream data are not waited for either.
+    fn repeated_elsewhere(&self, out: &OutPipe) -> bool {
+        let mut replaced =
+            out.state() == OutState::Suspect && self.atts.outs().any(OutPipe::may_carry);
         for (_, frame) in out.retained_frames() {
             if let SentFrame::Stream {
                 key, off, len, fin, ..
@@ -728,61 +742,26 @@ impl SessionCore {
                 .is_some_and(|n| n != self.tx_lane)
     }
 
-    /// Whether `key`'s sending part owes a control frame: a
-    /// `STREAM_DATA_BLOCKED` or its reset.
+    /// The first sending direction with control work bound to this lane.
+    pub(super) fn bound_control(&self, o: &OutPipe, n: u64) -> Option<StreamKey> {
+        if self.is_multipath() {
+            return None;
+        }
+        let lanes = o.lanes()?;
+        (0..lanes.bound_on(n))
+            .filter_map(|i| lanes.bound_key(n, i))
+            .find(|&key| self.send_ctrl_owed(key))
+    }
+
+    /// Whether a blocked report or reset can be written for this direction.
     fn send_ctrl_owed(&self, key: StreamKey) -> bool {
         self.streams.send(key).is_some_and(|send| {
-            send.blocked_at.is_some() || send.cold().reset.is_some_and(|r| !r.written)
+            send.blocked_at.is_some()
+                || send.cold().reset.is_some_and(|r| {
+                    !r.written && send.reset_reliable().is_none_or(|end| end <= send.offset)
+                })
         })
     }
-}
-
-/// The positions of the lanes of a pipe's directions, by lane number;
-/// empty when neither direction has lanes.
-pub(super) fn lane_infos(
-    o: Option<&OutPipe>,
-    i: Option<&super::pipes::InPipe>,
-    acknowledgements: bool,
-) -> Vec<super::LaneStats> {
-    fn at(lanes: &mut Vec<super::LaneStats>, n: u64) -> &mut super::LaneStats {
-        let k = match lanes.binary_search_by_key(&n, |l| l.lane.0) {
-            Ok(k) => k,
-            Err(k) => {
-                lanes.insert(
-                    k,
-                    super::LaneStats {
-                        lane: super::Lane(n),
-                        position_sent: None,
-                        position_acked: None,
-                        position_received: None,
-                    },
-                );
-                k
-            }
-        };
-        &mut lanes[k]
-    }
-    let out = o.and_then(OutPipe::lanes);
-    let inp = i.filter(|p| p.lane_count() > 1);
-    if out.is_none() && inp.is_none() {
-        return Vec::new();
-    }
-    let mut lanes: Vec<super::LaneStats> = Vec::new();
-    if let Some(o) = o {
-        let numbers =
-            std::iter::once(0).chain(out.into_iter().flat_map(|l| l.iter().map(|(n, _)| n)));
-        for n in numbers {
-            let x = at(&mut lanes, n);
-            x.position_sent = Some(o.sent_on(n));
-            x.position_acked = acknowledgements.then(|| o.acked_on(n));
-        }
-    }
-    if let Some(p) = i {
-        for (n, pos) in p.lane_positions() {
-            at(&mut lanes, n).position_received = Some(pos);
-        }
-    }
-    lanes
 }
 
 /// Where a stream direction writes on a pipe now ([`SessionCore::lane_place`]).
@@ -848,20 +827,24 @@ mod close_tests {
         s.peer_tp.as_mut().unwrap().max_idle_timeout = Some(Duration::from_secs(idle));
         let start = s.now;
         let out = s.out_mut(2).unwrap();
-        out.batch_sent(0, 10, 1, Some(10), 0);
-        out.mp_batch_sent(0, true, None, start);
-        let last = out.sent_on(0);
+        // One record for each acknowledgement, and one that stays uncovered.
+        let records = advances.len() + usize::from(!covered);
+        let ends: Vec<u64> = (0..records)
+            .map(|_| {
+                out.batch_sent(0, 10, 1, Some(10), 0);
+                out.mp_batch_sent(0, true, None, start, &[]);
+                out.sent_on(0)
+            })
+            .collect();
         let at = |ms| start + Duration::from_millis(ms);
         if bounded {
             s.close_bounded(VarInt::ZERO, b"", start);
         } else {
             s.close(VarInt::ZERO, b"", start);
         }
-        let mut pos = last - 10;
-        for &ms in advances {
+        for (&ms, &pos) in advances.iter().zip(&ends) {
             s.handle_timeout(at(ms));
             assert!(s.close_waiting(), "early close at {ms}");
-            pos = if covered && ms == end { last } else { pos + 1 };
             s.process_ack(2, 0, pos, Duration::ZERO, None, at(ms));
         }
         if !covered {

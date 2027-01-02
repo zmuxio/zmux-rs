@@ -74,7 +74,7 @@ impl Download {
                 ..Default::default()
             },
             timeouts: crate::TimeoutsConfig {
-                max_idle_timeout: Some(Duration::from_secs(600)),
+                max_idle_timeout: Some(Duration::from_secs(10 * 60)),
                 ..Default::default()
             },
 
@@ -235,16 +235,9 @@ fn download_reports_ride_the_data_records_end_to_end() {
             .is_some_and(|r| r.stream && !r.ack),
         "{records:?}"
     );
-    let quality = pair
-        .peer
-        .pipe_info(PipeId(0))
-        .unwrap()
-        .receive_quality
-        .unwrap();
-    let delivery = quality.delivery.expect("peer delivery");
-    assert_eq!(delivery.source, QualitySource::Peer);
-    assert!(delivery.value.bytes > 0);
-    assert_eq!(quality.last_accepted_batch_sequence, reports as u64);
+    let received = &pair.peer.peer_quality.as_ref().unwrap().received[&0];
+    assert!(received.delivery.expect("peer delivery").value.bytes > 0);
+    assert_eq!(received.sequence, reports as u64);
 }
 
 /// Bulk data that fills its records leaves room for the report that is due, unless a shaper
@@ -295,6 +288,10 @@ fn full_record(shape: impl Fn(&mut SessionCore), reports: bool) {
         valid_for: DEFAULT_REPORT_AGE,
     };
     pair.local.observe_delivery(0, sample, false);
+    // A pipe without a known rate takes less than a record at a time.
+    let est = pair.local.out_mut(0).unwrap().est_mut();
+    est.serve(1 << 30, pair.now);
+    pair.local.views_changed();
     pair.local.write(key, &vec![7; 400_000]).unwrap();
     pair.local_records.clear();
     pair.pump();
@@ -438,7 +435,7 @@ fn a_second_report_in_a_record_is_discarded() {
     ];
     deliver(&mut core, 0, &frames, now);
     assert!(core.error().is_none());
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
 }
 
 fn report_frames<'a>(entries: &'a [PipeQualityEntry], ack: &'a [PipeAckEntry]) -> [Frame<'a>; 2] {
@@ -470,9 +467,9 @@ fn a_report_in_an_attachments_first_record_is_discarded() {
     let (mut core, now) = quality_core_with_attachment();
     deliver(&mut core, 3, &report_frames(&REPORT, &ACK), now);
     assert!(core.error().is_none());
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
     deliver(&mut core, 3, &report_frames(&REPORT, &ACK), now);
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
 }
 
 #[test]
@@ -488,7 +485,7 @@ fn a_report_in_a_nonzero_lanes_first_record_is_discarded() {
         pipe_id: lane.pipe.0,
         lane: lane.lane.0,
     };
-    assert_eq!(pair.local.stats().peer_quality.discards, 0);
+    assert_eq!(pair.local.diagnostics().quality_reports_discarded, 0);
     deliver_at(
         &mut pair.local,
         lane,
@@ -498,7 +495,7 @@ fn a_report_in_a_nonzero_lanes_first_record_is_discarded() {
         ],
         pair.now,
     );
-    assert_eq!(pair.local.stats().peer_quality.discards, 1);
+    assert_eq!(pair.local.diagnostics().quality_reports_discarded, 1);
 }
 
 /// A `PIPE_QUALITY` alone in a record of carrier early data (0-RTT) is
@@ -514,7 +511,7 @@ fn a_report_in_early_data_is_discarded() {
         now,
     );
     assert!(core.error().is_none());
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
 }
 
 /// In early data the report is dropped and its record's other permitted
@@ -530,10 +527,10 @@ fn early_data_drops_only_the_report() {
     ];
     deliver(&mut core, 0, &frames, now);
     assert!(core.error().is_none());
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
     core.set_carrier_early_data(false);
     deliver(&mut core, 0, &report_frames(&REPORT, &ACK), now);
-    assert_eq!(core.stats().peer_quality.discards, 1);
+    assert_eq!(core.diagnostics().quality_reports_discarded, 1);
 }
 
 #[test]
@@ -614,11 +611,38 @@ fn denied_minimum_does_not_stop_ack_or_publish_a_partial_window() {
     let q = &core.peer_quality.as_ref().unwrap().received[&0].lanes[&0];
     assert_eq!(q.previous, Some(at(20)));
     let window = core.queue_delay_window();
-    assert!(q.projection(0, at(109), window).is_none());
+    assert!(q.projection(at(109), window).is_none());
     assert_eq!(
-        q.projection(0, at(110), window).unwrap().value.delay,
+        q.projection(at(110), window).unwrap().delay,
         Duration::from_micros(1)
     );
+}
+
+/// Another path's delays are compared among themselves only.
+#[test]
+fn a_changed_path_restarts_the_ack_timing() {
+    let (mut core, zero) = quality_core(quality_config(), true, None);
+    let at = |ms| zero + Duration::from_millis(ms);
+    let push = |core: &mut SessionCore, ms: u64, stamp_ms: u64| {
+        let ack = PipeAck::new(&ACK).with_ack_time(stamp_ms * 1000);
+        deliver(core, 0, &[Frame::PipeAck(ack)], at(ms));
+    };
+    let delay = |core: &SessionCore, ms| {
+        let lane = &core.peer_quality.as_ref().unwrap().received[&0].lanes[&0];
+        let sample = lane.projection(at(ms), core.queue_delay_window());
+        (sample.map(|s| s.delay), lane.generation)
+    };
+    push(&mut core, 10, 10);
+    push(&mut core, 30, 20);
+    let (known, generation) = delay(&core, 30);
+    assert_eq!(known, Some(Duration::from_millis(10)));
+    core.path_migrated(PipeId(0), at(30));
+    assert_eq!(delay(&core, 30), (None, generation + 1));
+    // The new path takes 80 ms longer, which is no queue.
+    push(&mut core, 120, 30);
+    assert_eq!(delay(&core, 120), (None, generation + 1));
+    push(&mut core, 130, 40);
+    assert_eq!(delay(&core, 130), (Some(Duration::ZERO), generation + 1));
 }
 
 /// A session that sends on pipes 3 and 5, for the loss in its reports.
@@ -729,6 +753,37 @@ impl Sender {
     }
 }
 
+#[test]
+fn loss_report_delay_uses_the_sampler_clock() {
+    let mut s = Sender::new();
+    let carrier = TestCarrier::new(CarrierSource::Quinn);
+    let native = s.zero;
+    s.zero += Duration::from_secs(6 * 3600);
+    carrier.publish(0, 0, native);
+    s.at(0);
+    s.core.set_pipe_counters(PipeId(3), carrier.cache());
+    carrier.publish(100, 4, native + BATCH_GAP);
+    carrier
+        .cache()
+        .set_now(native + Duration::from_millis(1250));
+    s.at(1250);
+    assert_eq!(s.losses(), [(3, 1000, 250, 100, 4)]);
+}
+
+#[test]
+fn idle_quic_loss_correction_updates_the_committed_baseline() {
+    let mut s = Sender::new();
+    let carrier = TestCarrier::new(CarrierSource::Quinn);
+    carrier.publish(0, 0, s.at(1000));
+    s.core.set_pipe_counters(PipeId(3), carrier.cache());
+    carrier.publish(100, 10, s.at(2000));
+    assert_eq!(s.losses(), [(3, 1000, 0, 100, 10)]);
+    carrier.publish(100, 6, s.at(3000));
+    assert_eq!(s.losses(), []);
+    carrier.publish(200, 11, s.at(4000));
+    assert_eq!(s.losses(), [(3, 2000, 0, 100, 5)]);
+}
+
 /// The baseline lives as long as a pipe uses the carrier; a carrier attached
 /// again starts at its sample of that moment.
 #[test]
@@ -814,10 +869,7 @@ fn acknowledged_bytes_request_a_sample_in_the_background() {
         answers.lock().unwrap().recv_timeout(LIMIT).ok()
     });
     let cache = carrier.cache();
-    let counts = |sent, lost| crate::CarrierCounts::Quic {
-        packets_sent: sent,
-        packets_lost: lost,
-    };
+    let counts = |sent, lost| crate::CarrierCounters::new(crate::LossUnit::QuicPackets, sent, lost);
     let completed = |at: Instant| {
         let limit = Instant::now() + LIMIT;
         while cache
@@ -837,6 +889,7 @@ fn acknowledged_bytes_request_a_sample_in_the_background() {
     };
 
     let first = s.at(1000);
+    cache.set_now(first);
     s.core.set_pipe_counters(PipeId(0), cache);
     queries.recv_timeout(LIMIT).expect("sampled when attached");
     answer.send(counts(0, 0)).unwrap();
@@ -845,6 +898,7 @@ fn acknowledged_bytes_request_a_sample_in_the_background() {
     let position = acknowledge(&mut s);
     assert_eq!(s.sample_due(0), first + BATCH_GAP);
     let second = s.at(2000);
+    cache.set_now(second);
     s.core
         .process_ack(0, 0, position, Duration::ZERO, None, second);
     assert_eq!(s.sample_due(0), second, "no new bytes acknowledged");
@@ -854,7 +908,7 @@ fn acknowledged_bytes_request_a_sample_in_the_background() {
     assert_eq!(s.losses(), [], "the query is still in flight");
     answer.send(counts(50, 5)).unwrap();
     completed(second);
-    s.at(3000);
+    cache.set_now(s.at(3000));
     let (entries, losses) = s.write(usize::MAX).expect("a loss is due");
     assert_eq!(entries, []);
     assert_eq!(losses[0].delay, 1_000_000);
@@ -865,7 +919,8 @@ fn acknowledged_bytes_request_a_sample_in_the_background() {
     acknowledge(&mut s);
     // That asked for nothing: a later read starts the next query.
     let read = s.at(5500);
-    let _ = cache.refresh(read);
+    cache.set_now(read);
+    let _ = cache.refresh();
     queries.recv_timeout(LIMIT).expect("sampled for the reader");
     answer.send(counts(60, 5)).unwrap();
     completed(read);
@@ -973,11 +1028,9 @@ fn losses_are_ordered_by_their_carrier() {
     }
     let est = core.out_mut(0).unwrap().est_mut();
     est.rtt_sample(Duration::from_millis(100), Duration::ZERO, false, now);
-    let view = |core: &SessionCore, pipe| {
-        core.pipe_info(PipeId(pipe))
-            .unwrap()
-            .receive_quality
-            .unwrap()
+    let accepted = |core: &SessionCore, pipe| {
+        let state = core.peer_quality.as_deref().unwrap();
+        state.received.get(&pipe).map_or(0, |r| r.sequence)
     };
     for (sequence, pipe_id, sent, seen) in [
         (2, 5, 20, 20),
@@ -1001,12 +1054,12 @@ fn losses_are_ordered_by_their_carrier() {
             now,
         );
         for pipe in [3, 5] {
-            assert_eq!(view(&core, pipe).physical_loss.unwrap().value.sent, seen);
+            assert_eq!(seen_loss(&core, pipe).unwrap().0, seen);
         }
     }
-    assert_eq!(view(&core, 3).last_accepted_batch_sequence, 0);
+    assert_eq!(accepted(&core, 3), 0);
     deliver(&mut core, 0, &report_frames(&REPORT, &ACK), now);
-    assert_eq!(view(&core, 3).last_accepted_batch_sequence, 1);
+    assert_eq!(accepted(&core, 3), 1);
 }
 
 /// Delivers one loss entry of `sent` units for `pipe`.
@@ -1024,9 +1077,9 @@ fn report_loss(core: &mut SessionCore, sequence: u64, pipe: u64, sent: u64, now:
 
 /// The units sent and the carrier of the loss seen on `pipe`.
 fn seen_loss(core: &SessionCore, pipe: u64) -> Option<(u64, Option<CarrierConnId>)> {
-    let quality = core.pipe_info(PipeId(pipe)).unwrap().receive_quality;
-    let loss = quality.unwrap().physical_loss?.value;
-    Some((loss.sent, loss.connection))
+    let stats = core.pipe_stats(PipeId(pipe)).unwrap();
+    let loss = stats.receive.unwrap().loss.get()?;
+    Some((loss.sent, loss.carrier_id))
 }
 
 /// Pipes of unknown carriers keep their losses and sequences apart, and leave

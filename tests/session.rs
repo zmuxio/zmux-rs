@@ -417,7 +417,7 @@ async fn ping_measures_rtt() {
     let (a, b) = (a.unwrap(), b.unwrap());
     assert!(client.info().rtt.is_some());
     assert!(a <= Duration::from_secs(1) && b <= Duration::from_secs(1));
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     assert!(client.observation().ping().await.is_err());
 }
 
@@ -724,6 +724,8 @@ async fn the_tracer_sees_events_in_order_and_the_end_last() {
                 zmux::TraceRecord::Established => "established",
                 zmux::TraceRecord::Event(zmux::SessionEvent::GoAwayReceived(_)) => "goaway",
                 zmux::TraceRecord::Closed(_) => "closed",
+                // Comes with a measurement, at any time.
+                zmux::TraceRecord::Event(zmux::SessionEvent::PipeQualityChanged { .. }) => return,
                 _ => "other",
             };
             self.0.lock().unwrap().push(name.into());
@@ -794,7 +796,7 @@ async fn a_shaper_pads_the_records_of_a_session() {
     // The peer has received the FIN. Wait for the local writer to report
     // completion before reading the ledger, including when the carrier woke
     // the peer before returning from its write.
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     let st = client.shaping().stats();
     // The built-in budget has no cover account.
     assert!(st.account("cover").is_none(), "{st:?}");
@@ -906,7 +908,7 @@ fn blocking_a_delayed_first_record_keeps_the_parameters_first() {
         Read::read_to_end(&mut r, &mut back).unwrap();
         assert_eq!(back, b"hello", "all={all}");
         let _session = srv.join().unwrap();
-        client.close(VarInt::ZERO, b"");
+        let _ = client.close(VarInt::ZERO, b"");
     }
 }
 
@@ -928,15 +930,15 @@ async fn session_stats_report_the_meter() {
         .unwrap();
     assert_eq!(server.receive_datagram().await.unwrap(), &b"dgram"[..]);
     let (c, s) = (client.stats(), server.stats());
-    assert_eq!((c.bytes_written, c.datagram_bytes_sent), (5, 5));
-    assert_eq!((s.bytes_read, s.datagram_bytes_received), (5, 5));
+    assert_eq!((c.send.bytes_written, c.datagrams.bytes_sent), (5, 5));
+    assert_eq!((s.receive.bytes_read, s.datagrams.bytes_read), (5, 5));
     let m = server.meter().get();
     assert_eq!(
         (
-            s.bytes_written,
-            s.bytes_read,
-            s.datagram_bytes_sent,
-            s.datagram_bytes_received
+            s.send.bytes_written,
+            s.receive.bytes_read,
+            s.datagrams.bytes_sent,
+            s.datagrams.bytes_read
         ),
         (
             m.bytes_written,
@@ -963,7 +965,7 @@ async fn late_stream_meter_includes_prior_io_and_follows_both_parts() {
     assert_eq!(peer.read_to_end(4).await.unwrap(), b"more");
     drop((send, recv));
     assert_eq!(meter.bytes_written(), 9);
-    assert_eq!(handle.stats().bytes_written, 9);
+    assert_eq!(handle.stats().send.unwrap().bytes_written, 9);
 }
 
 /// A handle that outlives its stream (the sending part
@@ -975,24 +977,23 @@ async fn stream_stats_stay_after_release() {
     send.write_all(b"abc").await.unwrap();
     send.finish().unwrap();
     let (keep, recv) = server.accept_bi().await.unwrap();
-    while keep.stats().bytes_received < 3 {
+    while keep.stats().receive.unwrap().bytes_received < 3 {
         tokio::time::sleep(Duration::from_millis(1)).await;
     }
     recv.reject().unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while server.stats().streams_active != 0 {
+        while server.stats().streams.active != 0 {
             tokio::time::sleep(Duration::from_millis(1)).await;
         }
     })
     .await
     .expect("the session released the stream");
-    let st = keep.stats();
-    assert_eq!(st.bytes_received, 3);
-    assert_eq!(st.bytes_read, 0);
+    let receive = keep.stats().receive.unwrap();
+    assert_eq!((receive.bytes_received, receive.bytes_read), (3, 0));
 }
 
-/// The durations since an event are measured at the
-/// time of the snapshot, not at the session's latest input.
+/// A snapshot carries the time it was taken, not that of the session's
+/// latest input.
 #[tokio::test]
 async fn pipe_stats_are_taken_at_the_current_time() {
     let (client, _server) = pair().await;
@@ -1001,11 +1002,11 @@ async fn pipe_stats_are_taken_at_the_current_time() {
     tokio::time::sleep(Duration::from_millis(1)).await;
     let wait = Duration::from_millis(200);
     tokio::time::sleep(wait).await;
-    let st = client.observation().pipe_stats();
-    let since = st[0].since_last_traffic.expect("a live pipe");
+    let st = client.snapshot().pipes.remove(0);
+    let since = st.at - st.last_traffic_at.expect("a live pipe");
     assert!(since >= wait, "{since:?}");
-    let one = client.pipes()[0].stats().unwrap();
-    assert!(one.since_last_traffic.unwrap() >= wait);
+    let one = client.pipes()[0].stats();
+    assert!(one.at - one.last_traffic_at.unwrap() >= wait);
 }
 
 /// An open that waits for stream credit is counted once in
@@ -1017,13 +1018,13 @@ async fn opens_waiting_for_stream_credit_are_counted() {
     server.max_incoming_streams = 0;
     let (client, _srv) = pair_with(Config::default(), server).await;
     client.open_uni(None).await.unwrap();
-    assert_eq!(client.stats().stream_credit_waits, 0);
+    assert_eq!(client.stats().streams.open_waits, 0);
     let waiting = {
         let c = client.clone();
         tokio::spawn(async move { c.open_bi(None).await.map(|_| ()) })
     };
     tokio::time::timeout(Duration::from_secs(5), async {
-        while client.stats().stream_credit_waits == 0 {
+        while client.stats().streams.open_waits == 0 {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1032,7 +1033,7 @@ async fn opens_waiting_for_stream_credit_are_counted() {
     // Woken again (another command), it is not counted twice.
     client.open_uni(None).await.unwrap();
     tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(client.stats().stream_credit_waits, 1);
+    assert_eq!(client.stats().streams.open_waits, 1);
     waiting.abort();
 }
 
@@ -1091,7 +1092,7 @@ async fn z19_prefix_uses_the_entire_logical_remainder() {
     let hold = send
         .try_reserve(16_384 - 6, 0, Core, &zmux::WriteOptions::default())
         .unwrap();
-    let before = client.stats().memory.reserved_uncommitted;
+    let before = client.diagnostics().memory.reserved_uncommitted;
     for result in [
         send.try_reserve(10, 0, Core, &zmux::WriteOptions::default()),
         send.try_reserve_prefix(10, 7, 0, Core, &zmux::WriteOptions::default()),
@@ -1102,13 +1103,13 @@ async fn z19_prefix_uses_the_entire_logical_remainder() {
         send.try_reserve_prefix(6, 7, 0, Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Impossible)
     ));
-    assert_eq!(client.stats().memory.reserved_uncommitted, before);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, before);
     let grant = send
         .try_reserve_prefix(10, 1, 0, Core, &zmux::WriteOptions::default())
         .unwrap();
     assert_eq!(grant.len(), 6);
-    assert_eq!(client.stats().memory.reserved_uncommitted, before + 6);
-    assert_eq!(client.stats().send_buffered, 0);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, before + 6);
+    assert_eq!(client.stats().send.bytes_unsent, 0);
     assert!(matches!(
         send.try_reserve_prefix(1, 0, 0, Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Impossible)
@@ -1119,7 +1120,7 @@ async fn z19_prefix_uses_the_entire_logical_remainder() {
         .unwrap();
     assert_eq!(grant.commit_copy(b"0123456789"), 6);
     drop(hold);
-    assert_eq!(client.stats().memory.reserved_uncommitted, 0);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 0);
 }
 
 /// Limits `budget` to what is used and holds on `spare` what its session
@@ -1370,17 +1371,17 @@ async fn z19_reservation_split_commit_and_refund() {
             &zmux::WriteOptions { segments: 3 },
         )
         .unwrap();
-    assert_eq!(client.stats().memory.reserved_uncommitted, 16384);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 16384);
     assert_eq!(budget.snapshot().asyncio_queued, 0);
     lease.mark_queued();
-    assert_eq!(client.stats().memory.reserved_uncommitted, 0);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 0);
     assert_eq!(
-        client.stats().memory.asyncio_committed,
+        client.diagnostics().memory.asyncio_committed,
         16384 + overhead as u64
     );
     assert_eq!(budget.snapshot().asyncio_committed, 16384 + overhead as u64);
     assert_eq!(budget.snapshot().asyncio_queued, 16384);
-    assert_eq!(client.stats().send_buffered, 0);
+    assert_eq!(client.stats().send.bytes_unsent, 0);
     assert!(matches!(
         send.try_reserve(1, 0, Attribution::Core, &zmux::WriteOptions::default()),
         Err(ReserveError::Exhausted)
@@ -1408,7 +1409,7 @@ async fn z19_reservation_split_commit_and_refund() {
     let last = lease.split_to(16);
     drop(lease);
     assert_eq!(budget.snapshot().asyncio_committed, 16 + overhead as u64);
-    assert_eq!(client.stats().memory.asyncio_queued, 16);
+    assert_eq!(client.diagnostics().memory.asyncio_queued, 16);
     drop(last);
     assert_eq!(budget.snapshot().asyncio_committed, 0);
     let options = zmux::WriteOptions::default();
@@ -1417,9 +1418,9 @@ async fn z19_reservation_split_commit_and_refund() {
         .await
         .unwrap();
     assert_eq!(budget.snapshot().reserved_uncommitted, 4);
-    assert_eq!(client.stats().memory.reserved_uncommitted, 4);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 4);
     drop(core);
-    assert_eq!(client.stats().memory.reserved_uncommitted, 0);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 0);
     assert_eq!(send.write(b"d").await.unwrap(), 1);
     send.finish().unwrap();
     let (_, mut recv) = server.accept_bi().await.unwrap();
@@ -1501,8 +1502,8 @@ async fn z19_datagram_reservation() {
             .is_pending()
     );
     drop(wait);
-    assert_eq!(client.stats().packet_resource_refusals, 1);
-    assert_eq!(client.stats().datagrams_dropped_send, 0);
+    assert_eq!(client.diagnostics().datagrams.refused_for_memory, 1);
+    assert_eq!(client.stats().datagrams.dropped_sending, 0);
     drop(held);
     budget.set_limit(Some(24 << 20));
     let p = send
@@ -1556,7 +1557,7 @@ async fn z19_datagram_authorizes_context_slot_and_token_once() {
     let limiter = Arc::new(Tokens(AtomicU64::new(0)));
     let mut cfg = datagram_config();
     cfg.datagram.limiter.send = Some(limiter.clone());
-    cfg.datagram.send_queue = 1;
+    cfg.datagram.send_queue = std::num::NonZeroUsize::new(1);
     let (client, server) = pair_with(cfg, datagram_config()).await;
     let (send, _read) = client.open_bi(None).await.unwrap();
     send.pin_id().unwrap();
@@ -1620,13 +1621,13 @@ async fn z19_async_lease_waits_and_refunds_batch_once() {
     let last = permit.split_to(32);
     drop(first);
     assert_eq!(
-        client.stats().memory.asyncio_committed,
+        client.diagnostics().memory.asyncio_committed,
         32 + overhead as u64
     );
     drop(last);
-    assert_eq!(client.stats().memory.asyncio_committed, 0);
+    assert_eq!(client.diagnostics().memory.asyncio_committed, 0);
     drop(permit);
-    assert_eq!(client.stats().memory.asyncio_queued, 0);
+    assert_eq!(client.diagnostics().memory.asyncio_queued, 0);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1763,7 +1764,7 @@ async fn z19_filled_grants_and_owned_bytes() {
         }),
         Err(5)
     );
-    assert_eq!(handle.stats().bytes_written, 0);
+    assert_eq!(handle.stats().send.unwrap().bytes_written, 0);
     let before = budget.snapshot();
     let grant = client
         .try_reserve_datagram(3, zmux::DatagramSendOptions::default())
@@ -1772,7 +1773,7 @@ async fn z19_filled_grants_and_owned_bytes() {
     assert!(reserved.datagram_metadata > before.datagram_metadata);
     assert_eq!(reserved.datagram_backing - before.datagram_backing, 3);
     assert_eq!(reserved.net_releasable, before.net_releasable);
-    let session = client.stats().memory;
+    let session = client.diagnostics().memory;
     assert_eq!(reserved.datagram_backing, session.datagram_backing);
     assert_eq!(reserved.net_releasable, session.net_releasable);
     assert_eq!(grant.commit_with(|_| Err(4)), Err(4));
@@ -1859,7 +1860,7 @@ async fn z19_writer_offer_follows_its_ticket() {
         std::task::Poll::Ready(Ok(1))
     ));
     drop(b);
-    assert_eq!(send.handle().stats().bytes_written, 1);
+    assert_eq!(send.handle().stats().send.unwrap().bytes_written, 1);
 }
 
 #[tokio::test(start_paused = true)]
@@ -1874,7 +1875,7 @@ async fn z19_reservation_cannot_wait_for_its_own_handoff() {
         f.as_mut().poll(&mut cx),
         std::task::Poll::Ready(Err(zmux::ReserveError::Impossible))
     ));
-    assert_eq!(client.stats().memory.reserved_uncommitted, 0);
+    assert_eq!(client.diagnostics().memory.reserved_uncommitted, 0);
     assert!(matches!(
         send.try_reserve(
             1,
@@ -2397,7 +2398,7 @@ async fn datagram_deadline_refunds_an_offer_before_the_next_poll() {
 async fn packet_grants_replace_only_on_commit() {
     use zmux::DatagramWait::{MemoryOnly, QueueAndMemory};
     let mut cfg = datagram_config();
-    cfg.datagram.send_queue = 1;
+    cfg.datagram.send_queue = std::num::NonZeroUsize::new(1);
     let (client, server) = pair_with(cfg, datagram_config()).await;
     let (send, _rx) = client.open_bi(None).await.unwrap();
     send.pin_id().unwrap();
@@ -2456,7 +2457,7 @@ async fn packet_grants_replace_only_on_commit() {
 #[tokio::test(start_paused = true)]
 async fn a_commit_does_not_evict_for_another_pending_grant() {
     let mut cfg = datagram_config();
-    cfg.datagram.send_queue = 2;
+    cfg.datagram.send_queue = std::num::NonZeroUsize::new(2);
     let (client, server) = pair_with(cfg, datagram_config()).await;
     let options = zmux::DatagramSendOptions::default();
     client
@@ -2488,7 +2489,7 @@ async fn peer_close_after_the_reply_preserves_the_local_drain() {
         reply.write_all(b"reply").await.unwrap();
         reply.finish().unwrap();
         assert_eq!(response.read_to_end(16).await.unwrap(), b"reply");
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         server.closing().await;
         server.shutdown(VarInt::ZERO, b"").await.unwrap();
         server.closed().await;
@@ -2527,7 +2528,7 @@ async fn simultaneous_shutdown_preserves_both_finishes() {
 async fn nonzero_peer_close_preserves_the_original_error() {
     for _ in 0..200 {
         let (client, server) = pair().await;
-        client.close(VarInt::from_u32(42), b"bye").await;
+        let _ = client.close(VarInt::from_u32(42), b"bye").await;
         let cause = server.closed().await;
         assert!(
             matches!(&cause,SessionError::ApplicationClosed {code, remote:true,..} if *code==VarInt::from_u32(42))
@@ -2543,12 +2544,12 @@ async fn peer_close_cannot_finish_an_open_sender() {
         let (client, server) = pair().await;
         let mut send = server.open_uni(None).await.unwrap();
         send.write_all(b"not finished").await.unwrap();
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         server.closed().await;
-        assert_eq!(
+        assert!(matches!(
             server.shutdown(VarInt::ZERO, b"").await,
-            Err(SessionError::DrainIncomplete)
-        );
+            Err(SessionError::DrainIncomplete(_))
+        ));
         assert_eq!(server.stats().drain_outcome, zmux::DrainOutcome::Incomplete);
     }
 }
@@ -2564,12 +2565,12 @@ async fn peer_close_with_flow_control_blocked_output_keeps_the_drain_failure() {
         send.write_all(&[1; 4096]).await.unwrap();
         send.finish().unwrap();
         let _unread = client.accept_uni().await.unwrap();
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         server.closed().await;
-        assert_eq!(
+        assert!(matches!(
             server.shutdown(VarInt::ZERO, b"").await,
-            Err(SessionError::DrainIncomplete)
-        );
+            Err(SessionError::DrainIncomplete(_))
+        ));
         assert_eq!(server.stats().drain_outcome, zmux::DrainOutcome::Incomplete);
     }
 }
@@ -2579,11 +2580,53 @@ async fn failed_drain_keeps_the_peer_failure_as_its_source() {
     for _ in 0..200 {
         let (client, server) = pair().await;
         let _open = server.open_uni(None).await.unwrap();
-        client.close(VarInt::from_u32(8), b"rejected").await;
+        let _ = client.close(VarInt::from_u32(8), b"rejected").await;
         let cause = server.closed().await;
-        assert_eq!(
+        assert!(matches!(
             server.shutdown(VarInt::ZERO, b"").await,
-            Err(SessionError::WithDrainIncomplete(Box::new(cause)))
-        );
+            Err(SessionError::WithDrainIncomplete(source, _)) if *source == cause
+        ));
     }
+}
+
+#[tokio::test]
+async fn a_close_counts_what_it_discarded() {
+    let mut config = Config::default();
+    config.windows.initial_stream_receive_window = 64;
+    config.windows.max_stream_receive_window = zmux::Cap::Fixed(64);
+    let mut sender = Config::default();
+    sender.test_hooks().close_handoff_limit = Some(Duration::from_millis(20));
+    let (client, server) = pair_with(config, sender).await;
+    let mut send = server.open_uni(None).await.unwrap();
+    send.write_all(&[1; 4096]).await.unwrap();
+    send.finish().unwrap();
+    let _unread = client.accept_uni().await.unwrap();
+    let lost = server.close(VarInt::ZERO, b"").await.unwrap_err();
+    assert_eq!(lost.unsent_bytes, 4096 - 64);
+    assert_eq!(server.stats().unsent_bytes, 4096 - 64);
+    assert_eq!(server.close(VarInt::ZERO, b"").await, Err(lost));
+}
+
+#[tokio::test]
+async fn a_close_that_discarded_nothing_succeeds() {
+    let (client, server) = pair().await;
+    let mut send = server.open_uni(None).await.unwrap();
+    send.write_all(b"taken").await.unwrap();
+    // The stream was not finished: only what was written is owed.
+    server.close(VarInt::ZERO, b"").await.unwrap();
+    assert_eq!(server.stats().unsent_bytes, 0);
+    client.closed().await;
+}
+
+#[tokio::test]
+async fn the_keep_alive_in_force_fits_the_idle_timeout() {
+    let mut config = Config::default();
+    config.scheduling.liveness.keep_alive_period = Some(Duration::from_secs(25));
+    config.timeouts.max_idle_timeout = Some(Duration::from_secs(30));
+    let (client, server) = pair_with(config, Config::default()).await;
+    assert_eq!(
+        client.info().keep_alive_period,
+        Some(Duration::from_secs(15))
+    );
+    drop(server);
 }

@@ -5,7 +5,7 @@
 //! with `relink`, so membership in the evictable order always equals
 //! "not pinned". All removals go through [`Table::remove`].
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::{AttemptTicket, Entry, Key};
@@ -13,14 +13,35 @@ use super::{AttemptTicket, Entry, Key};
 /// Process-local state that keeps an entry resident.
 #[derive(Debug, Clone, Default)]
 pub(super) struct Pins {
-    in_flight: Option<Arc<AttemptTicket>>,
+    /// The attempts in progress: a second one only once the first is overdue
+    /// or outdated.
+    attempts: Vec<Arc<AttemptTicket>>,
+    /// Lost members whose carriers still tell why.
+    awaited: usize,
     demand: usize,
     healthy: usize,
 }
 
 impl Pins {
-    pub(super) const fn in_flight(&self) -> Option<&Arc<AttemptTicket>> {
-        self.in_flight.as_ref()
+    pub(super) fn attempts(&self) -> &[Arc<AttemptTicket>] {
+        &self.attempts
+    }
+
+    /// The attempt that holds the key.
+    pub(super) fn flying(&self) -> Option<&Arc<AttemptTicket>> {
+        self.attempts.last().filter(|attempt| {
+            let progress = attempt.progress();
+            !progress.overdue && !progress.outdated
+        })
+    }
+
+    pub(super) fn has_attempt(&self, ticket: &Arc<AttemptTicket>) -> bool {
+        self.attempts.iter().any(|held| Arc::ptr_eq(held, ticket))
+    }
+
+    /// Whether a fault of the key is yet to be charged.
+    pub(super) const fn awaits_fault(&self) -> bool {
+        self.awaited != 0
     }
 
     pub(super) const fn demand(&self) -> usize {
@@ -28,7 +49,7 @@ impl Pins {
     }
 
     pub(super) const fn pinned(&self) -> bool {
-        self.in_flight.is_some() || self.demand != 0 || self.healthy != 0
+        !self.attempts.is_empty() || self.awaited != 0 || self.demand != 0 || self.healthy != 0
     }
 }
 
@@ -53,6 +74,8 @@ struct Slot {
 #[derive(Debug, Default)]
 pub(super) struct Table {
     index: HashMap<Key, usize>,
+    // Live physical episodes outlast LRU residency and may arrive out of order.
+    failures: HashMap<crate::CarrierConnId, HashSet<(Key, std::num::NonZeroU64)>>,
     slots: Vec<Option<Slot>>,
     free: Vec<usize>,
     /// Least recently used unpinned entry.
@@ -66,6 +89,19 @@ pub(super) struct Table {
 }
 
 impl Table {
+    pub(super) fn first_failure(
+        &mut self,
+        key: &Key,
+        report: &crate::adapter::CarrierFailureReport,
+    ) -> bool {
+        self.failures
+            .retain(|id, _| id == &report.connection || id.is_live());
+        self.failures
+            .entry(report.connection.clone().into_weak())
+            .or_default()
+            .insert((key.clone(), report.round))
+    }
+
     pub(super) fn len(&self) -> usize {
         self.index.len()
     }
@@ -84,6 +120,7 @@ impl Table {
         Some(&mut self.slot_mut(slot).entry)
     }
 
+    #[cfg(test)]
     pub(super) fn iter(&self) -> impl Iterator<Item = (&Key, &Entry)> {
         self.slots
             .iter()
@@ -146,8 +183,33 @@ impl Table {
         slot
     }
 
-    pub(super) fn set_in_flight(&mut self, key: &Key, ticket: Option<Arc<AttemptTicket>>) {
-        self.pin(key, |pins| pins.in_flight = ticket);
+    pub(super) fn begin_attempt(&mut self, key: &Key, ticket: Arc<AttemptTicket>) {
+        self.pin(key, |pins| pins.attempts.push(ticket));
+    }
+
+    /// Whether the attempt was still in progress.
+    pub(super) fn end_attempt(&mut self, key: &Key, ticket: &Arc<AttemptTicket>) -> bool {
+        let held = self
+            .get(key)
+            .is_some_and(|entry| entry.pins.has_attempt(ticket));
+        if held {
+            self.pin(key, |pins| {
+                pins.attempts.retain(|a| !Arc::ptr_eq(a, ticket));
+            });
+        }
+        held
+    }
+
+    /// Adds a fault of the key that is yet to be charged.
+    #[cfg(feature = "tokio")]
+    pub(super) fn await_fault(&mut self, key: &Key) {
+        self.use_entry(key);
+        self.pin(key, |pins| pins.awaited += 1);
+    }
+
+    #[cfg(feature = "tokio")]
+    pub(super) fn fault_charged(&mut self, key: &Key) {
+        self.pin(key, |pins| pins.awaited -= 1);
     }
 
     pub(super) fn add_demand(&mut self, key: &Key) {

@@ -100,17 +100,12 @@ async fn lanes_ride_further_streams_and_the_connection_closes_once_unused() {
     transfer(&cs, &ss, 8, 4 << 20).await;
     // An additional lane may occupy the last QUIC unidirectional stream
     // slot. Observe the lanes of the transfer without waiting for a new slot.
-    assert!(
-        cs.observation()
-            .pipe_stats()
-            .iter()
-            .any(|pipe| pipe.lanes_out > 1)
-    );
+    assert!(cs.pipes().iter().any(|pipe| pipe.lanes().send.len() > 1));
     drop(cc);
 
     // Nothing of zmux keeps the connection once the sessions and their
     // pipes are gone: it closes, and the server sees it.
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     drop(cs);
     tokio::time::timeout(Duration::from_secs(10), sc.closed())
         .await
@@ -161,19 +156,19 @@ async fn a_bound_join_over_a_second_connection() {
         .expect("the pipe did not attach")
         .unwrap();
     assert_eq!(
-        pipe.stats().and_then(|i| i.outbound),
+        pipe.stats().send.map(|s| s.state),
         Some(OutboundState::Active)
     );
     transfer(&client, &server, 4, 1 << 20).await;
     assert_kind([&client, &server], zmux::CarrierKind::Quic);
     for s in [&client, &server] {
-        let joined = s.pipe(pipe.id()).unwrap().stats().unwrap();
+        let joined = s.pipe(pipe.id()).unwrap().stats();
         assert_eq!(joined.carrier, Some(zmux::CarrierKind::Quic));
     }
     while let Ok(Some(e)) = tokio::time::timeout(Duration::ZERO, server.next_event()).await {
         assert!(!matches!(e, SessionEvent::JoinAuthFailed { .. }), "{e:?}");
     }
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -215,7 +210,7 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
             send.finish().unwrap();
             let (reply, mut recv) = server.accept_bi().await.unwrap();
             assert_eq!(recv.received_reset().await.unwrap(), None);
-            assert_eq!(recv.stats().recv_buffered, WINDOW as u64);
+            assert_eq!(recv.stats().receive.unwrap().bytes_unread, WINDOW as u64);
             sessions.push((client, server, send, response, reply, recv));
         }
 
@@ -233,11 +228,42 @@ async fn default_memory_budget_admits_sixty_four_full_receive_windows() {
             .unwrap();
         pipe.wait_attached().await.unwrap();
         for (_, _, _, _, _, recv) in &sessions {
-            assert_eq!(recv.stats().recv_buffered, WINDOW as u64);
+            assert_eq!(recv.stats().receive.unwrap().bytes_unread, WINDOW as u64);
         }
     })
     .await
     .expect("session or Join did not complete");
+}
+
+#[tokio::test]
+async fn a_receive_window_that_holds_the_peer_back_grows_within_the_budget() {
+    use zmux_quinn::parts::{ReceiveWindow, WindowCharge};
+
+    let quic = Quic::new();
+    let (_client, conn) = quic.connect().await;
+    let windows = zmux_quinn::LaneWindows::default().with_initial_receive_window(64 << 10);
+    let window = |budget: u64| {
+        let mut limits = ListenerConfig::default();
+        limits.memory_budget = Some(zmux::MemoryBudget::new(Some(budget)));
+        let listener = Listener::new(Config::default(), limits).unwrap();
+        let charge = listener.adapter().reserve_memory(64 << 10).unwrap();
+        let window = ReceiveWindow::new(&conn, &windows, 64 << 10, WindowCharge::Listener(charge));
+        (listener, window)
+    };
+    // All read at once: well within two round trips.
+    let (_listener, free) = window(1 << 30);
+    free.consumed((32 << 10) - 1);
+    assert_eq!(free.size(), 64 << 10);
+    free.consumed(1);
+    assert_eq!(free.size(), 128 << 10);
+    for _ in 0..32 {
+        let size = usize::try_from(free.size()).unwrap();
+        free.consumed(size);
+    }
+    assert_eq!(free.size(), windows.max_receive_window());
+    let (_listener, tight) = window(100 << 10);
+    tight.consumed(64 << 10);
+    assert_eq!(tight.size(), 64 << 10);
 }
 
 /// A rustls configuration pair for "localhost" without ALPN identifiers.
@@ -280,7 +306,7 @@ async fn connect_and_serve_with_zmux_alpn() {
     assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     transfer(&client, &server, 4, 1 << 20).await;
     transfer(&server, &client, 4, 1 << 20).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -339,7 +365,7 @@ async fn a_lost_connection_is_a_failure_not_a_clean_end() {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }
 
@@ -401,38 +427,37 @@ async fn graceful_ends_finish_their_streams() {
     for session in [&client, &server] {
         let stats = tokio::time::timeout(Duration::from_secs(60), async {
             loop {
-                let stats = session.observation().pipe_stats();
-                if stats.iter().all(|pipe| pipe.carrier_sample.is_some()) {
-                    break stats;
+                let snapshot = session.snapshot();
+                if !snapshot.carriers.is_empty() {
+                    break snapshot;
                 }
                 tokio::task::yield_now().await;
             }
         })
         .await
         .expect("the requested shared native sample was never published");
-        assert_eq!(stats.len(), 2);
-        let sample = stats[0].carrier_sample.as_ref().unwrap();
-        assert_eq!(sample.generation, 0);
+        // Both pipes share the connection and so its one sample.
+        let [sample] = stats.carriers.as_slice() else {
+            panic!("{:?}", stats.carriers);
+        };
+        assert_eq!(stats.pipes.len(), 2);
+        for pipe in &stats.pipes {
+            let id = pipe.send.as_ref().unwrap().carrier_id.as_ref();
+            assert_eq!(id, Some(&sample.carrier_id));
+        }
+        assert_eq!(sample.restarts, 0);
         assert_eq!(sample.source, zmux::CarrierSource::Quinn);
-        assert!(
-            matches!(sample.counts, Some(zmux::CarrierCounts::Quic { packets_sent, .. }) if packets_sent > 0)
-        );
-        assert_eq!(stats[1].carrier_sample.as_ref(), Some(sample));
+        let counters = sample.counters.get().unwrap();
+        assert!(counters.unit == zmux::LossUnit::QuicPackets && counters.sent > 0);
     }
     // Lanes on both pipes.
     transfer(&client, &server, 8, 1 << 20).await;
-    let clean = |s: &Session| {
-        s.observation()
-            .pipe_stats()
-            .iter()
-            .all(|p| p.failure.is_none() && p.failure_count == 0)
-    };
+    let clean = |s: &Session| s.snapshot().pipes.iter().all(|p| p.failure.is_none());
     pipe.close().unwrap();
     tokio::time::timeout(Duration::from_secs(60), async {
         while server
             .pipe(pipe.id())
-            .and_then(|p| p.stats())
-            .is_some_and(|p| p.inbound != Some(zmux::InboundState::Ended))
+            .is_some_and(|p| p.stats().receive.unwrap().state != zmux::InboundState::Ended)
         {
             let event = server
                 .next_event()
@@ -446,9 +471,9 @@ async fn graceful_ends_finish_their_streams() {
     })
     .await
     .expect("the pipe did not end");
-    assert!(clean(&server), "{:?}", server.observation().pipe_stats());
+    assert!(clean(&server), "{:?}", server.snapshot().pipes);
     transfer(&client, &server, 4, 256 << 10).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(10), server.closed())
         .await
         .expect("the session ended");
@@ -459,7 +484,7 @@ async fn graceful_ends_finish_their_streams() {
         ),
         "{e:?}"
     );
-    assert!(clean(&server), "{:?}", server.observation().pipe_stats());
+    assert!(clean(&server), "{:?}", server.snapshot().pipes);
     while let Ok(Some(e)) = tokio::time::timeout(Duration::ZERO, server.next_event()).await {
         assert!(!matches!(e, SessionEvent::PipeFailed { .. }), "{e:?}");
     }
@@ -695,7 +720,7 @@ async fn closed_waits_for_finished_quic_lanes() {
     let server = server.await.unwrap().unwrap();
     transfer(&client, &server, 3, 512 << 10).await;
     let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(2), draining.notified())
         .await
         .expect("lane started its acknowledgement wait");
@@ -718,7 +743,7 @@ async fn a_connection_without_a_first_stream_releases_its_entry_at_setup_deadlin
     let peer = server.remote_address();
     let mut config = ListenerConfig::default();
     config.limits.handshake_timeout = Some(Duration::from_secs(4));
-    config.limits.max_pending_per_source = 2;
+    config.limits.max_pending = Some(2);
     let listener = Listener::new(Config::default(), config).unwrap();
     let _other = listener.adapter().enter(peer, None).unwrap();
     let options = common::adopted_options(Options::default());
@@ -751,4 +776,87 @@ async fn empty_and_malformed_addresses_do_not_start_a_connection() {
             .await
             .is_err()
     );
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancelling_staggered_handshakes_drains_both_connections() {
+    use std::task::{Context, Waker};
+
+    // Neither endpoint accepts its incoming handshake.
+    let first = Quic::new();
+    let other = Quic::new();
+    let addresses = [
+        first.server.local_addr().unwrap(),
+        other.server.local_addr().unwrap(),
+    ];
+    let options = Options::default();
+    let mut dial = Box::pin(zmux_quinn::dial(
+        &first.client,
+        &addresses[..],
+        "localhost",
+        &options,
+    ));
+    let mut cx = Context::from_waker(Waker::noop());
+    assert!(dial.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(first.client.open_connections(), 1);
+    tokio::time::advance(Duration::from_millis(250)).await;
+    assert!(dial.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(first.client.open_connections(), 2);
+    drop(dial);
+    tokio::time::timeout(Duration::from_secs(30), first.client.wait_idle())
+        .await
+        .unwrap();
+    assert_eq!(first.client.open_connections(), 0);
+}
+
+#[tokio::test]
+async fn first_prefix_orders_waiters_and_failure_retires_the_binding() {
+    let mut transport = Options::default().transport_config();
+    transport.stream_receive_window(1u32.into());
+    let quic = Quic::with_transport(transport);
+    let (c, s) = quic.connect().await;
+    let client = Carrier::new(c, &common::adopted_options(Options::default())).unwrap();
+    let mut first = Box::pin(client.open_pipe(b"abc"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    let (_send, mut recv) = s.accept_bi().await.unwrap();
+    let mut cancelled = Box::pin(client.open_pipe(&[]));
+    assert!(cancelled.as_mut().poll(&mut cx).is_pending());
+    drop(cancelled);
+    let mut next = Box::pin(client.open_pipe(&[]));
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    recv.stop(0u32.into()).unwrap();
+    assert!(first.await.is_err());
+    assert!(next.await.is_err());
+    assert!(client.open_pipe(&[]).await.is_err());
+}
+
+#[tokio::test]
+async fn closed_queue_rejects_late_streams() {
+    let queue = zmux_quinn::parts::AcceptQueue::default();
+    queue.close();
+    queue.push(());
+    assert!(queue.pop().await.is_none());
+}
+
+#[tokio::test]
+async fn first_prefix_cancellation_before_credit_allows_another_opener() {
+    let mut transport = Options::default().transport_config();
+    transport.max_concurrent_bidi_streams(0u32.into());
+    let quic = Quic::with_transport(transport);
+    let (c, s) = quic.connect().await;
+    let client = Carrier::new(c, &common::adopted_options(Options::default())).unwrap();
+    let mut first = Box::pin(client.open_pipe(b"discard"));
+    let mut next = Box::pin(client.open_pipe(b"committed"));
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    drop(first);
+    s.set_max_concurrent_bi_streams(2u32.into());
+    let _pipe = next.await.unwrap();
+    let (_send, mut recv) = s.accept_bi().await.unwrap();
+    let mut data = [0; 9];
+    recv.read_exact(&mut data).await.unwrap();
+    assert_eq!(&data, b"committed");
+    let _another = client.open_pipe(&[]).await.unwrap();
 }

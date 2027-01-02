@@ -144,6 +144,8 @@ struct Carrier {
     can_write: bool,
     framing: Framing,
     id: Option<CarrierId>,
+    /// The listener's slot it holds or held.
+    slot: Option<Slot>,
     binding: Vec<u8>,
     /// A Hello held until establishment or the join keys.
     waiting: Option<Vec<u8>>,
@@ -348,6 +350,7 @@ impl Runner {
             lane_key,
             epoch_locator_prefix,
             unconfirmed_cap,
+            pending_cap,
             datagram
         );
 
@@ -366,11 +369,11 @@ impl Runner {
         if let Some(d) = &hooks.datagram {
             let datagrams = &mut config.datagram;
             if let Some(window) = d.window {
-                datagrams.dedup_window = window;
+                datagrams.dedup_window = Some(window);
             }
             datagrams.hold_packets = d.hold_packets;
             if let Some(copies) = d.copies.and_then(std::num::NonZeroU8::new) {
-                datagrams.copy_limit = copies;
+                datagrams.copy_limit = Some(copies);
                 datagrams.defaults.copies = Some(zmux::DatagramCopyPolicy::Duplicate(copies));
             }
             datagrams.hold_time = d.hold_ms.map(Duration::from_millis);
@@ -478,10 +481,12 @@ impl Runner {
         }
 
         if let Some(cap) = hooks.unconfirmed_cap {
-            config.multipath.pending_peer_joins = usize::try_from(cap)
-                .ok()
-                .and_then(std::num::NonZeroUsize::new)
-                .ok_or("unconfirmed_cap")?;
+            config.multipath.pending_peer_joins = Some(
+                usize::try_from(cap)
+                    .ok()
+                    .and_then(std::num::NonZeroUsize::new)
+                    .ok_or("unconfirmed_cap")?,
+            );
         }
         let th = config.test_hooks();
         th.transport_parameters = Some(tp);
@@ -491,7 +496,6 @@ impl Runner {
         th.ping_seq_start = hooks.ping_seq_start;
         th.rtt = hooks.rtt_ms.map(Duration::from_millis);
         th.no_first_ping = true;
-        th.unpaced = true;
         th.session_nonce = hooks
             .session_nonce
             .map(|n| n.0.try_into().map_err(|_| "session_nonce length"))
@@ -508,7 +512,10 @@ impl Runner {
             })
             .collect::<Result<_, &str>>()?;
         th.pipe_cap = hooks.pipe_cap.map(|c| c as usize);
-        let listener_config = ListenerConfig::default();
+        let mut listener_config = ListenerConfig::default();
+        if let Some(cap) = hooks.pending_cap {
+            listener_config.limits.max_pending = Some(cap);
+        }
         th.epoch_locator_prefix = hooks.epoch_locator_prefix.map(|p| p.0);
         th.lane_key = hooks
             .lane_key
@@ -725,10 +732,12 @@ impl Runner {
         let others = || {
             infos.iter().filter(move |i| {
                 i.pipe.get() != id
-                    && i.outbound == Some(zmux::__private::session::OutboundState::Active)
+                    && i.send.as_ref().map(|s| s.state)
+                        == Some(zmux::__private::session::OutboundState::Active)
             })
         };
-        if me.outbound == Some(zmux::__private::session::OutboundState::Joining)
+        if me.send.as_ref().map(|s| s.state)
+            == Some(zmux::__private::session::OutboundState::Joining)
             && let Some(o) = others().next()
         {
             return Err(format!(
@@ -736,8 +745,8 @@ impl Runner {
                 o.pipe.get()
             ));
         }
-        if me.in_probation
-            && let Some(o) = others().find(|i| !i.in_probation)
+        if me.send.as_ref().unwrap().on_probation
+            && let Some(o) = others().find(|i| !i.send.as_ref().unwrap().on_probation)
         {
             return Err(format!(
                 "oracle (11.9): stream data on pipe {id} in probation while pipe {} is out of probation",
@@ -1033,7 +1042,10 @@ impl Runner {
         if write {
             p.outbound = true;
             p.out_framing = Some(framing);
+            // The carriers of the traces show their own queue.
+            self.session.set_pipe_low_water(PipeId::new(pipe), true);
         }
+        let p = self.pipe_mut(pipe);
         if let Some(n) = name {
             p.carriers.push(n.to_string());
         }
@@ -1103,12 +1115,13 @@ impl Runner {
         }
         let src = source_name(source.unwrap_or("default"));
         match self.listener.enter(src) {
-            // Nothing stalls here, so no carrier is evicted.
-            Entered::Taken { slot, .. } => {
+            Entered::Taken { slot, evicted } => {
+                self.evicted(evicted);
+                c.slot = Some(slot);
                 c.id = Some(self.listener.open(Some(slot), framing));
                 c.first_by = now.checked_add(self.listener.config().limits.first_record_timeout);
             }
-            Entered::SourceFull | Entered::Full => c.rejected = true,
+            Entered::Full => c.rejected = true,
         }
         self.carriers.insert(name, c);
         self.flush()
@@ -1299,6 +1312,15 @@ impl Runner {
                 Classified::BadHello { .. } => self.close_carrier(name, "reject"),
                 Classified::Join { hello, .. } => self.offer_hello(name, &hello),
             }
+        }
+    }
+
+    /// Closes the carrier whose slot another took.
+    fn evicted(&mut self, slot: Option<Slot>) {
+        let held = |c: &Carrier| slot.is_some() && c.slot == slot;
+        let name = self.carriers.iter().find(|(_, c)| held(c));
+        if let Some(name) = name.map(|(n, _)| n.clone()) {
+            self.close_carrier(&name, "reject");
         }
     }
 
@@ -1828,6 +1850,7 @@ impl Runner {
                             can_write: false,
                             framing,
                             id: Some(id),
+                            slot: None,
                             binding: Vec::new(),
                             waiting: None,
                             pause_authorization: false,
@@ -1916,6 +1939,7 @@ impl Runner {
                     can_write: write,
                     framing,
                     id: None,
+                    slot: None,
                     binding: carrier_binding
                         .as_ref()
                         .map(|b| b.0.clone())
@@ -1954,8 +1978,12 @@ impl Runner {
                     // holds a slot of the listener's bounds meanwhile.
                     let src = source_name(source.as_deref().unwrap_or("default"));
                     let slot = match self.listener.enter(src) {
-                        Entered::Taken { slot, .. } => Some(slot),
-                        Entered::SourceFull | Entered::Full => {
+                        Entered::Taken { slot, evicted } => {
+                            self.evicted(evicted);
+                            c.slot = Some(slot);
+                            Some(slot)
+                        }
+                        Entered::Full => {
                             c.rejected = true;
                             None
                         }
@@ -2054,6 +2082,7 @@ impl Runner {
                 confirm,
                 group,
                 key_share,
+                replaces,
                 phase,
             } => {
                 let mut psk = self.join_psk_of(self.peer_is_initiator(), *phase);
@@ -2101,6 +2130,11 @@ impl Runner {
                 let mut items: Vec<(u64, &[u8])> = vec![(5, &item)];
                 if !frames.is_empty() {
                     items.push((6, &frames));
+                }
+                let mut named = Vec::new();
+                if let Some(pipe) = replaces {
+                    seal::put_varint(&mut named, *pipe);
+                    items.push((10, &named));
                 }
                 let payload = seal::encode_payload(&items);
                 let share = key_share_override(group, key_share.as_deref())?;
@@ -3126,7 +3160,13 @@ impl Runner {
             }
             Call::RevalidatePipes(a) => {
                 let now = self.now();
-                match self.session.revalidate_pipes(a.pipe.map(PipeId::new), now) {
+                let pipes = a
+                    .pipe
+                    .map_or_else(|| self.session.pipe_ids(), |pipe| vec![PipeId::new(pipe)]);
+                match pipes
+                    .into_iter()
+                    .try_for_each(|pipe| self.session.revalidate_pipe(pipe, now))
+                {
                     Ok(()) => ok,
                     Err(e) => pipe_error(&e),
                 }

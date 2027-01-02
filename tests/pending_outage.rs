@@ -27,7 +27,7 @@ fn config(hold: Duration) -> Config {
         ..Default::default()
     };
     c.timeouts.max_idle_timeout = None;
-    c.multipath.resume_timeout = Some(Duration::from_hours(1));
+    c.multipath.resume_timeout = Some(Duration::from_secs(3600));
     c.multipath.stability.hold_for = hold;
     c
 }
@@ -178,6 +178,7 @@ impl Events {
 
 /// Waits for a converged controller and checks its counts.
 async fn converged(
+    session: &Session,
     control: &SessionControl,
     blocked: Option<ControllerBlock>,
     members: usize,
@@ -186,10 +187,11 @@ async fn converged(
     let mut view = control.subscribe();
     let v = view
         .wait_for(|v| {
+            let joined = session.snapshot().capacity.members;
             v.blocked == blocked
                 && v.attempts.is_empty()
-                && v.members.len() == members
-                && v.members.iter().all(|m| m.complete)
+                && joined.len() == members
+                && joined.iter().all(|m| m.complete)
         })
         .await
         .unwrap()
@@ -218,11 +220,11 @@ async fn converged(
 /// observables.
 async fn confirmed_batch_outage(growth: bool) {
     tokio::time::timeout(Duration::from_secs(30), async {
-        let cfg = config(Duration::from_hours(1));
+        let cfg = config(Duration::from_secs(3600));
         let listener = Listener::new(cfg.clone(), ListenerConfig::default()).unwrap();
         let (session, _peer) = direct(&listener, cfg).await;
         let dials = Dials::default();
-        let base = session.membership().capacity().members[0].id;
+        let base = session.snapshot().capacity.members[0].id;
         let layout: &[Directions] = if growth {
             &[Directions::SEND, Directions::RECEIVE]
         } else {
@@ -267,11 +269,11 @@ async fn confirmed_batch_outage(growth: bool) {
             .unwrap();
         let mut events = Events::default();
         let start = if growth {
-            converged(&control, None, 2, 3).await;
+            converged(&session, &control, None, 2, 3).await;
             "AttemptStarted #1 Target"
         } else {
             // Confirmed; the hour-long hold keeps it from settling.
-            converged(&control, Some(ControllerBlock::Stability), 2, 2).await;
+            converged(&session, &control, Some(ControllerBlock::Stability), 2, 2).await;
             "AttemptStarted #1 Replace"
         };
         assert_eq!(
@@ -287,7 +289,7 @@ async fn confirmed_batch_outage(growth: bool) {
         let outage = abort_all(&session);
         assert_eq!(redial_after(&dials, seen).await, outage);
         if growth {
-            converged(&control, None, 2, 3).await;
+            converged(&session, &control, None, 2, 3).await;
             assert_eq!(
                 events.read(&session, &dials).await,
                 [
@@ -300,7 +302,7 @@ async fn confirmed_batch_outage(growth: bool) {
                 ]
             );
         } else {
-            converged(&control, None, 1, 1).await;
+            converged(&session, &control, None, 1, 1).await;
             assert_eq!(
                 events.read(&session, &dials).await,
                 [
@@ -312,8 +314,9 @@ async fn confirmed_batch_outage(growth: bool) {
             );
         }
         // Recovery came from c, a growth refill from base.
-        let candidates: Vec<_> = control
+        let candidates: Vec<_> = session
             .snapshot()
+            .capacity
             .members
             .iter()
             .map(|m| m.candidate.clone().unwrap())

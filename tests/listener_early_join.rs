@@ -71,7 +71,7 @@ async fn an_early_join_whose_handshake_never_completes_times_out() {
             (st.sessions, st.joins, st.rejected, st.refused, st.timed_out),
             (1, 0, 0, 0, 1)
         );
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     })
     .await
@@ -114,7 +114,7 @@ async fn an_early_join_goes_on_once_the_handshake_completed() {
         handling.await.unwrap().unwrap();
         assert_eq!(listener.stats().joins, 1);
         assert_eq!(listener.stats().setup_failures, 0);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         listener.close();
     })
     .await

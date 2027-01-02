@@ -191,15 +191,14 @@ impl SpliceDropReason {
             DatagramError::Dropped(DatagramDrop::Codel) => Self::Codel,
             DatagramError::Dropped(DatagramDrop::SequenceExhausted)
             | DatagramError::SequenceExhausted => Self::SequenceExhausted,
-            DatagramError::Dropped(DatagramDrop::ClosedFlow)
+            DatagramError::Dropped(DatagramDrop::FlowClosed)
             | DatagramError::ClosedStream
             | DatagramError::SessionLost(_) => Self::FlowClosed,
-            DatagramError::Dropped(DatagramDrop::Size) | DatagramError::TooLarge { .. } => {
+            DatagramError::Dropped(DatagramDrop::TooLarge) | DatagramError::TooLarge { .. } => {
                 Self::TooLarge
             }
-            DatagramError::Dropped(DatagramDrop::NoNativePath) | DatagramError::NotNegotiated => {
-                Self::NoPath
-            }
+            DatagramError::Dropped(DatagramDrop::NoNativePath | DatagramDrop::NotNegotiated)
+            | DatagramError::NotNegotiated => Self::NoPath,
             _ => Self::Blocked,
         }
     }

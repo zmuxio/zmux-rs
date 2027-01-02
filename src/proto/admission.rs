@@ -14,7 +14,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use super::exporter::CarrierExporter;
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 use super::prefix_auth::{PREFIX_TOKEN_LEN, PrefixAuthVerifier};
 use super::record::Framing;
 
@@ -85,7 +85,7 @@ pub const STALL_MAX_DRAWN: (Duration, Duration) =
 /// handshake ([`Admission::peek_timeout`]), the interval stall durations
 /// are in ([`Admission::stall_interval`]), and the decision itself
 /// ([`Decide`]). Every entry of the listener applies it, in the same order:
-/// the carrier's source slot, its outer handshake (TLS, an HTTP upgrade,
+/// the carrier's slot, its outer handshake (TLS, an HTTP upgrade,
 /// QUIC), the admission, then its first record. An HTTP request carrier
 /// and an HTTP upgrade are decided on their request head
 /// ([`AdmissionStage::Head`]); an upgrade's head may defer the decision to
@@ -100,7 +100,7 @@ pub struct Admission {
     peek_timeout: Option<Duration>,
     stall: (Duration, Duration),
     fallback_on_peek_timeout: bool,
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     first_message_ticket: bool,
     decide: AdmissionDecider,
 }
@@ -108,7 +108,7 @@ pub struct Admission {
 #[derive(Clone)]
 enum AdmissionDecider {
     Host(Arc<dyn Decide>),
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     Ticket(Arc<PrefixAuthVerifier>, PrefixRejection),
 }
 
@@ -174,7 +174,7 @@ impl Admission {
             peek_timeout: Some(peek_timeout),
             stall: (min, max),
             fallback_on_peek_timeout: false,
-            #[cfg(all(feature = "tokio", not(loom)))]
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             first_message_ticket: false,
             decide,
         }
@@ -183,7 +183,7 @@ impl Admission {
     /// An admission by ticket presentation. Reads exactly 64 bytes of a
     /// stream, one complete first message, or a single field on a request head.
     /// All verification failures use the selected refusal policy.
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[must_use]
     pub fn prefix_auth(verifier: Arc<PrefixAuthVerifier>, reject: PrefixRejection) -> Self {
         let admission =
@@ -197,19 +197,19 @@ impl Admission {
 
     /// For ticket admission on an upgrade, defer the credential check to
     /// the carrier's first message. Other entries use their normal ticket input.
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[must_use]
     pub fn with_first_message_ticket(mut self) -> Self {
         self.first_message_ticket = true;
         self
     }
 
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn defers_ticket_upgrade(&self) -> bool {
         self.first_message_ticket && self.ticket_verifier().is_some()
     }
 
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) fn ticket_verifier(&self) -> Option<(&PrefixAuthVerifier, PrefixRejection)> {
         match &self.decide {
             AdmissionDecider::Ticket(verifier, reject) => Some((verifier, *reject)),
@@ -218,7 +218,7 @@ impl Admission {
     }
 
     /// The agreed ticket request field, when this entry requires a prefix ticket.
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[must_use]
     pub fn prefix_ticket_header(&self) -> Option<&str> {
         self.ticket_verifier()
@@ -343,13 +343,13 @@ impl Admission {
     pub fn decider(&self) -> Option<&dyn Decide> {
         match &self.decide {
             AdmissionDecider::Host(decide) => Some(&**decide),
-            #[cfg(all(feature = "tokio", not(loom)))]
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             AdmissionDecider::Ticket(_, _) => None,
         }
     }
 
     /// Whether this entry requires a prefix ticket.
-    #[cfg(all(feature = "tokio", not(loom)))]
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     #[must_use]
     pub fn requires_prefix_ticket(&self) -> bool {
         self.ticket_verifier().is_some()
@@ -592,7 +592,7 @@ impl AdmissionVerdict {
 }
 
 /// The refusal policy for a ticket-protected admission.
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum PrefixRejection {
     /// Close the carrier or end the protected request.
@@ -605,7 +605,7 @@ pub enum PrefixRejection {
     Stall,
 }
 
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl PrefixRejection {
     pub(crate) fn verdict(self) -> AdmissionVerdict {
         match self {
@@ -635,7 +635,7 @@ pub enum AdmissionStage {
 
 /// Where a decision is taken, for [`step`]: what the rules of the
 /// verdicts depend on.
-#[cfg(any(test, all(feature = "tokio", not(loom))))]
+#[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Round {
     /// The stage of the decision.
@@ -655,7 +655,7 @@ pub(crate) struct Round {
 }
 
 /// What a decision leads to ([`step`]).
-#[cfg(any(test, all(feature = "tokio", not(loom))))]
+#[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Step {
     /// The outcome: [`AdmissionVerdict::Accept`] with a `skip` within the
@@ -672,7 +672,7 @@ pub(crate) enum Step {
 /// [`AdmissionVerdict::More`], [`AdmissionVerdict::Defer`] and an
 /// [`AdmissionVerdict::Accept`]'s `skip`; every misuse is
 /// [`AdmissionVerdict::Close`].
-#[cfg(any(test, all(feature = "tokio", not(loom))))]
+#[cfg(any(test, all(any(feature = "tokio", feature = "blocking"), not(loom))))]
 pub(crate) fn step(verdict: AdmissionVerdict, round: &Round) -> Step {
     let head = round.stage == AdmissionStage::Head;
     let records = !head && round.framing == Framing::Records;
@@ -733,8 +733,8 @@ pub struct CarrierInfo {
         not(feature = "tokio"),
         doc = " (`PipeHint::source`), or otherwise the peer. The one"
     )]
-    /// source of the carrier: its per-source limits and stall duration go
-    /// by it too.
+    /// source of the carrier: its share of the listener's slots and its
+    /// stall duration go by it too.
     pub source: Option<SocketAddr>,
     /// The directly connected peer: the TCP or QUIC peer, or the remote
     /// address of an HTTP request's connection.

@@ -96,8 +96,8 @@ fn serving(
     transform: Option<InboundTransform>,
     limits: ListenerConfig,
 ) -> (blocking::Listener, SocketAddr, std::thread::JoinHandle<()>) {
-    let l =
-        blocking::Listener::new(config(), limits, transform).expect("valid listener configuration");
+    let hooks = transform.map_or_else(blocking::ListenerHooks::default, Into::into);
+    let l = blocking::Listener::new(config(), limits, hooks).expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = tcp.local_addr().unwrap();
     let ll = l.clone();
@@ -165,7 +165,7 @@ fn establish_and_join_on_threads() {
     echo(&c, &s, &vec![7; 64 << 10]);
     let st = l.stats();
     assert_eq!((st.sessions, st.joins), (1, 1));
-    c.close(zmux::VarInt::ZERO, b"");
+    let _ = c.close(zmux::VarInt::ZERO, b"");
     l.close();
     t.join().unwrap();
 }
@@ -200,7 +200,8 @@ fn timeouts_and_refusals() {
     let mut limits = ListenerConfig::default();
     limits.limits.first_record_timeout = Duration::from_millis(100);
     limits.limits.handshake_timeout = None;
-    let l = blocking::Listener::new(config(), limits, None).expect("valid listener configuration");
+    let l = blocking::Listener::new(config(), limits, blocking::ListenerHooks::default())
+        .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let silent = TcpStream::connect(tcp.local_addr().unwrap()).unwrap();
     let (accepted, _) = tcp.accept().unwrap();
@@ -339,7 +340,7 @@ fn drivers_interoperate() {
     };
     assert_eq!(sr.read_to_end(16).unwrap(), b"hi");
     sw.finish().unwrap();
-    rt.block_on(c.close(zmux::VarInt::ZERO, b""));
+    let _ = rt.block_on(c.close(zmux::VarInt::ZERO, b""));
     l.close();
     t.join().unwrap();
     // Blocking client, tokio server.
@@ -356,7 +357,7 @@ fn drivers_interoperate() {
     let c = blocking::Session::start(p, zmux::Role::Client, config()).unwrap();
     let s = rt.block_on(tl.accept()).unwrap();
     assert_eq!(s.info().weakest_record_mode, RecordMode::Sealed);
-    c.close(zmux::VarInt::ZERO, b"");
+    let _ = c.close(zmux::VarInt::ZERO, b"");
     tl.close();
     drop(s);
 }
@@ -424,7 +425,7 @@ fn a_sealed_close_without_half_close_keeps_its_code() {
     let l = blocking::Listener::new(
         config(),
         ListenerConfig::default(),
-        Some(server(keys().psk.to_vec()).blocking_transform()),
+        server(keys().psk.to_vec()).blocking_transform().into(),
     )
     .expect("valid listener configuration");
     let mut closing = Vec::new();
@@ -457,7 +458,7 @@ fn a_sealed_close_without_half_close_keeps_its_code() {
         // The close's wait for the hand-off runs on: without a half-close neither side sees
         // the other end its carrier before the linger.
         closing.push(std::thread::spawn(move || {
-            s.close(zmux::VarInt::from_u32(42), b"done");
+            let _ = s.close(zmux::VarInt::from_u32(42), b"done");
         }));
         let e = r.read_to_end(1 << 10).unwrap_err();
         let _ = w.finish();
@@ -536,7 +537,7 @@ fn a_stuck_commit_ends_with_the_listener() {
     let l = blocking::Listener::new(
         config(),
         ListenerConfig::default(),
-        Some(server.blocking_transform()),
+        server.blocking_transform().into(),
     )
     .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -566,7 +567,7 @@ fn a_host_future_past_the_handshake_timeout_is_dropped() {
     .unwrap();
     let mut limits = ListenerConfig::default();
     limits.limits.handshake_timeout = Some(Duration::from_millis(200));
-    let l = blocking::Listener::new(config(), limits, Some(server.blocking_transform()))
+    let l = blocking::Listener::new(config(), limits, server.blocking_transform().into())
         .expect("valid listener configuration");
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = tcp.local_addr().unwrap();
@@ -669,7 +670,7 @@ fn message_2_carries_the_parameters_on_threads() {
     let s = l.accept().unwrap();
     echo(&c, &s, b"first bytes");
     assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
-    c.close(zmux::VarInt::ZERO, b"");
+    let _ = c.close(zmux::VarInt::ZERO, b"");
     l.close();
     t.join().unwrap();
 }

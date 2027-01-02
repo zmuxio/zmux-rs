@@ -19,6 +19,7 @@
 //! that need that acknowledge at their own level, as over TCP.
 //!
 //! ```no_run
+//! # #[cfg(feature = "tokio")]
 //! # async fn example() -> Result<(), Box<dyn std::error::Error>> {
 //! let pipe = zmux::tcp::dial("127.0.0.1:4433", Default::default()).await?;
 //! let session = zmux::Session::start(pipe, zmux::Role::Client, zmux::Config::default()).await?;
@@ -70,8 +71,36 @@
 //! survives losing all of them, resuming on the next pipe that joins in
 //! time. [`SessionEvent`]s
 //! ([`Session::next_event`](Session#method.next_event)) report pipes joining, failing
-//! ([`PipeFailure`], with the carrier's own error as its source) and changing quality; `session.observation().pipe_stats()` and
-//! [`Listener::stats`] give the counters.
+//! ([`PipeFailure`], with the carrier's own error as its source) and changing quality.
+//!
+//! # Watching a session
+//!
+//! [`Session::snapshot`](Session#method.snapshot) returns the state of the session, its members,
+//! its pipes and the connections under them, all of one moment. It takes one
+//! short lock and starts no measurement. What is measured is a [`Reading`]: it
+//! has a value only while the value is current, and says when it was taken.
+//! To follow a session, take the change signal before the snapshot:
+//!
+//! ```no_run
+//! # #[cfg(feature = "tokio")]
+//! # async fn follow(session: &zmux::Session) {
+//! let mut now = session.snapshot();
+//! while now.session.ended_at.is_none() {
+//!     let changed = session.membership().changed();
+//!     session.snapshot_into(&mut now);
+//!     for pipe in &now.pipes {
+//!         println!("{:?}: round trip {}, {:?}", pipe.pipe, pipe.rtt.smoothed, pipe.health.send.state);
+//!     }
+//!     changed.await;
+//! }
+//! # }
+//! ```
+//!
+//! The signal tells of members, pipes and limits, not of new measurements: read
+//! those as often as they are shown, or wait for
+//! [`SessionEvent::PipeQualityChanged`]. `stats` and `diagnostics` of a
+//! session, a pipe or a stream give one part; [`Listener::stats`] those of a
+//! listener.
 //!
 //! # Relays and nesting
 //!
@@ -104,6 +133,8 @@ pub mod carrier;
 mod contract_selection;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 mod dial;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub use dial::TcpSetup;
 mod driver;
 
 mod error;
@@ -131,9 +162,11 @@ pub use backoff::{Backoff, DEFAULT_BACKOFF_JITTER};
 pub use driver::DialRequest;
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::handle::JoinError;
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub use driver::snapshot::SessionSnapshot;
 pub use driver::{PipeDirection, StreamId};
 pub use error::{ConnectError, ReadExactError, ReadToEndError};
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use proto::admission::PrefixRejection;
 pub use proto::admission::{
     Admission, AdmissionDecision, AdmissionStage, AdmissionVerdict, AdmittedValue,
@@ -143,7 +176,7 @@ pub use proto::admission::{
 pub use proto::error::{ApplicationErrorCode, TransportErrorCode};
 pub use proto::exporter::{ExportError, TlsState};
 pub use proto::frame::{DatagramChannelKind, Dir, Priority};
-pub use proto::host_events::{HostEvent, HostEvents};
+pub use proto::host_events::{DEFAULT_TRACER_BACKLOG, HostEvent, HostEvents};
 pub use proto::ident::{alpn_protocols, default_alpn, next_protos};
 pub use proto::limit::{DatagramLimiter, LimitError, Limiter, Permit};
 #[cfg(all(feature = "tokio", not(loom)))]
@@ -153,15 +186,15 @@ pub use proto::listener::{
     SecureLayer, SessionConfigFn, SessionRequest,
 };
 pub use proto::listener::{
-    DEFAULT_FIRST_RECORD_TIMEOUT, DEFAULT_SOURCE_PREFIX_V4, DEFAULT_SOURCE_PREFIX_V6, HandleError,
-    ListenerConfig, ListenerLimits, ListenerStats, MAX_INSTANCE_ID_LEN, OnReject, PressureEvent,
-    RejectAction, RejectError, RejectInfo,
+    AdmissionStats, DEFAULT_FIRST_RECORD_TIMEOUT, DEFAULT_SOURCE_PREFIX_V4,
+    DEFAULT_SOURCE_PREFIX_V6, HandleError, ListenerConfig, ListenerLimits, ListenerStats,
+    MAX_INSTANCE_ID_LEN, OnReject, PressureEvent, RejectAction, RejectError, RejectInfo,
 };
 pub use proto::memory::{Attribution, MemoryBudget, MemorySnapshot, ReserveError, SessionMemory};
 pub use proto::meter::{AppBytes, Meter};
 pub use proto::params::{DEFAULT_MAX_LANES, DEFAULT_MAX_RECORD_SIZE};
 pub use proto::params::{Role, TransportParameters};
-#[cfg(all(feature = "tokio", not(loom)))]
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use proto::prefix_auth::PrefixAuthVerifier;
 pub use proto::prefix_auth::{
     InvalidPrefixAuth, MemoryPrefixStore, PREFIX_AUTH_BINDING_LEN, PREFIX_AUTH_EXPORTER_LABEL,
@@ -175,37 +208,36 @@ pub use proto::session::InvalidConfig;
 pub use proto::session::PacketError;
 pub use proto::session::shaping;
 pub use proto::session::{
-    AccountingPolicy, AckDelivery, CandidateOutcome, CandidateResult, Cap, CapacityFloor,
-    CarrierConnId, CarrierCounts, CarrierError, CarrierFailureEvent, CarrierKind, CarrierLoss,
-    CarrierLossUnit, CarrierSample, CarrierSource, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES,
-    DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_DATAGRAM_STREAM_QUEUE, DEFAULT_HANDSHAKE_TIMEOUT,
-    DEFAULT_JOIN_TIMEOUT, DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
-    DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF, DEFAULT_OVERFLOW_DELAY,
-    DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR, DatagramArrivals,
-    DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDispatchStats,
-    DatagramDrop, DatagramDrops, DatagramError, DatagramEvidenceSource, DatagramFeedback,
+    AccountingPolicy, CandidateOutcome, CandidateResult, Cap, CapacityFloor, CapsuleDetails,
+    CarrierConnId, CarrierCounters, CarrierError, CarrierFailureEvent, CarrierKind, CarrierRoute,
+    CarrierSample, CarrierSource, Change, Config, DEFAULT_DATAGRAM_SEND_BYTES,
+    DEFAULT_DATAGRAM_STREAM_BYTES, DEFAULT_HANDSHAKE_TIMEOUT, DEFAULT_JOIN_TIMEOUT,
+    DEFAULT_KEEP_ALIVE_PERIOD, DEFAULT_LATENCY_BUDGET, DEFAULT_MAX_BACKOFF,
+    DEFAULT_MAX_IDLE_TIMEOUT, DEFAULT_MAX_PREAMBLE, DEFAULT_MEMORY_BUDGET, DEFAULT_MIN_BACKOFF,
+    DEFAULT_OVERFLOW_DELAY, DEFAULT_PROBE_JITTER, DEFAULT_STANDBY_PROBE, DEFAULT_SUSPECT_FLOOR,
+    DatagramCarrier, DatagramConfig, DatagramCopyPolicy, DatagramDeadline, DatagramDetails,
+    DatagramDispatchStats, DatagramDrop, DatagramDrops, DatagramError, DatagramFeedback,
     DatagramLossSample, DatagramLossSourceExpired, DatagramPath, DatagramReplicaDegradation,
-    DatagramSendOptions, DatagramStats, DeadTimeout, DeliveryLoad, DirectionEvidence,
-    DirectionExclusion, DirectionHealth, DirectionState, DrainOutcome, EarlyData, EarlyDataState,
-    EpochPolicy, GoAway, HalfTotals, HoldSource, HooksConfig, InboundState, Inherit, JoinMissing,
-    JoinSecret, LaneStats, Liveness, LogLevel, Logger, MAX_JOIN_TIMEOUT, MAX_STREAM_CREDIT,
-    Multipath, MultipathConfig, OpenError, OutboundState, PipeAccounting, PipeAuth, PipeError,
-    PipeFailure, PipeHalf, PipeHealth, PipeHealthChange, PipeHealthReason, PipeHealthState, PipeId,
-    PipeLiveness, PipeOptions, PipeProofKind, PipeStats, PipeUpdate, Preamble, PrioritySource,
-    QualityBand, Redial, RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy,
-    RttSource, RuntimeConfig, STREAM_WINDOW_FLOOR, SchedulingConfig, SecurityConfig, SessionError,
-    SessionEvent, SessionId, SessionStats, ShapingConfig, StabilityPolicy, State as SessionState,
-    StreamError, StreamStats, Support, TimeoutsConfig, TraceRecord, Tracer, UniCredit,
-    WindowIncrease, WindowsConfig,
+    DatagramSendOptions, DeadTimeout, DirectionExclusion, DirectionHealth, DirectionState,
+    DrainError, DrainOutcome, EarlyData, EarlyDataState, EpochPolicy, GoAway, HalfTotals,
+    HoldSource, HooksConfig, InboundState, Inherit, JoinDetails, JoinMissing, JoinSecret,
+    LaneState, Liveness, LogLevel, Logger, Loss, LossUnit, MAX_JOIN_TIMEOUT, MAX_PREAMBLE,
+    MAX_STREAM_CREDIT, Multipath, MultipathConfig, OpenError, OutboundState, PeerRequest,
+    PipeAccounting, PipeAuth, PipeDiagnostics, PipeError, PipeFailure, PipeHalf, PipeHealth,
+    PipeHealthChange, PipeHealthReason, PipeHealthState, PipeId, PipeLanes, PipeLiveness,
+    PipeOptions, PipeProofKind, PipeReceive, PipeRtt, PipeSend, PipeShapingStats, PipeStats,
+    PipeUpdate, Preamble, QualityBand, QualityReference, Reading, ReceiveLane, Redial,
+    RedialAttempt, RedialCause, RedialOutcome, RedialResult, Redundancy, RttSource, RuntimeConfig,
+    STREAM_WINDOW_FLOOR, SchedulingConfig, SecurityConfig, SendLane, SendLimit, SessionDatagrams,
+    SessionDiagnostics, SessionError, SessionEvent, SessionId, SessionPipes, SessionReceive,
+    SessionSend, SessionStats, SessionStreams, SettingSource, ShapingConfig, StabilityPolicy,
+    State as SessionState, StreamError, StreamReceive, StreamSend, StreamStats, Support,
+    TimeoutsConfig, TraceRecord, Tracer, UniCredit, WindowIncrease, WindowsConfig,
 };
 pub use proto::session::{
     AllowRecordMode, AuthorizeJoin, CandidateId, CapacityLimits, CapacitySnapshot, ClockDomain,
     Directions, JoinAuthorization, JoinFirstBatch, MemberId, MemberSnapshot, MonotonicClock,
     PathPreference, RecordMode, RecordPolicy, RecordPolicyInput, SessionPolicy, SessionPolicyError,
-};
-pub use proto::session::{
-    PeerDelivery, PeerPhysicalLoss, PeerQualityStats, QualityObservation, QualitySource,
-    ReceiveQuality, ReceiveQueueDelay,
 };
 pub use proto::{Decision, LaterFuture};
 
@@ -235,13 +267,15 @@ pub use driver::capacity_change::{
 #[cfg(all(feature = "tokio", not(loom)))]
 pub use driver::capacity_change::{CapacityChange, CarrierOpener, ChangeAdmission, OpenedCarriers};
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-pub use driver::choice::{BootstrapError, HttpTarget};
+pub use driver::choice::{BootstrapError, CarrierWait, HttpTarget};
 #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 pub use driver::handle::{
     DatagramReservation, PreparedRead, StreamDatagram, WriteOptions, WriteReservation, Written,
 };
 #[cfg(all(feature = "tokio", not(loom)))]
-pub use driver::listen::{AdmissionStats, AdmissionVariants, Listener, PipeHint, VariantStats};
+pub use driver::listen::{Listener, PipeHint};
+#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+pub use driver::setup::{AdmissionVariants, VariantStats};
 #[cfg(all(feature = "tokio", not(loom)))]
 /// Borrowed Membership operations.
 pub type Membership<'a> = driver::handle::Membership<'a, driver::tokio::Tokio>;
@@ -306,14 +340,15 @@ pub mod adapter {
 
         pub use crate::proto::frame::channel::Prefix as DatagramChannelPrefix;
 
+        pub use crate::driver::account::MemoryCharge;
         pub use crate::driver::admission::{AdmitIo, ConnectionValue, proxied_source};
         pub use crate::driver::channel::{
             ChannelDemux, ChannelReceiver, ChannelRegistration, DatagramChannel,
         };
+        pub use crate::driver::connection_memory::ConnectionMemory;
         pub use crate::driver::lanes::{Lane, handle_lane};
         pub use crate::driver::listen::{
-            Admit, Admitted, Entry, JoinPrefix, ListenerAdapter, MemoryCharge, ResponseHead,
-            SetupGuard,
+            Admit, Admitted, Entry, JoinPrefix, ListenerAdapter, ResponseHead, SetupGuard,
         };
         pub use crate::driver::tokio::{
             ChunkBuf, ChunkWrite, DRAIN_LIMIT, SessionAdapter, spawn_drain, within,
@@ -334,7 +369,8 @@ pub mod adapter {
         /// HTTP and WebSocket adapters share.
         pub mod redirect {
             pub use crate::redirect::{
-                DEFAULT_MAX_REDIRECTS, RedirectError, check, is_redirect, same_origin,
+                DEFAULT_MAX_REDIRECTS, Origin, RedirectError, check, connect_error, is_redirect,
+                same_origin,
             };
         }
     }
@@ -379,14 +415,16 @@ pub mod adapter {
 /// |---|---|---|---|
 /// | sessions, streams, datagrams, pipes, events, tracer, close and abort | yes | yes | |
 /// | `resolve_duplicate` | yes | yes | |
-/// | carrier early data (`PipeIo::with_early_data`, QUIC 0-RTT) | yes | no | only the QUIC and TLS adapters, all async, produce it |
+/// | carrier early data (`PipeIo::with_early_data`, QUIC 0-RTT) | yes | no | only the QUIC and HTTP adapters, all async, produce it |
 /// | `Listener`: sessions, joins, resumption, `adapter().count_setup_failure()` | yes | yes | |
-/// | `Listener`: split carriers, lanes, admission (`Fallback`, `Takeover`), memory budget | yes | no | they serve the HTTP and QUIC adapters, all async |
+/// | `Listener`: admission, `Fallback`, `Takeover` | yes | yes | |
+/// | `Listener`: split carriers, lanes | yes | no | they serve the HTTP and QUIC adapters, all async |
 /// | `SessionController`, `CarrierCache` | yes | yes | shares candidate choices and retry admission across sessions |
 /// | streams as pipes (`open_pipe_stream`, `crate::stream_pipe`) | yes | no | a nested session's pipe threads would block on the outer stream, which a thread that drives sessions may not do |
 /// | lanes, `handle_lane` | yes | no | only multi-stream carriers (QUIC, HTTP/2 and 3) have lanes, all async |
 /// | `helpers::splice` | yes | no | relays streams using async I/O |
-/// | adapter crates (TLS, QUIC, WebSocket, HTTP) | yes | no | they build on tokio-based libraries |
+/// | TLS and WebSocket carriers (`zmux_rustls::blocking`, `zmux_websocket::blocking`) | yes | yes | |
+/// | QUIC and HTTP carriers (`zmux-quinn`, `zmux-http`, `zmux-h3`, `zmux-webtransport`) | yes | no | their libraries need a tokio runtime |
 ///
 /// ```no_run
 /// # fn example() -> Result<(), Box<dyn std::error::Error>> {
@@ -422,10 +460,13 @@ pub mod blocking {
         crate::driver::handle::Membership<'a, crate::driver::blocking::Blocking>;
 
     pub use crate::driver::blocking::{
-        CapacityChange, CarrierOpener, ChangeAdmission, Dial, OpenedCarriers, Pipe, PipeIo,
-        RecvStream, SendStream, Session, WaitError, present_pipe, tcp,
+        CapacityChange, CarrierBinding, CarrierOpener, ChangeAdmission, ChangeWait, Dial,
+        OpenedCarriers, Pipe, PipeHalves, PipeIo, RecvStream, SendStream, Session, WaitError,
+        present_pipe, tcp,
     };
-    pub use crate::driver::blocking_listen::{InboundTransform, Listener};
+    pub use crate::driver::blocking_listen::{
+        Fallback, InboundTransform, Listener, ListenerHooks, Takeover,
+    };
     /// Synchronous controller specializations.
     pub mod control {
         pub use crate::driver::blocking::{
@@ -441,10 +482,12 @@ pub mod blocking {
         pub type PipeAdapter<'a> =
             crate::driver::handle::PipeAdapter<'a, crate::driver::blocking::Blocking>;
 
+        pub use crate::driver::account::MemoryCharge;
         pub use crate::driver::blocking::{HandshakeWait, RecordRead, Watchdog};
-        pub use crate::driver::blocking_listen::ListenerAdapter;
         pub use crate::driver::blocking_listen::PipeHint;
-        pub use crate::driver::empty_message;
+        pub use crate::driver::blocking_listen::{Entry, ListenerAdapter};
+        pub use crate::driver::setup::Admit;
+        pub use crate::driver::{empty_message, message_too_large};
     }
 
     /// The helpers of the std driver, as `zmux::helpers` has them for the
@@ -476,6 +519,9 @@ pub enum DatagramWait {
 /// Inputs for a TCP carrier opening.
 #[derive(Clone, Default)]
 pub struct DialOptions {
+    /// Runs before each TCP connect attempt.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub socket_setup: Option<TcpSetup>,
     /// Prefix credential for this opening.
     pub credential: Option<std::sync::Arc<dyn CarrierCredential>>,
 }
@@ -504,6 +550,9 @@ pub struct SessionInfo {
     /// `max_idle_timeout`, this end's own before the peer's is known;
     /// `None` when neither end has one.
     pub idle_timeout: Option<std::time::Duration>,
+    /// The keep-alive period in force: the configured one, but at most half
+    /// of [`idle_timeout`](Self::idle_timeout); `None` when off.
+    pub keep_alive_period: Option<std::time::Duration>,
     /// GOAWAY watermarks received from the peer.
     pub goaway: Option<GoAway>,
     /// Session is established.
@@ -550,7 +599,7 @@ pub mod control {
         CarrierCacheStats, CarrierMeasurement, CarrierMeasurementSource, CarrierObservation,
         CarrierReportSource, CarrierRetryAfter, CarrierScore, Cooldown, CooldownEvent,
         DEFAULT_CARRIER_CACHE_ENTRIES, DEFAULT_CARRIER_CACHE_IMPORT_BYTES,
-        DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES, RetryMetrics,
+        DEFAULT_CARRIER_CACHE_IMPORT_ENTRIES, DEFAULT_COOLDOWN_BACKLOG, RetryMetrics,
     };
     #[cfg(all(feature = "tokio", not(loom)))]
     /// Configuration for the session controller.
@@ -569,15 +618,15 @@ pub mod control {
         AffinityCause, AffinitySwitches, CandidateAvoidance, CandidateEligibility,
         CandidateQualification, ChoicePolicy, ControllerBlock, ControllerError, ControllerLimits,
         ControllerSnapshot, EligibilityUpdate, GroupTarget, MemberClaim, MemberQuota,
-        QualityMeasurement, QualityReference, QuotaAffinity, QuotaAffinityView, QuotaDeficit,
-        QuotaRoles, ReplaceIntent, ReplacementOutcome, ReplacementReason, ReplacementState,
-        ReturnHold, RotationPolicy, SessionTarget, TargetCandidate,
+        QuotaAffinity, QuotaAffinityView, QuotaDeficit, QuotaRoles, ReplaceIntent,
+        ReplacementOutcome, ReplacementReason, ReplacementState, ReturnHold, RotationPolicy,
+        SessionTarget, StaleReference, TargetCandidate,
     };
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
-    pub use driver::retry::CooldownReason;
+    pub use driver::retry::{CooldownReason, ShortDropPolicy};
 }
 
 /// Examples from the README.
-#[cfg(doctest)]
+#[cfg(all(doctest, feature = "tokio"))]
 #[doc = include_str!("../README.md")]
 struct ReadmeDoctests;

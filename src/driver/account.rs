@@ -5,14 +5,55 @@
 //! The ledger and the suspended list are separate leaf locks. Accounts
 //! return sessions to close after the session or listener lock is released.
 
+use std::io;
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Instant;
 
-use crate::proto::memory::Ledger;
+use crate::proto::memory::{Ledger, Reservation};
 use crate::proto::session::SessionCore as Core;
 
 /// The reader of a listener's live `max_suspended`.
 type MaxSuspended = Box<dyn Fn() -> Option<usize> + Send + Sync>;
+
+/// A carrier's memory reservation on its listener.
+pub struct MemoryCharge(Reservation);
+
+impl MemoryCharge {
+    /// Changes the reservation before using more capacity. A refusal
+    /// preserves the existing grant.
+    ///
+    /// # Errors
+    ///
+    /// The listener's budget has insufficient room for the increase.
+    pub fn resize(&mut self, bytes: u64) -> io::Result<()> {
+        if self.0.resize(bytes) {
+            Ok(())
+        } else {
+            Err(exhausted())
+        }
+    }
+
+    /// Raises the reservation to `bytes` if the budget has that much to
+    /// spare. Returns `false` and keeps the reservation otherwise: the
+    /// growth is optional and leaves the budget to the streams that wait
+    /// for it.
+    #[must_use]
+    pub fn grow(&mut self, bytes: u64) -> bool {
+        self.0.grow_optional(bytes)
+    }
+}
+
+impl std::fmt::Debug for MemoryCharge {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MemoryCharge")
+            .field("bytes", &self.0.bytes())
+            .finish_non_exhaustive()
+    }
+}
+
+fn exhausted() -> io::Error {
+    io::Error::other("listener memory budget exhausted")
+}
 
 /// Suspended sessions a session's report picked for closing, and whether
 /// the suspended limit is to be applied, both done once the session's lock
@@ -78,6 +119,14 @@ impl<S> Account<S> {
                 suspended: Vec::new(),
             }),
         })
+    }
+
+    /// Reserves `bytes` for a carrier on the listener's ledger.
+    pub(crate) fn reserve(&self, bytes: u64) -> io::Result<MemoryCharge> {
+        self.ledger
+            .reserve(bytes)
+            .map(MemoryCharge)
+            .ok_or_else(exhausted)
     }
 
     /// Binds the reader of the listener's live `max_suspended`, once.

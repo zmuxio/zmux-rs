@@ -168,7 +168,7 @@ async fn the_session_configuration_sees_sni_and_alpn() {
         b"half-rtt"
     );
     drop(bounded(echo).await.unwrap());
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -198,7 +198,7 @@ async fn a_join_discards_the_parameters() {
     assert_eq!(listener.stats().joins, 1);
     assert_eq!(listener.stats().sessions, 1);
     drop(server);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -240,7 +240,7 @@ async fn a_refused_carrier_drops_the_presented_session() {
     let server = bounded(listener.accept()).await.unwrap();
     assert_eq!(listener.stats().sessions, 1);
     drop(server);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -267,7 +267,7 @@ async fn a_draining_listener_refuses_after_its_parameters() {
     let client = connect_to(addr, client_tls, &options).await.unwrap();
     let server = bounded(listener.accept()).await.unwrap();
     drop(server);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -337,7 +337,7 @@ async fn hello_retry_defers_the_parameters_until_the_actual_alpn_is_available() 
     assert_eq!(state.alpn.as_deref(), Some(b"zmux".as_slice()));
     assert_eq!(state.server_name.as_deref(), Some("localhost"));
     assert!(chosen.try_recv().is_err());
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serve.await.unwrap();
 }
@@ -432,7 +432,7 @@ async fn the_parameters_follow_the_configuration_chosen_by_sni() {
         let server = bounded(listener.accept()).await.unwrap();
         assert_eq!(client.info().multipath, expected, "{name}");
         drop(server);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     }
     listener.close();
     serve.await.unwrap();

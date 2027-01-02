@@ -194,7 +194,7 @@ async fn resumed_connections_send_and_accept_0rtt() {
     assert!(!report.sent() && report.accepted().is_none());
     assert!(!exchange(&first, &listener, b"first").await);
     assert!(memory.get("localhost").is_some());
-    first.close(zmux::VarInt::ZERO, b"").await;
+    let _ = first.close(zmux::VarInt::ZERO, b"").await;
     // Resumed: the request goes as 0-RTT data.
     let (second, report) = zmux_quinn::connect(&c_ep, addr, "localhost", &opts, plain_early())
         .await
@@ -203,7 +203,7 @@ async fn resumed_connections_send_and_accept_0rtt() {
     // Its current replayability is not evidence of whether 0-RTT was sent.
     exchange(&second, &listener, b"second, in 0-RTT").await;
     settled(&report, true);
-    second.close(zmux::VarInt::ZERO, b"").await;
+    let _ = second.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -231,7 +231,7 @@ async fn zmux_family_cannot_authorize_0rtt() {
             assert!(!report.sent());
             assert!(!exchange(&session, &listener, b"same family").await);
             assert!(memory.get("localhost").is_none());
-            session.close(zmux::VarInt::ZERO, b"").await;
+            let _ = session.close(zmux::VarInt::ZERO, b"").await;
         }
         listener.close();
         serving.await.unwrap();
@@ -252,7 +252,7 @@ async fn rejected_0rtt_sent_again(cfg: fn() -> Config) {
         .await
         .unwrap();
     exchange(&first, &listener, b"first").await;
-    first.close(zmux::VarInt::ZERO, b"").await;
+    let _ = first.close(zmux::VarInt::ZERO, b"").await;
     first.closed().await;
     listener.close();
     serving.await.unwrap();
@@ -265,7 +265,7 @@ async fn rejected_0rtt_sent_again(cfg: fn() -> Config) {
         .unwrap();
     assert!(!exchange(&second, &listener2, b"sent again after the rejection").await);
     settled(&report, false);
-    second.close(zmux::VarInt::ZERO, b"").await;
+    let _ = second.close(zmux::VarInt::ZERO, b"").await;
     listener2.close();
     serving.await.unwrap();
 }
@@ -373,7 +373,7 @@ async fn refused_carries_early_streams_once(cfg: fn() -> Config) {
             .await
             .unwrap();
     exchange(&first, &a, b"first").await;
-    first.close(zmux::VarInt::ZERO, b"").await;
+    let _ = first.close(zmux::VarInt::ZERO, b"").await;
     // `b` resumes the session of `a` and refuses its 0-RTT data.
     let (second, report) =
         zmux_quinn::connect(&c_ep, b_ep.local_addr().unwrap(), "localhost", &opts, cfg())
@@ -437,7 +437,7 @@ async fn refused_carries_early_streams_once(cfg: fn() -> Config) {
     assert_eq!(fin_r.read_to_end(16).await.unwrap(), b"ok");
     assert_eq!(open_r.read_to_end(16).await.unwrap(), b"ok");
     settled(&report, false);
-    second.close(zmux::VarInt::ZERO, b"").await;
+    let _ = second.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(60), server.closed())
         .await
         .expect("the server did not see the close");
@@ -508,7 +508,7 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
             .await
             .unwrap();
         exchange(&one, &plain, b"obtain a resumption ticket").await;
-        one.close(zmux::VarInt::ZERO, b"").await;
+        let _ = one.close(zmux::VarInt::ZERO, b"").await;
         plain.close();
         serving.await.unwrap();
 
@@ -579,7 +579,7 @@ async fn prefix_ticket_refuses_quic_early_data_after_the_handshake() {
                 .bound_prefix_principal(),
             None
         );
-        session.close(zmux::VarInt::ZERO, b"").await;
+        let _ = session.close(zmux::VarInt::ZERO, b"").await;
         service.stop_admission();
         service.admission_stopped().await;
         protected.close();
@@ -634,7 +634,7 @@ async fn the_session_configuration_sees_sni_and_alpn_in_0rtt() {
             .await
             .unwrap();
         exchange(&c, &listener, msg).await;
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
     let seen = seen.lock().unwrap().clone();
     assert_eq!(seen.len(), 2);

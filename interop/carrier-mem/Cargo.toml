@@ -2,7 +2,7 @@
 name = "zmux-carrier-mem"
 version = "0.0.0"
 edition = "2024"
-rust-version = "1.95"
+rust-version = "1.89"
 publish = false
 description = "Heap per idle connection of zmux's carriers (TCP, TLS 1.3, QUIC) and of zmux over them"
 

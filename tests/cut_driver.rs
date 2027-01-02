@@ -126,7 +126,7 @@ fn no_timers() -> Config {
     cfg.max_incoming_streams = 1;
     cfg.max_incoming_uni_streams = zmux::UniCredit::Limit(1);
     cfg.enable_datagrams = true;
-    cfg.datagram.send_queue = 1;
+    cfg.datagram.send_queue = std::num::NonZeroUsize::new(1);
     cfg.datagram.queue_delay = None;
     cfg
 }
@@ -310,7 +310,7 @@ async fn waiting_calls(script: &str, at: usize, reset: bool, trace: Trace) {
                 continue;
             }
             closing.push(tokio::spawn(async move {
-                end.close(VarInt::from_u32(42), b"").await;
+                let _ = end.close(VarInt::from_u32(42), b"").await;
             }));
         }
         tokio::task::yield_now().await;
@@ -369,7 +369,7 @@ async fn waiting_calls(script: &str, at: usize, reset: bool, trace: Trace) {
                 "{reason:?}"
             );
         }
-        assert_eq!(end.stats().streams_active, 0);
+        assert_eq!(end.stats().streams.active, 0);
     }
     assert_eq!(
         flush.await.unwrap(),
@@ -463,7 +463,6 @@ async fn lone_carrier(split: bool, reset: bool) {
     limits.limits.first_record_timeout = Duration::from_secs(2);
     limits.limits.handshake_timeout = Some(Duration::from_secs(3));
     limits.limits.max_pending = Some(1);
-    limits.limits.max_pending_per_source = 2;
     let listener = Listener::new(cfg, limits).unwrap();
     let duration = Duration::from_secs(if split { 3 } else { 2 });
     let due = domain.now() + duration;

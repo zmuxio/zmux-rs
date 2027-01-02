@@ -370,7 +370,7 @@ impl ReceiveStore {
     pub(super) const DIRECTION_ARENA: u64 = Self::DESCRIPTORS_PER_DIRECTION * Self::DESCRIPTOR;
     // ReceiveQueue is inline in the stream slot. Include its sending half
     // and multipath state even before a peer opens a bidirectional stream.
-    pub(super) const DIRECTION_PRIVATE: u64 = super::stream::Slab::SLOT as u64
+    pub(super) const DIRECTION_PRIVATE: u64 = super::stream::Slab::SEND as u64
         + size_of::<Sparse>() as u64
         + size_of::<super::reasm::Arrived>() as u64
         + super::reasm::EVIDENCE_MARGIN as u64;

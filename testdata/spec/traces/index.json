@@ -3441,6 +3441,18 @@
       "steps": 11
     },
     {
+      "id": "multipath.spread.measurement_copies",
+      "file": "fixtures/traces/multipath/spread/measurement_copies.ndjson",
+      "title": "Repeated measurement copies before an original deliver its bytes once",
+      "refs": [
+        "MULTIPATH.md#7.5.3",
+        "MULTIPATH.md#7.6"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 13
+    },
+    {
       "id": "multipath.spread.beyond_window",
       "file": "fixtures/traces/multipath/spread/beyond_window.ndjson",
       "title": "Reordered data beyond the window is fatal",
@@ -3623,6 +3635,130 @@
       "findings": [],
       "profile": "zmux-mp",
       "steps": 24
+    },
+    {
+      "id": "multipath.failover.staggered_recovery",
+      "file": "fixtures/traces/multipath/failover/staggered_recovery.ndjson",
+      "title": "Two suspect paths recover 80 ms apart after a common stall longer than T_fail",
+      "refs": [
+        "MULTIPATH.md#7.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 28
+    },
+    {
+      "id": "multipath.join.suspect_at_cap",
+      "file": "fixtures/traces/multipath/join/suspect_at_cap.ndjson",
+      "title": "A join restores missing outbound coverage at the cap before suspension",
+      "refs": [
+        "MULTIPATH.md#5.4",
+        "MULTIPATH.md#7.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 29
+    },
+    {
+      "id": "multipath.failover.backoff_recovery",
+      "file": "fixtures/traces/multipath/failover/backoff_recovery.ndjson",
+      "title": "The first path to recover leaves time for the next carrier retry on the other",
+      "refs": [
+        "MULTIPATH.md#7.1",
+        "MULTIPATH.md#7.2"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 27
+    },
+    {
+      "id": "multipath.failover.downlink_progress",
+      "file": "fixtures/traces/multipath/failover/downlink_progress.ndjson",
+      "title": "Input on a suspect attachment keeps it alive beyond the recovery cap",
+      "refs": [
+        "MULTIPATH.md#7.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 54
+    },
+    {
+      "id": "multipath.failover.downlink_covered",
+      "file": "fixtures/traces/multipath/failover/downlink_covered.ndjson",
+      "title": "Input on a suspect attachment no longer keeps it once, after T_dead, the peer knows that another one delivers",
+      "refs": [
+        "MULTIPATH.md#7.1"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 58
+    },
+    {
+      "id": "multipath.join.no_peer_evidence",
+      "file": "fixtures/traces/multipath/join/no_peer_evidence.ndjson",
+      "title": "Confirmation alone keeps the original slot when the new carrier fails",
+      "refs": [
+        "MULTIPATH.md#5.4",
+        "MULTIPATH.md#5.7"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 13
+    },
+    {
+      "id": "multipath.join.unnamed_at_cap",
+      "file": "fixtures/traces/multipath/join/unnamed_at_cap.ndjson",
+      "title": "An unnamed join cannot displace the healthy bootstrap at the peer cap",
+      "refs": [
+        "MULTIPATH.md#5.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 11
+    },
+    {
+      "id": "multipath.join.named_below_cap",
+      "file": "fixtures/traces/multipath/join/named_below_cap.ndjson",
+      "title": "An explicitly named attachment retires even with room for both",
+      "refs": [
+        "MULTIPATH.md#5.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 14
+    },
+    {
+      "id": "multipath.join.idle_peer_at_cap",
+      "file": "fixtures/traces/multipath/join/idle_peer_at_cap.ndjson",
+      "title": "A join naming pipe zero can replace an idle bootstrap at the cap of one",
+      "refs": [
+        "MULTIPATH.md#5.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 15
+    },
+    {
+      "id": "multipath.join.keep_named_slot",
+      "file": "fixtures/traces/multipath/join/keep_named_slot.ndjson",
+      "title": "New progress does not redirect the named replacement at confirmation",
+      "refs": [
+        "MULTIPATH.md#5.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 27
+    },
+    {
+      "id": "multipath.join.failed_slot_first",
+      "file": "fixtures/traces/multipath/join/failed_slot_first.ndjson",
+      "title": "A failed attachment takes precedence over the named live attachment at confirmation",
+      "refs": [
+        "MULTIPATH.md#5.4"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 27
     },
     {
       "id": "multipath.failover.last_pipe_survives_pause",
@@ -4129,6 +4265,17 @@
       "steps": 21
     },
     {
+      "id": "multipath.failover.staggered_inbound",
+      "file": "fixtures/traces/multipath/failover/staggered_inbound.ndjson",
+      "title": "An alternative must carry a record after the silent pipe missed its probe interval",
+      "refs": [
+        "MULTIPATH.md#7.3"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 17
+    },
+    {
       "id": "multipath.join.bound_mode",
       "file": "fixtures/traces/multipath/join/bound_mode.ndjson",
       "title": "A Bound join verifies only on a carrier whose exporter both ends share: a Hello made with another binding is a join authentication failure",
@@ -4168,7 +4315,7 @@
     {
       "id": "multipath.ack.pipe_ping_rate_limit",
       "file": "fixtures/traces/multipath/ack/pipe_ping_rate_limit.ndjson",
-      "title": "Fifteen joins accepted at once: the first records of at most 8 carry their PIPE_PING in the first second, the rest as soon as the limit allows",
+      "title": "Fifteen joins accepted at once: the first records of at most 12 carry their PIPE_PING in the first second, the rest as soon as the limit allows",
       "refs": [
         "MULTIPATH.md#5.4",
         "MULTIPATH.md#6.4"
@@ -4250,13 +4397,13 @@
     {
       "id": "multipath.tier.overflow_and_return",
       "file": "fixtures/traces/multipath/tier/overflow_and_return.ndjson",
-      "title": "A pipe that is not writable does not make its tier overflow. A less-preferred tier takes only what the preferred tier cannot send within the overflow delay (drain test) or data that has waited for it that long (age test), and traffic returns as soon as the backlog fits",
+      "title": "A pipe that is not writable does not make its tier overflow. While a pipe of the preferred tier is unmeasured, a less-preferred tier takes only data that has waited for the overflow delay (age test), and traffic returns afterwards",
       "refs": [
         "MULTIPATH.md#9"
       ],
       "findings": [],
       "profile": "zmux-mp",
-      "steps": 37
+      "steps": 28
     },
     {
       "id": "multipath.tier.failover_to_lower_tier",
@@ -4300,7 +4447,7 @@
       ],
       "findings": [],
       "profile": "zmux-mp",
-      "steps": 31
+      "steps": 32
     },
     {
       "id": "multipath.tier.online_local_changes",
@@ -4371,15 +4518,26 @@
       "steps": 11
     },
     {
-      "id": "multipath.listener.per_source_limit",
-      "file": "fixtures/traces/multipath/listener/per_source_limit.ndjson",
-      "title": "A listener holds at most 8 unauthenticated carriers per source and closes those that send no first record within 2 s",
+      "id": "multipath.listener.pending_shares",
+      "file": "fixtures/traces/multipath/listener/pending_shares.ndjson",
+      "title": "One source may hold every pending carrier until another asks; then the newest carriers of the source with the most are closed down to equal shares. Carriers that send no first record within 2 s are closed",
       "refs": [
         "MULTIPATH.md#5.6"
       ],
       "findings": [],
       "profile": "zmux-mp",
-      "steps": 20
+      "steps": 37
+    },
+    {
+      "id": "multipath.listener.pending_many_sources",
+      "file": "fixtures/traces/multipath/listener/pending_many_sources.ndjson",
+      "title": "With as many sources as slots, a carrier from a further source closes the oldest pending carrier; a source that holds as many as any other gets no further slot",
+      "refs": [
+        "MULTIPATH.md#5.6"
+      ],
+      "findings": [],
+      "profile": "zmux-mp",
+      "steps": 15
     },
     {
       "id": "multipath.listener.unconfirmed_evicts_oldest",
@@ -4965,7 +5123,7 @@
     {
       "id": "resume.credit.unretired_cap",
       "file": "fixtures/traces/resume/credit/unretired_cap.ndjson",
-      "title": "A peer that joins and drops attachments without ever answering PIPE_ABANDON is held to max_pipes + 8 unretired attachments, the bootstrap pair included: further joins are refused in the Reply, and unilateral retirement frees the state",
+      "title": "A peer that joins and drops attachments without ever answering PIPE_ABANDON is held to max_pipes + 8 unretired attachments, the bootstrap pair included: further joins reclaim failed slots, and unilateral retirement frees the state",
       "refs": [
         "MULTIPATH.md#5.4",
         "MULTIPATH.md#8.4",
@@ -4973,7 +5131,7 @@
       ],
       "findings": [],
       "profile": "zmux-mp-resume",
-      "steps": 94
+      "steps": 95
     },
     {
       "id": "resume.rejoin.cut_off_rejoins_still_resume",
@@ -4991,14 +5149,14 @@
     {
       "id": "resume.rejoin.live_one_way_attachment_displaced",
       "file": "fixtures/traces/resume/rejoin/live_one_way_attachment_displaced.ndjson",
-      "title": "While suspended at the cap of unretired attachments with none failed, a rejoin that provides the missing direction displaces the live one-way attachment with the oldest last progress instead of being refused",
+      "title": "While suspended at the cap of unretired attachments with none failed, a rejoin that provides the missing direction displaces the live one-way attachment with the ID named in its Hello",
       "refs": [
         "MULTIPATH.md#5.4",
         "RESUME.md#4.3"
       ],
       "findings": [],
       "profile": "zmux-mp-resume",
-      "steps": 35
+      "steps": 36
     },
     {
       "id": "resume.rejoin.silent_downlink_replaced",
@@ -5026,16 +5184,28 @@
       "steps": 17
     },
     {
-      "id": "resume.suspend.last_pipe_fails_on_t_fail",
-      "file": "fixtures/traces/resume/suspend/last_pipe_fails_on_t_fail.ndjson",
-      "title": "With resume in use the last usable pipe fails on T_fail like any other, and the session suspends",
+      "id": "resume.suspend.idle_without_coverage",
+      "file": "fixtures/traces/resume/suspend/idle_without_coverage.ndjson",
+      "title": "Idle expiry during a common stall starts the resume window",
+      "refs": [
+        "SPEC.md#6.4",
+        "RESUME.md#4.2"
+      ],
+      "findings": [],
+      "profile": "zmux-mp-resume",
+      "steps": 12
+    },
+    {
+      "id": "resume.suspend.last_pipe_fails_on_t_dead",
+      "file": "fixtures/traces/resume/suspend/last_pipe_fails_on_t_dead.ndjson",
+      "title": "The last outbound pipe remains suspect through T_fail with resume in use. The session suspends at T_dead",
       "refs": [
         "MULTIPATH.md#7.1",
         "RESUME.md#4.1"
       ],
       "findings": [],
       "profile": "zmux-mp-resume",
-      "steps": 14
+      "steps": 17
     },
     {
       "id": "resume.suspend.draining_survives_suspension",

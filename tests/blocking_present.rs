@@ -68,7 +68,12 @@ fn record(r: &mut impl Read) -> Vec<u8> {
 #[test]
 fn the_parameters_leave_before_the_peer_writes() {
     bounded(|| {
-        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
+        let listener = Listener::new(
+            Config::default(),
+            patient::patient(),
+            zmux::blocking::ListenerHooks::default(),
+        )
+        .unwrap();
         let (mut ours, theirs) = tcp_pair();
         let l = listener.clone();
         let handled =
@@ -94,7 +99,7 @@ fn the_parameters_leave_before_the_peer_writes() {
         let server = listener.accept().unwrap();
         assert_eq!(listener.presenting_writers(), 0);
         drop(server);
-        client.close(zmux::VarInt::ZERO, b"");
+        let _ = client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }
@@ -104,7 +109,12 @@ fn the_parameters_leave_before_the_peer_writes() {
 #[test]
 fn a_peer_that_writes_first_is_answered() {
     bounded(|| {
-        let listener = Listener::new(Config::default(), patient::patient(), None).unwrap();
+        let listener = Listener::new(
+            Config::default(),
+            patient::patient(),
+            zmux::blocking::ListenerHooks::default(),
+        )
+        .unwrap();
         let (ours, theirs) = tcp_pair();
         let l = listener.clone();
         let handled =
@@ -119,7 +129,7 @@ fn a_peer_that_writes_first_is_answered() {
         let server = listener.accept().unwrap();
         assert_eq!(listener.presenting_writers(), 0);
         drop(server);
-        client.close(zmux::VarInt::ZERO, b"");
+        let _ = client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }
@@ -169,7 +179,12 @@ fn a_blocked_write_ends_with_the_close_bound() {
     let mut timers = clock.registrations();
     let mut config = Config::default();
     config.runtime.clock_domain = domain.clone();
-    let listener = Listener::new(config, ListenerConfig::default(), None).unwrap();
+    let listener = Listener::new(
+        config,
+        ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let state = Arc::new((Mutex::new(Shut::default()), Condvar::new()));
     let (entered, writing) = mpsc::sync_channel(1);
     let held = Held(state.clone(), entered);
@@ -282,7 +297,12 @@ fn held_join(
 ) {
     let mut limits = patient::patient();
     limits.limits.pending_join_timeout = JOIN_TIMEOUT;
-    let listener = Listener::new(joining(Some(domain)), limits, None).unwrap();
+    let listener = Listener::new(
+        joining(Some(domain)),
+        limits,
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let gate: GateState = Arc::new((Mutex::new(Opened::Closed), Condvar::new()));
     let (client0, server0) = tcp_pair();
     let (reader, closer) = (server0.try_clone().unwrap(), server0.try_clone().unwrap());
@@ -331,7 +351,7 @@ fn a_join_before_registration_joins_once_registered() {
         assert_eq!(hear.recv().unwrap(), Heard::Joined(true));
         assert_eq!(listener.stats().joins, 1);
         drop(server);
-        client.close(zmux::VarInt::ZERO, b"");
+        let _ = client.close(zmux::VarInt::ZERO, b"");
         listener.close();
     });
 }

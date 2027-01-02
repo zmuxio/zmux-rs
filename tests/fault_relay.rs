@@ -237,25 +237,25 @@ async fn direct(listener: &Listener, cfg: Config) -> (Session, Session) {
 
 async fn observe<T>(session: &Session, mut predicate: impl FnMut() -> Option<T>) -> T {
     loop {
-        let observed = session.membership().capacity().observed;
+        let changed = session.membership().changed();
         if let Some(value) = predicate() {
             return value;
         }
-        session.membership().capacity_changed(observed).await;
+        changed.await;
     }
 }
 
 async fn joined_pipe(session: &Session, except: Option<zmux::PipeId>) -> zmux::PipeId {
     observe(session, || {
         session
-            .observation()
-            .pipe_stats()
+            .snapshot()
+            .pipes
             .into_iter()
             .find(|pipe| {
                 pipe.pipe.get() != 0
                     && Some(pipe.pipe) != except
                     && pipe.peer_attached
-                    && pipe.outbound == Some(OutboundState::Active)
+                    && pipe.send.as_ref().map(|s| s.state) == Some(OutboundState::Active)
             })
             .map(|pipe| pipe.pipe)
     })
@@ -265,11 +265,11 @@ async fn joined_pipe(session: &Session, except: Option<zmux::PipeId>) -> zmux::P
 async fn lost(session: &Session, pipe: zmux::PipeId) {
     observe(session, || {
         session
-            .observation()
-            .pipe_stats()
+            .snapshot()
+            .pipes
             .into_iter()
             .find(|p| p.pipe == pipe)
-            .is_none_or(|p| p.outbound == Some(OutboundState::Failed))
+            .is_none_or(|p| p.send.as_ref().map(|s| s.state) == Some(OutboundState::Failed))
             .then_some(())
     })
     .await;
@@ -283,14 +283,14 @@ fn probe_options(period: Duration) -> PipeOptions {
     })
 }
 
-const WATCHDOG: Duration = Duration::from_hours(1);
+const WATCHDOG: Duration = Duration::from_secs(3600);
 
 #[tokio::test(start_paused = true)]
 async fn probes_keep_an_idle_relay_open() {
     tokio::time::timeout(WATCHDOG, async {
         let quiet = |config: &mut Config| {
             config.scheduling.liveness.probe_interval =
-                Some(zmux::Cap::Fixed(Duration::from_hours(1)));
+                Some(zmux::Cap::Fixed(Duration::from_secs(3600)));
             config.scheduling.liveness.probe_jitter = 0.0;
         };
         let listener = Listener::new(config(quiet), ListenerConfig::default()).unwrap();
@@ -305,7 +305,7 @@ async fn probes_keep_an_idle_relay_open() {
         let pipe = joined_pipe(&client, None).await;
         let link = relay.first_connection();
         let mut forwarded = link.forwarded.subscribe();
-        let pings = || client.pipe(pipe).unwrap().stats().unwrap().pings_sent;
+        let pings = || client.pipe(pipe).unwrap().diagnostics().pings_sent;
         let initial = pings();
         while pings() < initial + 3 {
             tokio::select! {
@@ -317,7 +317,7 @@ async fn probes_keep_an_idle_relay_open() {
         assert_eq!(relay.dial_count(), 1);
         control.release().unwrap();
         control.done().await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
 
         let relay = Relay::new(
             &listener,
@@ -336,7 +336,7 @@ async fn probes_keep_an_idle_relay_open() {
         tokio::join!(joined_pipe(&client, Some(first)), lost(&client, first));
         control.release().unwrap();
         control.done().await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -357,7 +357,7 @@ async fn a_black_hole_is_found_by_the_probe() {
         lost(&client, pipe).await;
         control.release().unwrap();
         control.done().await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .unwrap();
@@ -442,15 +442,15 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
         let control = controller.manage(&session, target, &[]).unwrap();
         session.pipe(zmux::PipeId::new(0)).unwrap().abort().unwrap();
         alternate_started.notified().await;
-        assert_eq!(session.membership().capacity().reserved_attachments, 2);
+        assert_eq!(session.snapshot().capacity.reserved_attachments, 2);
         confirm_winner.notify_one();
         observe(&session, || {
-            let capacity = session.membership().capacity();
+            let capacity = session.snapshot().capacity;
             (capacity.covered == Directions::BOTH && capacity.reserved_attachments == 0)
                 .then_some(())
         })
         .await;
-        assert_eq!(control.snapshot().host_calls_in_flight, 1);
+        assert_eq!(control.snapshot().host_calls_in_flight, 0);
         control.release().unwrap();
         control.done().await;
     })
@@ -459,7 +459,7 @@ async fn a_confirmed_recovery_releases_the_alternates_protocol_reservation() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn directional_recovery_alternatives_share_the_batch_deadline() {
+async fn directional_recovery_alternatives_share_a_batch_and_have_their_own_time() {
     tokio::time::timeout(Duration::from_secs(2), async {
         let config = config(|_| {});
         let listener = Listener::new(config.clone(), ListenerConfig::default()).unwrap();
@@ -519,8 +519,8 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         assert_eq!(id, "duplex");
         assert_eq!(send.need, Directions::SEND);
         assert_eq!(duplex.need, Directions::BOTH);
-        assert_eq!(duplex.deadline, send.deadline);
-        assert_eq!(session.membership().capacity().reserved_attachments, 2);
+        assert!(duplex.deadline > send.deadline);
+        assert_eq!(session.snapshot().capacity.reserved_attachments, 2);
 
         release_duplex.notify_one();
         let mut view = control.subscribe();
@@ -529,7 +529,7 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         view.wait_for(|state| {
             state.attempts.is_empty()
                 && state.capacity.reserved_attachments == 0
-                && state.members.iter().any(|member| {
+                && session.snapshot().capacity.members.iter().any(|member| {
                     member.complete
                         && member.covered == Directions::BOTH
                         && member
@@ -540,8 +540,8 @@ async fn directional_recovery_alternatives_share_the_batch_deadline() {
         })
         .await
         .unwrap();
-        assert_eq!(session.membership().capacity().covered, Directions::BOTH);
-        assert_eq!(session.membership().capacity().reserved_attachments, 0);
+        assert_eq!(session.snapshot().capacity.covered, Directions::BOTH);
+        assert_eq!(session.snapshot().capacity.reserved_attachments, 0);
         assert!(started.try_recv().is_err());
         release_send.notify_one();
         control.release().unwrap();
@@ -591,7 +591,7 @@ async fn an_open_keeps_its_pending_place_until_the_session_inherits_it() {
         let control = control.unwrap();
         control.release().unwrap();
         control.done().await;
-        session.close(zmux::VarInt::ZERO,b"").await;
+        let _ = session.close(zmux::VarInt::ZERO,b"").await;
     }).await.unwrap();
 }
 
@@ -793,10 +793,9 @@ async fn a_single_recovery_candidate_retries_at_the_sampled_cadence() {
         .with_cache_key("only")
         .join_only();
         let mut cache = CarrierCacheConfig::default();
-        cache.backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(1));
         cache.recovery_sample = || 0.5;
-        cache.backoff.jitter = 0.0;
-        cache.backoff.jitter_up = 0.0;
+        cache.recovery_backoff = Backoff::new(Duration::from_secs(1), Duration::from_secs(1));
+        cache.recovery_backoff.jitter = 1.0;
         let mut options = ControllerOptions::new("single-recovery-cooldown", vec![candidate]);
         options.cache = Some(CarrierCache::new(cache).unwrap());
         let controller = SessionController::new(options).unwrap();
@@ -891,11 +890,11 @@ async fn a_suspended_recovery_deadline_is_strictly_inside_grace() {
 }
 
 #[tokio::test(start_paused = true)]
-async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_failure() {
+async fn a_managed_ack_stall_preserves_coverage_and_redials_past_silent_openers() {
     use std::sync::atomic::AtomicUsize;
 
     static CADENCE_SAMPLES: AtomicUsize = AtomicUsize::new(0);
-    tokio::time::timeout(Duration::from_secs(20), async {
+    tokio::time::timeout(Duration::from_secs(60), async {
         let config = config(|cfg| {
             cfg.scheduling.liveness.probe_interval = Some(zmux::Cap::Fixed(Duration::from_secs(1)));
             cfg.scheduling.liveness.probe_jitter = 0.0;
@@ -922,8 +921,10 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
                     if first {
                         zmux::OpenedCarriers::ready(vec![alternate.carrier()])
                     } else {
+                        let deadline = request.deadline;
                         started.send(request).unwrap();
-                        std::future::pending().await
+                        sleep_until(deadline.into()).await;
+                        Err(std::io::ErrorKind::TimedOut.into()).into()
                     }
                 }
             }
@@ -979,7 +980,7 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
             .unwrap();
         let q = joined_pipe(&session, None).await;
         observe(&session, || {
-            session.pipe(q)?.health()?.send.settled.then_some(())
+            session.pipe(q)?.stats().health.send.settled.then_some(())
         })
         .await;
         let p = zmux::PipeId::new(0);
@@ -990,8 +991,9 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
         lost(&session, p).await;
         let covered = control.snapshot().capacity.covered;
         assert!(covered.contains(Directions::SEND));
-        assert_eq!(calls.load(Ordering::SeqCst), 1);
-        assert!(recovery.try_recv().is_err());
+        // The idle sibling could have shared the outage until its probe was answered.
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        recovery.try_recv().unwrap();
 
         alternate
             .first_connection()
@@ -999,8 +1001,13 @@ async fn a_managed_ack_stall_preserves_coverage_and_waits_for_actual_opener_fail
             .store(true, Ordering::SeqCst);
         recovery.recv().await.unwrap();
         lost(&session, q).await;
-        assert_eq!(calls.load(Ordering::SeqCst), 2);
-        assert_eq!(CADENCE_SAMPLES.load(Ordering::SeqCst), 0);
+        // A dial without an answer is overdue long before its deadline:
+        // others start at the recovery cadence.
+        while calls.load(Ordering::SeqCst) <= 3 {
+            recovery.recv().await.unwrap();
+        }
+        let starts = calls.load(Ordering::SeqCst);
+        assert!(CADENCE_SAMPLES.load(Ordering::SeqCst) >= starts - 3);
         control.release().unwrap();
         control.done().await;
     })
@@ -1058,9 +1065,11 @@ async fn controller_empty_target_keeps_redundant_coverage() {
             )
             .unwrap();
         let mut view = control.subscribe();
-        view.wait_for(|s| s.members.len() == 2 && s.members.iter().all(|m| m.complete))
-            .await
-            .unwrap();
+        let complete = || {
+            let members = session.snapshot().capacity.members;
+            members.len() == 2 && members.iter().all(|m| m.complete)
+        };
+        view.wait_for(|_| complete()).await.unwrap();
         control
             .set_target(SessionTarget {
                 credential: None,
@@ -1068,10 +1077,9 @@ async fn controller_empty_target_keeps_redundant_coverage() {
                 ..Default::default()
             })
             .unwrap();
-        let result = view.wait_for(|s| s.revision == 2).await.unwrap();
-        assert_eq!(result.members.len(), 2);
-        assert!(result.members.iter().all(|m| m.complete));
-        assert_eq!(session.membership().capacity().covered, Directions::BOTH);
+        view.wait_for(|s| s.revision == 2).await.unwrap();
+        assert!(complete());
+        assert_eq!(session.snapshot().capacity.covered, Directions::BOTH);
     })
     .await
     .unwrap();
@@ -1205,7 +1213,7 @@ async fn controller_panicking_opener_finishes_without_waiting_for_deadline() {
                 .faults,
             0
         );
-        assert_eq!(session.membership().capacity().reserved_attachments, 0);
+        assert_eq!(session.snapshot().capacity.reserved_attachments, 0);
     })
     .await
     .unwrap();
@@ -1268,7 +1276,7 @@ async fn controller_takeover_settles_before_a_reentrant_sampler_returns() {
         let successor = next
             .take_over(&binding, SessionTarget::default(), &[])
             .unwrap();
-        assert_eq!(session.membership().capacity().reserved_attachments, 0);
+        assert_eq!(session.snapshot().capacity.reserved_attachments, 0);
 
         let mut timeline = Vec::new();
         let mut batch = 0;

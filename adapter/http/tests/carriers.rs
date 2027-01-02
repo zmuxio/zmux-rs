@@ -47,7 +47,7 @@ async fn exchange(client: Session, server: Session) {
     s.write_all(&data).await.unwrap();
     s.finish().unwrap();
     assert_eq!(r.read_to_end(1 << 20).await.unwrap(), data);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(5), echo)
         .await
         .unwrap()
@@ -233,7 +233,7 @@ fn a_split_carrier_joins() {
                     } else {
                         let a = addr.clone();
                         zmux_http::candidate_split(
-                            move || {
+                            move |_| {
                                 let a = a.clone();
                                 async move {
                                     let tcp = TcpStream::connect(a).await?;
@@ -246,7 +246,7 @@ fn a_split_carrier_joins() {
                         )
                     };
                     let mut request =
-                        zmux::ChangeRequest::new(&client.membership().capacity(), Duration::ZERO);
+                        zmux::ChangeRequest::new(&client.snapshot().capacity, Duration::ZERO);
                     request.add.push(zmux::MemberSpec {
                         candidate: None,
                         attachments: vec![zmux::AttachmentSpec::new(
@@ -392,6 +392,6 @@ fn a_trusted_intermediary_reports_the_source() {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }

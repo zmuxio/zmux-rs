@@ -462,7 +462,7 @@ impl Sim {
             let st = s.stats();
             if s.info().multipath != zmux::Multipath::InUse {
                 assert_eq!(
-                    st.retained, 0,
+                    st.send.bytes_retained, 0,
                     "seed {seed}: retained data without multipath"
                 );
             }

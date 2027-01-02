@@ -219,7 +219,7 @@ async fn a_bound_join_with_the_session_secret_from_the_exporter() {
     );
     transfer(&client, &server).await;
     assert_eq!(auth_failures(&server), 0);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -250,7 +250,7 @@ async fn bound_needs_an_exporter_at_both_ends() {
         "a bound join where the acceptor has no exporter"
     );
     assert_eq!(auth_failures(&server), 1);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
 }
 
 /// One step from an address to a session, and from a TCP listener to its
@@ -278,7 +278,7 @@ async fn connect_and_serve_with_zmux_alpn() {
     assert_eq!(client.info().protocol.as_deref(), Some("qmux-02"));
     assert_eq!(server.info().protocol.as_deref(), Some("qmux-02"));
     transfer(&client, &server).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     assert!(matches!(
         server.closing().await,
         zmux::SessionError::ApplicationClosed { remote: true, .. }
@@ -601,7 +601,7 @@ async fn behind_a_proxy_protocol_intermediary() {
             .unwrap();
             let server = listener.accept().await.unwrap();
             transfer(&client, &server).await;
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
             server.closing().await;
         }
         let seen = rx.recv().await.unwrap().unwrap();

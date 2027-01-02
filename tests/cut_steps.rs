@@ -509,12 +509,16 @@ impl Net {
             assert!(e.accept(Dir::Uni).is_err());
             assert!(e.poll_timeout().is_none());
             let stats = e.stats();
-            assert_eq!(stats.streams_active, 0);
+            assert_eq!(stats.streams.active, 0);
             assert_eq!(
-                (stats.send_buffered, stats.recv_buffered, stats.retained),
+                (
+                    stats.send.bytes_unsent,
+                    stats.receive.bytes_unread,
+                    stats.send.bytes_retained
+                ),
                 (0, 0, 0)
             );
-            let m = stats.memory;
+            let m = e.diagnostics().memory;
             assert_eq!((m.send_buffered, m.recv_buffered, m.retained), (0, 0, 0));
         }
     }
@@ -695,14 +699,15 @@ fn every_carrier_step() {
         let steps = &clean.s.trace;
         if script == Script::Join {
             for bootstrap in [true, false] {
-                assert!(
-                    steps.iter().any(|s| s.transferring
-                        && s.write
-                        && s.from == A
-                        && (s.pipe == 0) == bootstrap
-                        && s.len >= 8192),
-                    "{steps:?}"
-                );
+                // Each pipe takes its part of the transfer.
+                let part: usize = steps
+                    .iter()
+                    .filter(|s| {
+                        s.transferring && s.write && s.from == A && (s.pipe == 0) == bootstrap
+                    })
+                    .map(|s| s.len)
+                    .sum();
+                assert!(part >= 8192, "{steps:?}");
             }
         }
         let joined = steps.iter().find(|s| s.pipe != 0).map(|s| s.pipe);

@@ -167,7 +167,7 @@ async fn bound_token(server: Server) {
         .unwrap();
     transfer(&client, &accepted, 4, 1 << 18).await;
     assert_eq!(server.listener.stats().setup_failures, 0);
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }
 
@@ -345,7 +345,7 @@ async fn streams_reach_the_listener_only_after_the_first_is_accepted() {
         .unwrap();
     let client = connecting.await.unwrap().unwrap();
     transfer(&client, &accepted, 2, 1 << 16).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }
 
@@ -368,6 +368,6 @@ async fn a_credential_writes_a_bound_token_on_the_first_stream() {
         .unwrap()
         .unwrap();
     transfer(&client, &accepted, 2, 1 << 16).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     server.stop().await;
 }

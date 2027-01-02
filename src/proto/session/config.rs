@@ -2,6 +2,7 @@
 //! produces.
 
 use std::fmt;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -399,7 +400,10 @@ pub struct Liveness {
     /// these probes: the `PIPE_PING` that goes with the answer to the peer's,
     /// the standby probes and the probes of attachments without an outbound
     /// direction at the peer stay, and a pipe pair with them off at both
-    /// ends is not judged while the session is quiet. The deadline is
+    /// ends is not judged while the session is quiet. Without these probes
+    /// the peer keeps a pipe on which only this end still gets through, for
+    /// as long as this end does nothing but acknowledge on the others. The
+    /// deadline is
     /// measured to the carrier: records that shaping may hold for up to
     /// `max_added_delay` are built that much earlier (but not more often than
     /// every second). Pipes whose attachment has no outbound direction at
@@ -472,8 +476,11 @@ impl Liveness {
 /// ([`Liveness::dead_timeout`], [`PipeLiveness::dead_timeout`](crate::PipeLiveness::dead_timeout)).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum DeadTimeout {
-    /// Derived: effective `max(T_suspect`, `T_fail`) with resume and
-    /// `max(T_fail`, half the idle timeout) without.
+    /// Derived: the longer of `T_fail` (at least 2 s) and half the idle
+    /// timeout. Once another pipe is known to deliver, a stalled one has
+    /// `T_fail`, or half as long again as the outage they shared, but no
+    /// more than this. Input keeps a stalled pipe this long too, and from
+    /// then on until the peer knows that another one delivers.
     #[default]
     Auto,
     /// Effective `max(T_suspect`, this); at least 1 s, any larger value is
@@ -608,16 +615,12 @@ impl Period {
 pub const MAX_STREAM_CREDIT: u64 = crate::proto::frame::MAX_COUNT;
 
 /// The default of [`DatagramConfig::send_bytes`]: 1 MiB.
-pub const DEFAULT_DATAGRAM_SEND_BYTES: std::num::NonZeroUsize =
-    std::num::NonZeroUsize::new(1024 * 1024).expect("nonzero");
+pub const DEFAULT_DATAGRAM_SEND_BYTES: NonZeroUsize =
+    NonZeroUsize::new(1024 * 1024).expect("nonzero");
 
-/// The default payload bytes of a stream's received datagram queue
+/// The default byte bound of a stream's datagram queues
 /// ([`super::DatagramConfig::stream_receive_bytes`]): 512 KiB.
 pub const DEFAULT_DATAGRAM_STREAM_BYTES: usize = 512 * 1024;
-
-/// The default datagram entries per stream and direction
-/// ([`DatagramConfig::stream_queue`]): 32.
-pub const DEFAULT_DATAGRAM_STREAM_QUEUE: usize = 32;
 
 /// The default handshake timeout ([`TimeoutsConfig::handshake_timeout`]).
 pub const DEFAULT_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
@@ -657,7 +660,7 @@ pub const DEFAULT_SUSPECT_FLOOR: Duration = Duration::from_millis(250);
 /// The default overflow delay D of tier gating.
 pub const DEFAULT_OVERFLOW_DELAY: Duration = Duration::from_secs(1);
 
-/// The default latency budget B of receive-window auto-tuning.
+/// The default latency budget: the queueing the carrier queue limiter allows.
 pub const DEFAULT_LATENCY_BUDGET: Duration = Duration::from_micros(100);
 
 /// The floor of the automatic stream window cap: K x the BDP of the
@@ -761,6 +764,13 @@ pub enum Redundancy {
     Off,
 }
 
+/// The default of [`Config::max_preamble`].
+pub const DEFAULT_MAX_PREAMBLE: u64 = 4096;
+
+/// The most [`Config::max_preamble`] may be: what fits one record on every
+/// carrier.
+pub const MAX_PREAMBLE: u64 = crate::proto::params::MAX_PREAMBLE_FIELD;
+
 /// Session configuration. The fields map to the configuration knobs.
 ///
 /// # Example
@@ -802,10 +812,15 @@ pub struct Config {
     /// [`UniCredit::Staged`], funds more slots on the first accept call.
     /// [`UniCredit::Limit`] sets the target from establishment.
     pub max_incoming_uni_streams: UniCredit,
+    /// The largest preamble (open information and TLVs, encoded) of a
+    /// stream: 1 to [`MAX_PREAMBLE`], default [`DEFAULT_MAX_PREAMBLE`]. The
+    /// peer learns it in the handshake, lowered to a smaller initial stream
+    /// receive window. The streams this endpoint opens carry at most this
+    /// and what the peer accepts; a shaper holds the largest at once, so a
+    /// larger value needs a shaper of a higher rate.
+    pub max_preamble: u64,
     /// Announce datagram support (default false).
     pub enable_datagrams: bool,
-    /// Captured when a session first updates its local capacity policy.
-    pub(crate) initial_capacity: Option<Box<CapacityLimits>>,
     #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
     pub(crate) accounting_tickets: Option<crate::driver::accounting::AccountingTicketSink>,
     /// The subscriptions ([`Config::events`]): the sessions queue their
@@ -854,7 +869,7 @@ pub struct EarlyData {
     #[cfg_attr(not(feature = "tokio"), doc = " `Session``::release_first_flight`,")]
     /// or until [`TimeoutsConfig::handshake_timeout`] has passed since the session
     /// started
-    /// ([`SessionStats::first_flight_timeouts`](super::SessionStats::first_flight_timeouts)); the
+    /// ([`SessionDiagnostics::first_flight_timeouts`](super::SessionDiagnostics::first_flight_timeouts)); the
     /// handshake timeout runs from the release. Streams written before the release leave in the
     /// same write as the transport parameters when carrier 0-RTT is authorized.
     /// Available to the initiating endpoint.
@@ -1060,8 +1075,8 @@ impl Default for Config {
             memory_budget: None,
             max_incoming_streams: 256,
             max_incoming_uni_streams: UniCredit::Staged,
+            max_preamble: DEFAULT_MAX_PREAMBLE,
             enable_datagrams: false,
-            initial_capacity: None,
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             accounting_tickets: None,
             subscriptions: Vec::new(),
@@ -1112,7 +1127,7 @@ pub struct TestHooks {
     pub locator: Vec<u8>,
     /// The Locator of epoch e announced as this prefix followed by e in decimal ASCII.
     pub epoch_locator_prefix: Option<Vec<u8>>,
-    /// The cap of unretired attachments of the peer, instead of the initial protocol envelope.
+    /// The cap of unretired attachments of the peer, instead of the attachment limit.
     pub pipe_cap: Option<usize>,
     /// No `QX_PING` request in the first record (the traces predate that
     /// optional sample).
@@ -1127,10 +1142,7 @@ pub struct TestHooks {
     /// a random one (each pipe's draws follow from it and the pipe ID).
     pub probe_seed: Option<u64>,
     /// Ablations for the scheduler's unit tests, each turning one rule
-    /// off. The spreading policies place data at `R_p` alone, without the
-    /// placement rate.
-    pub no_placement_rate: bool,
-    /// `spread-eta`'s ECF backlog with all ready data of the level for
+    /// off: `spread-eta`'s ECF backlog with all ready data of the level for
     /// every direction, not the round robin's share.
     pub no_ecf_share: bool,
     /// `spread-eta`'s BLEST checks all of F against the stream's credit,
@@ -1171,12 +1183,12 @@ impl Config {
     /// ([`HostEvents::close`](crate::HostEvents::close)) or when the
     /// configuration, its clones and their sessions are gone.
     ///
-    /// Each session's trace records have a backlog of 256 events, fixed: an
-    /// event that finds it full is dropped and counted in a
+    /// Each session's trace records have a backlog of
+    /// [`HooksConfig::tracer_backlog`] events: an event that finds it full is dropped and counted in a
     /// [`TraceRecord::Dropped`](crate::TraceRecord::Dropped) of that session,
     /// which stands before the next event accepted or before its end; the
     /// session's `Established`, those counts and its `Closed` are never
-    /// dropped. A session's log lines have a backlog of 256 lines, fixed: a
+    /// dropped. A session's log lines have a backlog of as many lines: a
     /// line that finds it full is dropped and counted in the session's
     /// `log_lines_dropped` statistic, never in a trace `Dropped`.
     pub fn events(&mut self) -> crate::proto::host_events::HostEvents {
@@ -1236,10 +1248,12 @@ impl Config {
         &mut self.test_hooks
     }
 
-    /// The Maximum Preamble Size this endpoint announces: 4096, or its
-    /// smallest initial stream window when that is smaller.
+    /// The Maximum Preamble Size this endpoint announces: the configured
+    /// one, or its smallest initial stream window when that is smaller.
     pub(super) fn preamble_limit(&self) -> u64 {
-        self.windows.initial_stream_receive_window.min(4096)
+        self.windows
+            .initial_stream_receive_window
+            .min(self.max_preamble)
     }
 
     /// A stream's own cap of auto-tuning: a fixed cap, or none (the
@@ -1251,16 +1265,10 @@ impl Config {
         }
     }
 
-    /// Whether this endpoint offers multipath.
+    /// Whether a session started with this configuration offers multipath. A
+    /// running one keeps what it offered.
     pub(crate) fn offers_multipath(&self) -> bool {
-        self.initial_capacity().steady_attachments > 1 || self.multipath.resume_timeout.is_some()
-    }
-
-    pub(super) fn initial_capacity(&self) -> CapacityLimits {
-        self.initial_capacity
-            .as_deref()
-            .copied()
-            .unwrap_or(self.multipath.limits())
+        self.multipath.steady_attachments > 1 || self.multipath.resume_timeout.is_some()
     }
 
     /// Requested transport parameters before memory admission, with zero
@@ -1464,14 +1472,6 @@ impl Config {
         self.scheduling.liveness.standby_probe
     }
 
-    /// The per-stream datagram entry bound in effect: `None` without one.
-    pub(crate) fn stream_queue_bound(&self) -> Option<usize> {
-        match self.datagram.stream_queue {
-            Some(0) => Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
-            bound => bound,
-        }
-    }
-
     /// The per-stream datagram byte bound in effect
     /// ([`super::DatagramConfig::stream_receive_bytes`], `Some(0)` the
     /// default): `None` without one.
@@ -1499,12 +1499,12 @@ impl Config {
             )
             .with_value(u64::from(self.datagram.copy_budget_percent)));
         }
-        if !(64..=16_384).contains(&self.datagram.dedup_window) {
+        if let Some(width) = self.datagram.dedup_window.filter(|&width| width < 64) {
             return Err(crate::InvalidConfig::new(
                 "datagram.dedup_window",
-                "set a window in 64..=16384",
+                "set a width of at least 64, or none to follow the traffic",
             )
-            .with_value(self.datagram.dedup_window as u64));
+            .with_value(width as u64));
         }
         let fixed = |c: Cap| match c {
             Cap::Auto => u64::MAX,
@@ -1591,6 +1591,12 @@ impl Config {
                 return Err(crate::InvalidConfig::new(field, too_large).with_value(v));
             }
         }
+        if !(1..=MAX_PREAMBLE).contains(&self.max_preamble) {
+            return Err(
+                crate::InvalidConfig::new("max_preamble", "set 1 to 8160 bytes")
+                    .with_value(self.max_preamble),
+            );
+        }
         if !crate::proto::record::supports_record_floor(self.windows.max_send_record) {
             return Err(crate::InvalidConfig::new(
                 "windows.max_send_record",
@@ -1605,8 +1611,6 @@ impl Config {
             ));
         }
         for (field, zero) in [
-            ("datagram.send_queue", self.datagram.send_queue == 0),
-            ("datagram.receive_queue", self.datagram.receive_queue == 0),
             ("datagram.receive_bytes", self.datagram.receive_bytes == 0),
             (
                 "datagram.queue_delay",
@@ -1841,7 +1845,7 @@ pub struct DatagramConfig {
     pub limiter: DatagramLimiter,
     /// The target queueing delay of every datagram queue: the send queue,
     /// the session receive queue and each stream's (default `Some(20 ms)`;
-    /// `None` turns the bound off, leaving the count and byte bounds;
+    /// `None` turns the bound off, leaving the byte bounds;
     /// `Some(Duration::ZERO)` is a configuration error). Once the
     /// datagrams leaving a queue have waited longer than it for 100 ms,
     /// CoDel (RFC 8289) drops some of them as they leave, more the longer
@@ -1850,39 +1854,45 @@ pub struct DatagramConfig {
     /// near the delay its traffic tolerates (20 to 50 ms for interactive
     /// traffic).
     pub queue_delay: Option<Duration>,
-    /// Total payload across stream, session, unopened and receive-limiter queues
-    /// (default 1 MiB, at least 1). The largest queue sheds its oldest packet first.
+    /// Bytes held across stream, session, unopened and receive-limiter queues
+    /// (default 1 MiB, at least 1). Every datagram is charged its payload and
+    /// a fixed cost for its descriptor, so this also bounds empty ones. The
+    /// largest queue sheds its oldest packet first.
     pub receive_bytes: usize,
     /// Received session datagrams (flow 0) waiting for the application
-    /// (default 128, at least 1); the oldest make room.
-    pub receive_queue: usize,
-    /// Payload bytes the session holds for sending datagrams (default
+    /// (default `None`, as many as [`receive_bytes`](Self::receive_bytes)
+    /// holds); the oldest make room.
+    pub receive_queue: Option<NonZeroUsize>,
+    /// Bytes the session holds for sending datagrams (default
     /// [`DEFAULT_DATAGRAM_SEND_BYTES`], 1 MiB): the session queue, every
     /// stream's send queue, queued and committed unsent capsules, copies and native
     /// submissions whose carrier outcome is not settled yet, one bound for
-    /// originals and copies together. A session datagram cannot evict
+    /// originals and copies together. Every entry is charged its payload and
+    /// a fixed cost for its descriptor. Waiting copies give way to originals
+    /// first. A session datagram cannot evict
     /// protected entries and leaves all queues intact on refusal. Packet
     /// streams evict the oldest eligible entries and then admit even if
     /// protected entries prevent fitting. Copies never evict originals.
     /// A single oversized datagram may be held alone.
-    pub send_bytes: std::num::NonZeroUsize,
-    /// Shared limit for queued originals and submitted native originals
-    /// awaiting a carrier outcome (default 64, at least 1). At capacity,
-    /// the oldest queued original makes room. If every slot awaits an
-    /// outcome, new datagrams are dropped. Copies have their own queue
-    /// with the same bound.
-    pub send_queue: usize,
-    /// Datagram entries held per stream and direction (default `Some(32)`;
-    /// `Some(0)` is the default; `None` sets no per-stream entry bound).
+    pub send_bytes: NonZeroUsize,
+    /// A bound on the number of entries that
+    /// [`send_bytes`](Self::send_bytes) covers (default `None`). At
+    /// capacity, waiting copies and then the oldest queued original make
+    /// room. If every slot awaits a carrier outcome, new datagrams are dropped.
+    pub send_queue: Option<NonZeroUsize>,
+    /// Datagram entries held per stream and direction (default `None`).
     /// Receiving, the stream's queued datagrams; sending, its queued and
     /// natively submitted datagrams and its queued capsules together. The
-    /// stream's oldest evictable entries make room. Without this bound,
-    /// sending is still bound by the session's send limits
-    /// (`datagram_send_queue`, `datagram_send_bytes`) and receiving by the session total.
-    pub stream_queue: Option<usize>,
-    /// Number of same-family receive sequences to remember (64 to 16,384).
-    pub dedup_window: usize,
-    /// Maximum payload bytes held for one stream in each direction
+    /// stream's oldest evictable entries make room.
+    pub stream_queue: Option<NonZeroUsize>,
+    /// Number of same-family receive sequences to remember. `None`, the
+    /// default, covers the arrivals of the last seconds, so that a copy on a
+    /// slower pipe is still recognized. Otherwise the width stays fixed, at
+    /// least 64. The memory budget funds either, and a refusal keeps the
+    /// narrower window.
+    pub dedup_window: Option<usize>,
+    /// Maximum bytes held for one stream in each direction, charged as
+    /// [`send_bytes`](Self::send_bytes) is
     /// (default [`DEFAULT_DATAGRAM_STREAM_BYTES`],
     /// 512 KiB; `Some(0)` is the default; `None` for no per-stream bound,
     /// unlimited). Receiving, the
@@ -1898,9 +1908,13 @@ pub struct DatagramConfig {
     pub hold_packets: Option<usize>,
     /// Holding lifetime. The default uses one smoothed RTT.
     pub hold_time: Option<Duration>,
-    /// Maximum total copies of a logical datagram.
-    pub copy_limit: std::num::NonZeroU8,
-    /// Shared outgoing STREAM and datagram allowance, as a percentage of original bytes.
+    /// Maximum total sends of a logical datagram (default `None`: as many as
+    /// [`Duplicate`](super::DatagramCopyPolicy::Duplicate) requests, one per
+    /// eligible pipe).
+    pub copy_limit: Option<std::num::NonZeroU8>,
+    /// Shared outgoing allowance of Adaptive datagram copies and urgent STREAM
+    /// replicas, as a percentage of original bytes. Requested duplicates are
+    /// outside it.
     pub copy_budget_percent: u8,
     /// Permits standby paths to carry replicas.
     pub replica_standby: bool,
@@ -1913,16 +1927,16 @@ impl Default for DatagramConfig {
             limiter: DatagramLimiter::default(),
             queue_delay: Some(super::codel::DEFAULT_DATAGRAM_QUEUE_DELAY),
             receive_bytes: 1024 * 1024,
-            receive_queue: 128,
+            receive_queue: None,
             send_bytes: DEFAULT_DATAGRAM_SEND_BYTES,
-            send_queue: 64,
-            stream_queue: Some(DEFAULT_DATAGRAM_STREAM_QUEUE),
-            dedup_window: 1024,
+            send_queue: None,
+            stream_queue: None,
+            dedup_window: None,
             stream_receive_bytes: Some(DEFAULT_DATAGRAM_STREAM_BYTES),
             receive_lifetime: None,
             hold_packets: None,
             hold_time: None,
-            copy_limit: std::num::NonZeroU8::new(2).expect("nonzero default"),
+            copy_limit: None,
             copy_budget_percent: 20,
             replica_standby: false,
             defaults: super::DatagramSendOptions {
@@ -1937,11 +1951,13 @@ impl Default for DatagramConfig {
 }
 /// Hooks settings for a session.
 #[derive(Debug, Clone)]
-#[cfg_attr(
-    not(all(any(feature = "tokio", feature = "blocking"), not(loom))),
-    derive(Default)
-)]
 pub struct HooksConfig {
+    /// How many trace events, and how many log lines, each session keeps
+    /// unread for each consumer: a subscription ([`Config::events`]) or the
+    /// [`tracer`](Self::tracer). Default
+    /// [`DEFAULT_TRACER_BACKLOG`](crate::DEFAULT_TRACER_BACKLOG), 256. An
+    /// event that finds the backlog full is dropped and counted.
+    pub tracer_backlog: NonZeroUsize,
     /// `allow_connection_window_increase`: when set,
     /// the session receive window grows only by increases the predicate
     /// approves. At most one proposal is open, the newest; the
@@ -1979,13 +1995,16 @@ pub struct HooksConfig {
     /// nothing.
     pub tracer: Option<Arc<dyn Tracer>>,
 }
-#[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
 impl Default for HooksConfig {
     fn default() -> Self {
         Self {
+            tracer_backlog: crate::proto::host_events::DEFAULT_TRACER_BACKLOG,
             allow_connection_window_increase: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             before_active_timeout: Some(crate::DEFAULT_BEFORE_ACTIVE_TIMEOUT),
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             before_active: None,
+            #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
             inbound_join: None,
             logger: None,
             tracer: None,
@@ -2042,16 +2061,17 @@ pub struct MultipathConfig {
     pub resume_timeout: Option<Duration>,
     /// Join credentials (required for multipath).
     pub pipe_auth: PipeAuth,
-    /// Initial steady attachments.
+    /// Initial steady attachments ([`CapacityLimits::steady_attachments`]). To
+    /// add pipes later, start with at least two.
     pub steady_attachments: u32,
     /// Initial join headroom.
     pub join_headroom: u32,
-    /// Initial local carriers.
-    pub local_carriers: Option<std::num::NonZeroUsize>,
-    /// Initial pending peer joins.
-    pub pending_peer_joins: std::num::NonZeroUsize,
+    /// Initial local carriers ([`CapacityLimits::local_carriers`]).
+    pub local_carriers: Option<NonZeroUsize>,
+    /// Initial pending peer joins ([`CapacityLimits::pending_peer_joins`]).
+    pub pending_peer_joins: Option<NonZeroUsize>,
     /// Initial recovery burst.
-    pub recovery_burst: std::num::NonZeroUsize,
+    pub recovery_burst: NonZeroUsize,
     /// Initial revision.
     pub revision: u64,
     /// Initial authorize join.
@@ -2131,8 +2151,6 @@ pub struct SchedulingConfig {
     /// (default [`Liveness::default`]): keep-alive, the suspicion floor, the
     /// dead timeout and the probes.
     pub liveness: Liveness,
-    /// Lifetime of minimum protocol RTT evidence, defaulting to 300 seconds.
-    pub min_rtt_evidence_validity: Option<Duration>,
     /// The overflow delay D of tier gating: a
     /// tier is saturated when the data offered to it and queued on its
     /// pipes would take longer than this to drain at its aggregate rate,
@@ -2162,8 +2180,6 @@ pub struct SchedulingConfig {
     /// [`Redundancy::Urgent`]): which stream directions have copies of
     /// their chunks sent on a second pipe of the tier; a stream's `set_redundant` overrides it.
     pub redundancy: Redundancy,
-    /// Lifetime of current protocol RTT evidence, defaulting to 30 seconds.
-    pub rtt_evidence_validity: Option<Duration>,
     /// The session's default send scheduling policy (default `affinity`).
     pub scheduler: Scheduler,
     /// The `spread-eta` chunk size (default 16 KiB), from 1 to 2^31 - 1 bytes.
@@ -2173,7 +2189,6 @@ impl Default for SchedulingConfig {
     fn default() -> Self {
         Self {
             liveness: Liveness::default(),
-            min_rtt_evidence_validity: None,
             overflow_delay: DEFAULT_OVERFLOW_DELAY,
             peer_quality_max_age: None,
             peer_quality: false,
@@ -2181,7 +2196,6 @@ impl Default for SchedulingConfig {
             queue_delay_window: Duration::ZERO,
             receive_scheduler: Scheduler::Affinity,
             redundancy: Redundancy::Urgent,
-            rtt_evidence_validity: None,
             scheduler: Scheduler::Affinity,
             spread_chunk: 16 * 1024,
         }
@@ -2285,9 +2299,8 @@ pub struct WindowsConfig {
     pub initial_connection_receive_window: u64,
     /// Initial stream receive window (default 256 KiB, at least 1).
     pub initial_stream_receive_window: u64,
-    /// The latency budget B of auto-tuning, a parameter of
-    /// `max_stream_receive_window` (default 100 us): each window is the
-    /// arrival rate times max(4 x `RTT_min`, B).
+    /// The queueing below the session that the sender's limiter allows
+    /// (default 100 us). It also bounds the span of a write call.
     pub latency_budget: Duration,
     /// Cap of the auto-tuned session window. The default [`Cap::Auto`]
     /// grows within the space the session can reserve for receive credit.

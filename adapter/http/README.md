@@ -104,8 +104,8 @@ bytes already authenticated and assembled across their requests.
   it. Split halves, exchange carriers, h2c and TLS ended at an intermediary
   are not declared.
 - Behind a reverse proxy or CDN: TLS ends at the intermediary, so prefix
-  tokens are unbound. A carrier's source, for the listener's per-source
-  limits and the admission, is the client that an intermediary the
+  tokens are unbound. A carrier's source, for its share of the
+  listener's slots and the admission, is the client that an intermediary the
   listener trusts reports (`zmux::ListenerConfig::trusted_proxies`): in a
   PROXY protocol header (`serve`) or a forwarding header field such as
   `X-Forwarded-For` (`request_source`). Keep the session's keep-alive
@@ -127,14 +127,18 @@ bytes already authenticated and assembled across their requests.
   with a separate listener for the authenticated envelope. Exchange client
   options accept application credentials for the creating request and
   reject `PrefixAuth`.
-- Redirects: a carrier request follows a redirect within its origin (the
-  connections are the caller's): another path or query on the same scheme
-  (`Options::https`), host and port, at most `Options::max_redirects` (5)
-  hops, a `POST` for 307 and 308 only. It is repeated with the credential
-  presented anew and the uplink written so far, up to 64 KiB, on a new
-  connection (HTTP/1.1) or a further request of the connection (HTTP/2);
-  the candidate's next carriers start at the URL it led to. A carrier over
-  one connection the caller gave follows none. A redirect not followed fails
+- Client: `Options::headers` and `ExchangeOptions::headers` add fields to
+  every request, such as those a gateway on the path asks for. A field the
+  carrier sets itself, or one that frames the message, is refused.
+- Redirects: a carrier request follows a redirect within its origin (another
+  path or query, a `POST` for 307 and 308 only) or from `http` to `https` on
+  the same host, at most `Options::max_redirects` (5) hops. It is repeated
+  with the credential presented anew and the uplink written so far, up to
+  64 KiB, on a new connection (HTTP/1.1) or, within the origin only, a
+  further request of the connection (HTTP/2). The caller's `connect` is
+  given the `zmux::adapter::redirect::Origin` to connect to; the built-in
+  TCP dials refuse an upgrade. A carrier over one connection the caller
+  gave follows none. A redirect not followed fails
   the carrier with a `zmux::adapter::redirect::RedirectError`: the last
   `source` of the error a session over it ends with.
 
@@ -199,21 +203,24 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).
 ```
 
 - `dial_exchange_with` makes the connections with a closure of the
-  caller's (TLS), which returns each with its `CarrierInfo`; `dial_exchange_split` sends UP and DOWN requests to
+  caller's (TLS), which is given the
+  origin to connect to (a redirect may upgrade it from `http` to `https`) and
+  returns each with its `CarrierInfo`; `dial_exchange_split` sends UP and DOWN requests to
   different endpoints and paths (`ExchangeOptions::down_path`), which must
   reach the same server process. `ExchangeServer::handle` answers one
   request inside an HTTP server of the application's own, or gives it
   back, its body bytes replayed, when it is not authenticated.
 - Every exchange request follows redirects as the other carriers do
   (`ExchangeOptions::https`, `ExchangeOptions::max_redirects`), with its
-  body unchanged; the next request starts at the configured path again. A
+  body unchanged; the next request starts at the configured path again, at
+  the `https` origin once a redirect led there. A
   refused redirect fails the carrier with a `RedirectError`.
 - Every exchange request takes a place under the listener's limits of
-  pending carriers (`max_pending_per_source` and `max_pending`) when it
+  pending carriers (`max_pending`) when it
   arrives; one that finds none is answered `503` without a body, its body
-  unread, and does not go to the fallback. Since the request that creates
-  a carrier keeps its place, the carrier's next requests need another:
-  `max_pending_per_source` must be at least 2 (default 8). A closed
+  unread, and does not go to the fallback. The request that creates
+  a carrier keeps its place, and the carrier's next requests need another:
+  `max_pending` must be at least 2 (default 1024). A closed
   listener holds no place but still authenticates requests: one of a
   carrier it does not know is answered GONE, and one whose carrier it
   refuses because it closed after the request arrived, BUSY. The server reads the authentication
@@ -235,8 +242,9 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).
   for the client). An authenticated request of a kind the carrier does
   not define (its data limit is 0) fails its carrier and is answered GONE.
 - The request path is a template: `{instance}` is a random token of the
-  carrier, `{nonce}` a fresh value in every request; a path without
-  `{nonce}` carries it in the query parameter `n`, so a cache keyed on the
+  carrier or `ExchangeOptions::instance`, `{nonce}` a fresh value in every
+  request; a path without `{nonce}` carries it in the query parameter `n`
+  unless `ExchangeOptions::cache_bust` is off, so a cache keyed on the
   target never matches.
 - `ExchangeOptions` documents the local parameters and their defaults:
   outstanding requests, piece sizes (`default_piece_size`: every body
@@ -248,7 +256,9 @@ let session = zmux::Session::start(pipe, zmux::Role::Client, Config::default()).
   `max_carriers` (none by default). The bytes a server carrier holds count
   against the listener's memory budget.
 - Both ends must agree on the PSK and on the body encoding (binary, or
-  base64 for paths that only pass text).
+  base64 for paths that only pass text). Without a PSK both must set
+  `ExchangeOptions::allow_insecure`, for tests and protected networks: then
+  anyone who reaches the server can open a carrier.
 
 **Trust.** The PSK authenticates requests and responses; it does not
 encrypt them. A TLS-terminating proxy or CDN on the path reads and could

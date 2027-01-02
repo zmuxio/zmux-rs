@@ -58,6 +58,6 @@ async fn timer_reads_reply_after_pause() {
     armed.store(true, Ordering::Relaxed);
     client.observation().ping().await.unwrap();
     assert!(!armed.load(Ordering::Relaxed));
-    client.close(zmux::VarInt::ZERO, b"").await;
-    server.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = server.close(zmux::VarInt::ZERO, b"").await;
 }

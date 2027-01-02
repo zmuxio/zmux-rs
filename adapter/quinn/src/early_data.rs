@@ -1,4 +1,4 @@
-//! Retains the provenance of stream bytes decrypted with server 0-RTT keys.
+//! Retains peer datagram limits and server 0-RTT stream provenance.
 
 use std::any::Any;
 use std::collections::HashMap;
@@ -16,6 +16,14 @@ pub struct ServerHandshake {
     /// Metadata supplied by the underlying QUIC crypto provider.
     pub inner: Option<Box<dyn Any>>,
     pub(crate) early: Arc<EarlyStreams>,
+    pub(crate) datagrams: DatagramRoom,
+}
+
+/// Handshake metadata for clients configured by this adapter.
+pub struct ClientHandshake {
+    /// Metadata supplied by the underlying QUIC crypto provider.
+    pub inner: Option<Box<dyn Any>>,
+    pub(crate) datagrams: DatagramRoom,
 }
 
 #[derive(Debug, Default)]
@@ -155,6 +163,80 @@ impl PacketKey for EarlyKey {
     }
 }
 
+/// What the peer's transport parameters leave for a DATAGRAM payload.
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct DatagramRoom {
+    udp: u64,
+    frame: u64,
+    cid: usize,
+}
+
+impl Default for DatagramRoom {
+    fn default() -> Self {
+        Self {
+            udp: u64::MAX,
+            frame: u64::MAX,
+            cid: 8,
+        }
+    }
+}
+
+impl DatagramRoom {
+    /// The largest payload in a UDP payload of at most `udp` bytes. Quinn
+    /// reserves flags, a four-byte packet number, the AEAD tag and a
+    /// DATAGRAM type and length. The destination CID is peer-selected.
+    pub(crate) fn payload(self, udp: u16) -> usize {
+        let udp = usize::try_from(self.udp.min(u64::from(udp))).unwrap_or(usize::MAX);
+        usize::try_from(self.frame)
+            .unwrap_or(usize::MAX)
+            .min(udp.saturating_sub(1 + self.cid + 4 + 16))
+            .saturating_sub(1 + 8)
+    }
+}
+
+// Quinn exposes the validated parameters through their wire encoding.
+fn datagram_room(mut params: &[u8]) -> Option<DatagramRoom> {
+    let DatagramRoom {
+        mut udp,
+        mut frame,
+        mut cid,
+    } = DatagramRoom::default();
+    while !params.is_empty() {
+        let id = var(&mut params)?;
+        let length = usize::try_from(var(&mut params)?).ok()?;
+        let (mut value, rest) = params.split_at_checked(length)?;
+        match id {
+            0x03 => udp = var(&mut value)?,   // max_udp_payload_size
+            0x0f => cid = length,             // initial_source_connection_id
+            0x20 => frame = var(&mut value)?, // max_datagram_frame_size
+            _ => {}
+        }
+        params = rest;
+    }
+    Some(DatagramRoom { udp, frame, cid })
+}
+
+#[cfg(any(feature = "rustls-ring", feature = "rustls-aws-lc-rs"))]
+pub(crate) fn track_client(inner: Arc<dyn crypto::ClientConfig>) -> Arc<dyn crypto::ClientConfig> {
+    struct Client(Arc<dyn crypto::ClientConfig>);
+
+    impl crypto::ClientConfig for Client {
+        fn start_session(
+            self: Arc<Self>,
+            version: u32,
+            server_name: &str,
+            params: &TransportParameters,
+        ) -> Result<Box<dyn Session>, quinn::ConnectError> {
+            Ok(Box::new(TrackedSession {
+                inner: self.0.clone().start_session(version, server_name, params)?,
+                early: None,
+                datagrams: Mutex::default(),
+            }))
+        }
+    }
+    Arc::new(Client(inner))
+}
+
 struct TrackedConfig(Arc<dyn crypto::ServerConfig>);
 
 pub(crate) fn track(crypto: Arc<dyn crypto::ServerConfig>) -> Arc<dyn crypto::ServerConfig> {
@@ -181,14 +263,16 @@ impl crypto::ServerConfig for TrackedConfig {
     ) -> Box<dyn Session> {
         Box::new(TrackedSession {
             inner: self.0.clone().start_session(version, params),
-            early: Arc::default(),
+            early: Some(Arc::default()),
+            datagrams: Mutex::default(),
         })
     }
 }
 
 struct TrackedSession {
     inner: Box<dyn Session>,
-    early: Arc<EarlyStreams>,
+    early: Option<Arc<EarlyStreams>>,
+    datagrams: Mutex<DatagramRoom>,
 }
 
 impl Session for TrackedSession {
@@ -201,10 +285,18 @@ impl Session for TrackedSession {
         if inner.is_none() && self.inner.is_handshaking() {
             return None;
         }
-        Some(Box::new(ServerHandshake {
-            inner,
-            early: self.early.clone(),
-        }))
+        let datagrams = *self
+            .datagrams
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        match &self.early {
+            Some(early) => Some(Box::new(ServerHandshake {
+                inner,
+                early: early.clone(),
+                datagrams,
+            })),
+            None => Some(Box::new(ClientHandshake { inner, datagrams })),
+        }
     }
 
     fn peer_identity(&self) -> Option<Box<dyn Any>> {
@@ -213,11 +305,14 @@ impl Session for TrackedSession {
 
     fn early_crypto(&self) -> Option<(Box<dyn HeaderKey>, Box<dyn PacketKey>)> {
         let (header, key) = self.inner.early_crypto()?;
+        let Some(early) = &self.early else {
+            return Some((header, key));
+        };
         Some((
             header,
             Box::new(EarlyKey {
                 key,
-                early: self.early.clone(),
+                early: early.clone(),
             }),
         ))
     }
@@ -235,7 +330,18 @@ impl Session for TrackedSession {
     }
 
     fn transport_parameters(&self) -> Result<Option<TransportParameters>, TransportError> {
-        self.inner.transport_parameters()
+        let params = self.inner.transport_parameters()?;
+        if let Some(peer) = &params {
+            let mut encoded = Vec::new();
+            peer.write(&mut encoded);
+            if let Some(room) = datagram_room(&encoded) {
+                *self
+                    .datagrams
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner) = room;
+            }
+        }
+        Ok(params)
     }
 
     fn write_handshake(&mut self, buf: &mut Vec<u8>) -> Option<Keys> {

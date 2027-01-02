@@ -11,8 +11,8 @@ use crate::proto::seal::RecordMode;
 use crate::proto::session::pipes::{OutPipe, OutState, SentFrame};
 use crate::proto::session::sched::tests::{config, join};
 use crate::proto::session::{
-    CoreEvent, PipeHalf, PipeHealthChange, PipeId, PipeOptions, Role, Scheduler, SessionCore,
-    State, StreamKey, TransmitBuf,
+    Config, CoreEvent, PipeHalf, PipeHealthChange, PipeId, PipeOptions, Role, Scheduler,
+    SessionCore, State, StreamKey, TransmitBuf,
 };
 use crate::util::f64_of;
 
@@ -80,6 +80,9 @@ pub(super) struct Outage {
     pub(super) to: Duration,
 }
 
+/// Longer than any test runs.
+const NEVER: Duration = Duration::from_secs(1 << 20);
+
 type Link = VecDeque<(Instant, Vec<u8>)>;
 
 /// A pipe; its rate limits what the first end sends.
@@ -89,8 +92,10 @@ pub(super) struct Lane {
     pub(super) delay: Duration,
     pub(super) allowance: Option<Allowance>,
     busy: Instant,
-    links: [Link; 2],
+    pub(super) links: [Link; 2],
     pub(super) dead: bool,
+    /// What either end sends stays on the way until it is released.
+    pub(super) silent: [bool; 2],
     /// The states of its outbound half at the first end, and since when.
     states: Vec<(Instant, OutState)>,
 }
@@ -102,13 +107,21 @@ pub(super) struct Sim {
     /// Unset while the pipes are set up: their rates do not count.
     start: Option<Instant>,
     pub(super) outages: Vec<Outage>,
+    /// Lets the `PIPE_PING` of each suspicion of the first pipe leave 100 ms
+    /// after it, as behind a carrier that takes nothing sooner, and arrive
+    /// together with what was under way before it. Counts these arrivals.
+    pub(super) joint: Option<usize>,
     /// How often each KiB of the first end's streams was sent, and on which
     /// pipes.
     placed: HashMap<(StreamKey, u64), Vec<PipeId>>,
     pub(super) places: bool,
     pub(super) stream: Option<StreamKey>,
     peer: Option<StreamKey>,
+    /// What the first stream was given and brought.
+    pub(super) written: usize,
+    pub(super) received: usize,
     out: TransmitBuf,
+    listener: ListenerCore,
     /// What the first end told of the health of its outbound halves.
     pub(super) health: Vec<PipeHealthChange>,
     /// Turns in a row in which timers fired to no effect, and the last turn.
@@ -118,6 +131,15 @@ pub(super) struct Sim {
 
 impl Sim {
     pub(super) fn new(delay: Duration, policy: &Scheduler, rates: Vec<Rate>) -> Self {
+        Self::configured(delay, policy, rates, |_| ())
+    }
+
+    pub(super) fn configured(
+        delay: Duration,
+        policy: &Scheduler,
+        rates: Vec<Rate>,
+        set: impl Fn(&mut Config),
+    ) -> Self {
         let bytes = Framing::ByteStream;
         let now = Instant::now();
         let mut end = [Role::Client, Role::Server].map(|role| {
@@ -125,6 +147,7 @@ impl Sim {
             cfg.test_hooks.probe_seed = Some(15);
             cfg.timeouts = crate::TimeoutsConfig::default();
             cfg.max_incoming_streams = 1000;
+            set(&mut cfg);
             if role == Role::Server {
                 cfg.locator = b"server".to_vec();
             }
@@ -139,43 +162,27 @@ impl Sim {
             now,
             start: None,
             outages: Vec::new(),
+            joint: None,
             placed: HashMap::new(),
             places: false,
             health: Vec::new(),
             stream: None,
             peer: None,
+            written: 0,
+            received: 0,
             out: TransmitBuf::default(),
+            listener: ListenerCore::new(ListenerConfig::default()),
             idle: 0,
             turned: now,
         };
-        let mut listener = ListenerCore::new(ListenerConfig::default());
+        // The pipes are measured from the first stream on.
+        x.stream = Some(x.end[0].open(Dir::Bidi).unwrap());
         for (i, rate) in rates.into_iter().enumerate() {
-            let mut id = PipeId(0);
             if i > 0 {
-                let [a, b] = &mut x.end;
-                let options = PipeOptions::default();
-                id = a
-                    .add_pipe(
-                        Some(bytes),
-                        Some(bytes),
-                        &options,
-                        RecordMode::Trusted,
-                        None,
-                        x.now,
-                    )
-                    .unwrap();
-                join(a, b, &mut listener, id, x.now);
+                x.join(rate, delay);
+            } else {
+                x.lane(PipeId(0), rate, delay);
             }
-            x.pipes.push(Lane {
-                id,
-                rate,
-                delay,
-                allowance: None,
-                busy: x.now,
-                links: Default::default(),
-                dead: false,
-                states: vec![(x.now, OutState::Active)],
-            });
             x.run(ms(500));
         }
         // The first idle probe proves the pipes: only one that delivers shows
@@ -185,8 +192,68 @@ impl Sim {
             assert!(x.end[0].pipe_health(pipe.id).unwrap().send.settled);
         }
         x.start = Some(x.now);
-        x.stream = Some(x.end[0].open(Dir::Bidi).unwrap());
         x
+    }
+
+    fn lane(&mut self, id: PipeId, rate: Rate, delay: Duration) {
+        self.pipes.push(Lane {
+            id,
+            rate,
+            delay,
+            allowance: None,
+            busy: self.now,
+            links: Default::default(),
+            dead: false,
+            silent: [false; 2],
+            states: vec![(self.now, OutState::Active)],
+        });
+    }
+
+    pub(super) fn add_pipe(&mut self) -> PipeId {
+        let bytes = Some(Framing::ByteStream);
+        let options = PipeOptions::default();
+        self.end[0]
+            .add_pipe(bytes, bytes, &options, RecordMode::Trusted, None, self.now)
+            .unwrap()
+    }
+
+    /// The first end joins one more pipe.
+    pub(super) fn join(&mut self, rate: Rate, delay: Duration) -> usize {
+        let id = self.add_pipe();
+        let [a, b] = &mut self.end;
+        join(a, b, &mut self.listener, id, self.now);
+        self.lane(id, rate, delay);
+        self.pipes.len() - 1
+    }
+
+    /// The pipes run over other paths with these delays, and both ends know it.
+    pub(super) fn reroute(&mut self, delays: impl IntoIterator<Item = Duration>) {
+        for (pipe, delay) in self.pipes.iter_mut().zip(delays) {
+            pipe.delay = delay;
+            for core in &mut self.end {
+                core.path_migrated(pipe.id, self.now);
+            }
+        }
+    }
+
+    /// Both directions of pipe `k` carry nothing, and lose nothing.
+    pub(super) fn cut(&mut self, k: usize) {
+        self.pipes[k].silent = [true; 2];
+    }
+
+    /// The first `n` parts that end `i` sent on pipe `k` move on.
+    pub(super) fn release(&mut self, k: usize, i: usize, n: usize) {
+        let pipe = &mut self.pipes[k];
+        for (at, _) in pipe.links[i].iter_mut().take(n) {
+            *at = self.now + pipe.delay;
+        }
+    }
+
+    pub(super) fn restore(&mut self, k: usize) {
+        self.pipes[k].silent = [false; 2];
+        for i in 0..2 {
+            self.release(k, i, usize::MAX);
+        }
     }
 
     pub(super) fn start(&self) -> Instant {
@@ -205,7 +272,8 @@ impl Sim {
     }
 
     /// Writes all that end `i` wants to write now.
-    fn flush(&mut self, i: usize) {
+    fn flush(&mut self, i: usize) -> bool {
+        let mut sent = false;
         for k in 0..self.pipes.len() {
             let id = self.pipes[k].id;
             let mut batches = 0;
@@ -224,8 +292,10 @@ impl Sim {
                     self.note(id, before);
                 }
                 self.carry(i, k, &data);
+                sent = true;
             }
         }
+        sent
     }
 
     fn carry(&mut self, i: usize, k: usize, data: &[u8]) {
@@ -254,7 +324,12 @@ impl Sim {
                 at += Duration::from_secs_f64(n / rate);
                 pipe.busy = at;
             }
-            pipe.links[i].push_back((at + pipe.delay, part));
+            let held = if pipe.silent[i] {
+                NEVER
+            } else {
+                Duration::ZERO
+            };
+            pipe.links[i].push_back((at + pipe.delay + held, part));
         }
         assert_eq!(from, data.len());
     }
@@ -264,7 +339,15 @@ impl Sim {
         const BLOCK: u64 = KIB as u64;
         let o = self.end[0].out_ref(id.get()).expect("written");
         for frame in o.frames_after(before) {
-            let SentFrame::Stream { key, off, len, .. } = frame else {
+            // Nothing counts on a measurement copy.
+            let SentFrame::Stream {
+                key,
+                off,
+                len,
+                trial: false,
+                ..
+            } = frame
+            else {
                 continue;
             };
             for block in off.div_ceil(BLOCK)..(off + len).div_ceil(BLOCK) {
@@ -280,7 +363,32 @@ impl Sim {
         self.placed.values().map(Vec::len).max().unwrap_or(0)
     }
 
+    /// Until when the first end cannot write, with `joint`.
+    fn held(&self) -> Option<Instant> {
+        self.joint?;
+        let o = self.end[0].out_ref(self.pipes[0].id.get())?;
+        let due = o.suspected_at()? + ms(100);
+        (o.state() == OutState::Suspect && self.now < due).then_some(due)
+    }
+
+    fn arrive_together(&mut self) {
+        if self.joint.is_none() || self.state(0) != OutState::Suspect {
+            return;
+        }
+        let link = &mut self.pipes[0].links[0];
+        let Some(&(last, _)) = link.back() else {
+            return;
+        };
+        if link[0].0 != last {
+            for (at, _) in link.iter_mut() {
+                *at = last;
+            }
+            *self.joint.as_mut().unwrap() += 1;
+        }
+    }
+
     fn turn(&mut self) {
+        self.arrive_together();
         let due = |l: &Link| l.front().is_some_and(|&(at, _)| at <= self.now);
         let arrived = self.pipes.iter().any(|p| p.links.iter().any(due));
         let mut fired = false;
@@ -290,7 +398,11 @@ impl Sim {
                 self.end[i].handle_timeout(self.now);
                 fired = true;
             }
-            self.flush(i);
+            if i == 0 && self.held().is_some() {
+                // Nothing leaves.
+            } else if !self.flush(i) {
+                self.end[i].assert_future_timeout(self.now);
+            }
             while let Some(event) = self.end[i].poll_event() {
                 match event {
                     CoreEvent::OpenLane { .. } => panic!("no lanes here"),
@@ -342,7 +454,7 @@ impl Sim {
             let timers = self.end.iter().filter_map(SessionCore::poll_timeout);
             let links = self.pipes.iter().flat_map(|p| &p.links);
             let arrivals = links.filter_map(|l| l.front().map(|&(at, _)| at));
-            let next = timers.chain(arrivals).chain(wake).min();
+            let next = timers.chain(arrivals).chain(wake).chain(self.held()).min();
             let next = next.map_or(end, |next| next.min(end));
             self.now = next.max(self.now + Duration::from_micros(1));
         }
@@ -363,24 +475,31 @@ impl Sim {
         if self.peer.is_none() {
             self.peer = self.end[1].accept(Dir::Bidi).ok().flatten();
         }
-        self.peer.map_or(0, |peer| drain(&mut self.end[1], peer).0)
+        let n = self.peer.map_or(0, |peer| drain(&mut self.end[1], peer).0);
+        self.received += n;
+        n
     }
 
     /// Writes `n` more bytes on the first stream and runs until the peer has
     /// read them.
     pub(super) fn send(&mut self, n: usize, limit: Duration) {
         let (data, key) = (payload(n), self.stream.unwrap());
-        let (mut sent, mut read) = (0, 0);
+        self.written += n;
+        let mut sent = 0;
         let done = self.until(limit, |x| {
             sent += x.end[0].write(key, &data[sent..]).unwrap();
-            read += x.read();
-            (read == n, None)
+            x.read();
+            (x.received == x.written, None)
         });
-        assert!(done, "read {read} of {n}");
+        assert!(done, "read {} of {}", self.received, self.written);
     }
 
     pub(super) fn suspicions(&self) -> u64 {
         self.end[0].mp.as_deref().map_or(0, |mp| mp.suspects)
+    }
+
+    pub(super) fn lost_pipes(&self) -> bool {
+        (0..self.pipes.len()).any(|k| self.state(k) == OutState::Failed)
     }
 
     pub(super) fn state(&self, k: usize) -> OutState {

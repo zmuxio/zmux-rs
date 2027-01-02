@@ -122,9 +122,9 @@ pub struct QuotaAffinityView {
     pub quota: String,
     /// Current anchor candidate.
     pub anchor: Option<CandidateId>,
-    /// Best-ranked candidate ahead of the anchor that passes the score gate.
+    /// Highest-ranked ready return, or the candidate due first.
     pub return_candidate: Option<CandidateId>,
-    /// Owner time at which the return candidate satisfies the hold, when known.
+    /// Owner time at which its hold and timed admission gates clear, when known.
     pub return_eligible_at: Option<Instant>,
     /// Why starts on the anchor are currently held back, if they are.
     pub blocked: Option<super::ControllerBlock>,
@@ -164,6 +164,7 @@ pub(super) enum Move {
 struct AnchorState {
     anchor: Option<CandidateId>,
     seen: BTreeSet<MemberId>,
+    replacing: BTreeSet<MemberId>,
     failover: Option<(CandidateId, RetryAdmission)>,
     returning: Option<CandidateId>,
 }
@@ -172,7 +173,6 @@ struct AnchorState {
 #[derive(Debug, Default)]
 pub(super) struct Anchors {
     quotas: BTreeMap<(String, String), AnchorState>,
-    replaced: BTreeSet<String>,
     pub(super) switches: AffinitySwitches,
     /// Re-derivations after completed replacement intents, changed or not.
     pub(super) rederivations: u64,
@@ -244,13 +244,13 @@ impl Anchors {
 
     /// Applies the commit points to the observed member table.
     ///
-    /// `replaced` lists the replacement intents whose members have all left;
-    /// each re-derives the anchors once. `unavailable` reports the anchor's
+    /// `replacing` names members the host wants to replace. Only their
+    /// quotas adopt new anchors. `unavailable` reports the anchor's
     /// unavailability blocker, `registration` the candidate's order.
     pub(super) fn observe(
         &mut self,
         quotas: &[QuotaMembers<'_>],
-        replaced: &[&str],
+        replacing: &BTreeSet<MemberId>,
         unavailable: impl Fn(&str, &str, &CandidateId) -> Option<RetryAdmission>,
         registration: impl Fn(&CandidateId) -> usize + Copy,
     ) -> Vec<Change> {
@@ -259,10 +259,6 @@ impl Anchors {
             .map(|q| (q.group.to_owned(), q.quota.to_owned()))
             .collect();
         self.quotas.retain(|key, _| live.contains(key));
-        let mut rederive = false;
-        for &id in replaced {
-            rederive |= self.replaced.insert(id.to_owned());
-        }
         let mut changes = Vec::new();
         for quota in quotas {
             let key = (quota.group.to_owned(), quota.quota.to_owned());
@@ -289,30 +285,29 @@ impl Anchors {
                     blocker: blocker.and_then(failover_blocker),
                 });
             };
-            if fresh || rederive {
-                self.rederivations += u64::from(rederive && !fresh);
-                let derived = derive(&quota.members, registration);
-                // Without stable members to adopt, the first confirmed one
-                // below sets the initial anchor.
-                if fresh && derived.is_some() {
-                    state.seen = quota
-                        .members
-                        .iter()
-                        .filter(|m| confirmed(m))
-                        .map(|m| m.id)
-                        .collect();
-                }
-                if derived.is_some() || fresh {
-                    change(
-                        state,
-                        &mut self.switches,
-                        derived,
-                        AffinityCause::Adopted,
-                        None,
-                    );
-                }
+            if fresh && let Some(derived) = derive(&quota.members, registration) {
+                state
+                    .seen
+                    .extend(quota.members.iter().filter(|m| confirmed(m)).map(|m| m.id));
+                change(
+                    state,
+                    &mut self.switches,
+                    Some(derived),
+                    AffinityCause::Adopted,
+                    None,
+                );
             }
+            state.replacing.retain(|id| replacing.contains(id));
+            state.replacing.extend(
+                quota
+                    .members
+                    .iter()
+                    .filter(|m| !m.draining && replacing.contains(&m.id))
+                    .map(|m| m.id),
+            );
+            let directed = !state.replacing.is_empty();
             if let Some(anchor) = &state.anchor
+                && !directed
                 && !quota.candidates.contains(&anchor)
             {
                 change(
@@ -331,6 +326,9 @@ impl Anchors {
             arrived.sort_unstable_by_key(|m| m.id);
             for member in arrived {
                 state.seen.insert(member.id);
+                if directed {
+                    continue;
+                }
                 let Some(candidate) = member.candidate.clone() else {
                     continue;
                 };
@@ -376,6 +374,23 @@ impl Anchors {
             }
             let present: BTreeSet<_> = quota.members.iter().map(|m| m.id).collect();
             state.seen.retain(|id| present.contains(id));
+            if directed
+                && !quota
+                    .members
+                    .iter()
+                    .any(|m| !m.draining && state.replacing.contains(&m.id))
+                && let Some(derived) = derive(&quota.members, registration)
+            {
+                state.replacing.clear();
+                self.rederivations += 1;
+                change(
+                    state,
+                    &mut self.switches,
+                    Some(derived),
+                    AffinityCause::Adopted,
+                    None,
+                );
+            }
         }
         changes
     }

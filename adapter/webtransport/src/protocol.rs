@@ -3,7 +3,6 @@
 use std::collections::VecDeque;
 use std::future::Future;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::ops::Deref;
 use std::pin::Pin;
 use std::sync::{Arc, Weak};
@@ -40,12 +39,22 @@ const CLOSE_REASON_LIMIT: usize = 1024;
 pub const ALPN: &str = "h3";
 
 /// The URL and header fields for an Extended CONNECT.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ConnectRequest {
     /// The HTTPS URL to connect to.
     pub url: Url,
     /// Additional request header fields.
     pub headers: HeaderMap,
+}
+
+impl std::fmt::Debug for ConnectRequest {
+    /// Of the header fields only the names: a value may be a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ConnectRequest")
+            .field("url", &self.url)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .finish()
+    }
 }
 
 impl ConnectRequest {
@@ -125,31 +134,34 @@ impl Client {
             .url
             .port_or_known_default()
             .ok_or_else(|| h3::invalid("missing port"))?;
-        let (addr, name) = match host {
-            Host::Domain(name) => {
-                let ipv4_only = self.endpoint.local_addr()?.is_ipv4();
-                let addr = tokio::net::lookup_host((name, port))
-                    .await?
-                    .find(|addr| !ipv4_only || addr.is_ipv4())
-                    .ok_or_else(|| {
-                        io::Error::new(io::ErrorKind::AddrNotAvailable, "no usable address")
-                    })?;
-                (addr, name.to_owned())
-            }
-            Host::Ipv4(ip) => (SocketAddr::new(IpAddr::V4(ip), port), ip.to_string()),
-            Host::Ipv6(ip) => (SocketAddr::new(IpAddr::V6(ip), port), ip.to_string()),
+        let name = match host {
+            Host::Domain(name) => name.to_owned(),
+            Host::Ipv4(ip) => ip.to_string(),
+            Host::Ipv6(ip) => ip.to_string(),
         };
-        let conn = self
-            .endpoint
-            .connect_with(
-                self.config.clone(),
-                addr,
-                self.server_name.as_deref().unwrap_or(&name),
-            )
-            .map_err(io::Error::other)?
-            .await
-            .map_err(io::Error::other)?;
+        let conn = self.connect_quic((name.as_str(), port), &name).await?;
         Session::connect(conn, request).await
+    }
+
+    async fn connect_quic(
+        &self,
+        addr: impl tokio::net::ToSocketAddrs,
+        name: &str,
+    ) -> io::Result<Connection> {
+        let ipv4_only = self.endpoint.local_addr()?.is_ipv4();
+        let server_name = self.server_name.as_deref().unwrap_or(name);
+        zmux::__private::connect_host(
+            addr,
+            |addr| !ipv4_only || addr.is_ipv4(),
+            |addr| async move {
+                self.endpoint
+                    .connect_with(self.config.clone(), addr, server_name)
+                    .map_err(io::Error::other)?
+                    .await
+                    .map_err(io::Error::other)
+            },
+        )
+        .await
     }
 }
 
@@ -704,6 +716,7 @@ pub enum SessionEnd {
 pub struct Session(Arc<State>);
 
 struct State {
+    physical: Arc<zmux_quinn::parts::Physical>,
     conn: Connection,
     id: u64,
     request: ConnectRequest,
@@ -842,6 +855,7 @@ impl Session {
         let (draining_tx, peer_draining) = watch::channel(false);
         let streams = Arc::new(Streams::default());
         let state = Arc::new(State {
+            physical: zmux_quinn::parts::Physical::of(&conn),
             conn,
             id,
             request,
@@ -865,6 +879,10 @@ impl Session {
             },
         ));
         Self(state)
+    }
+
+    pub(crate) fn physical(&self) -> zmux::CarrierConnId {
+        self.0.physical.id()
     }
 
     pub(crate) fn is_dedicated(&self) -> bool {
@@ -1065,7 +1083,8 @@ impl Session {
     /// Starts a graceful close. The first call supplies the application code and reason.
     pub fn close(&self, code: u32, reason: &[u8]) {
         let mut reason = String::from_utf8_lossy(reason).into_owned();
-        reason.truncate(reason.floor_char_boundary(CLOSE_REASON_LIMIT));
+        let limit = (0..=CLOSE_REASON_LIMIT).rfind(|&at| reason.is_char_boundary(at));
+        reason.truncate(limit.unwrap_or(0));
         self.0.close.send_if_modified(|close| {
             if close.is_some() {
                 return false;
@@ -1097,6 +1116,12 @@ impl Session {
             .await
             .map_err(|_| io::ErrorKind::NotConnected)?;
         Ok(())
+    }
+
+    pub(crate) fn is_ended(&self) -> bool {
+        self.0.conn.close_reason().is_some()
+            || self.0.end.borrow().is_some()
+            || self.0.end.has_changed().is_err()
     }
 
     // Observe the session owner's terminal event before the close exchange drains.
@@ -1175,10 +1200,24 @@ async fn drive_session(
             capsules.close_started = Some(started);
             Ok(SessionEnd::Closed { code, reason, remote: false })
         }
-        failed = control => failed.map(|()| SessionEnd::Finished),
+        failed = control => failed.map(|()| SessionEnd::Finished).map_err(|error| {
+            let cause = zmux::CarrierError::from(error);
+            if let Some(state) = life.state.upgrade() {
+                state.physical.id().connection_failed(cause.clone());
+            }
+            io::Error::from(cause)
+        }),
     };
     // The adapter must release the connection even if the session clock has stopped.
     let deadline = capsules.close_started.unwrap_or_else(Instant::now) + zmux::adapter::DRAIN_LIMIT;
+    if let Some(state) = life.state.upgrade()
+        && let Some(reason) = state.conn.close_reason()
+    {
+        state
+            .physical
+            .id()
+            .connection_failed(io::Error::from(reason));
+    }
     life.streams.abort();
     let end = outcome.unwrap_or_else(|error| SessionEnd::Failed(error.to_string()));
     life.end.send_replace(Some(end.clone()));

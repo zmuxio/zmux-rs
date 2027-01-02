@@ -886,7 +886,7 @@ async fn scenario(carrier: Carrier, zmux_client: bool, closer: Closer) {
         zmux_drives(z, q).await;
         qmux_drives(z, q).await;
         pings_and_datagrams(z, q).await;
-        let budget = z.stats().no_effect_budget;
+        let budget = z.diagnostics().no_effect_budget;
         assert!(budget >= 4000, "no-effect budget {budget}");
         close(z, q, closer).await;
         pair

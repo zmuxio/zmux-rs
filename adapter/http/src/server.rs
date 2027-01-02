@@ -35,8 +35,8 @@ pub enum Unhandled<B> {
     /// the rest; a request the listener did not take has no body (the
     /// listener read it).
     Fallback(Box<Request<ReplayBody<B>>>),
-    /// To be ended without a response, at once: refused at its source's
-    /// limit, an admission's `Close`, or its `Stall` once the stall is over
+    /// To be ended without a response, at once: refused without a
+    /// slot, an admission's `Close`, or its `Stall` once the stall is over
     /// (the request body was read and discarded meanwhile). In hyper, a service error does that: it
     /// closes an HTTP/1.1 connection and resets an HTTP/2 stream.
     Abort,
@@ -182,7 +182,7 @@ fn carrier_response(
 /// tokio runtime; the carrier runs in a task of its own. A custom server
 /// acknowledges its successful header flush with [`PipeBody::response_head_flushed`].
 ///
-/// The carrier takes its source slot first ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)):
+/// The carrier takes its slot first ([`ListenerAdapter::enter`](zmux::adapter::ListenerAdapter::enter)):
 /// refused (the source has its share, or the listener is closed), the
 /// request, untouched, is [`Unhandled::Fallback`]. Nothing is answered
 /// before the carrier is accepted:
@@ -596,8 +596,8 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
     let fallback = options.fallback.clone();
     let route = Arc::new(route);
     // The connection's identity for the requests of HTTP/2.
-    let tag = Arc::new(ConnTag);
-    let conn = CarrierConnId::new(&tag);
+    let control = CarrierConnId::multiplexed();
+    let conn = control.clone();
     let binding = TlsBinding::of(&io);
     let Ok(transport) = zmux_rustls::TcpReset::observe(&io) else {
         return;
@@ -699,7 +699,7 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
         builder.http2().enable_connect_protocol();
         let flush = Arc::new(AtomicBool::new(false));
         let io = FlushIo {
-            io: zmux_rustls::Input(io),
+            io: crate::input::Transport(zmux_rustls::Input(io), control.clone()),
             flushed: flush.clone(),
         };
         let served = builder.serve_connection_with_upgrades(TokioIo::new(io), service);
@@ -733,7 +733,7 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
                     .min()
             };
             tokio::select! {
-                _ = std::future::poll_fn(|cx| {
+                outcome = std::future::poll_fn(|cx| {
                     inbox.receive(cx, &mut driver_waker, &mut receipts);
                     if receipts.is_empty() {
                         return served.as_mut().poll(cx);
@@ -749,7 +749,12 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
                         }
                     }
                     result
-                }) => break,
+                }) => {
+                    if let Err(error) = outcome {
+                        control.connection_failed(io::Error::other(error));
+                    }
+                    break;
+                }
                 () = clock.sleep_until(wake) => {}
             }
             let now = clock.now();
@@ -770,7 +775,6 @@ pub(crate) async fn serve_connection_with<IO, H, HF>(
     });
     let _ = input.set(check);
     driver.await;
-    drop(tag);
 }
 
 /// The route of [`crate::Endpoint::serve_connection`]: a carrier on [`Options::path`]
@@ -815,9 +819,6 @@ pub async fn route_request(
         })))),
     }
 }
-
-/// The identity of a served connection.
-struct ConnTag;
 
 /// Whether a connection carried a pipe or had a request answered, and its
 /// setup until then: dropped without, it counts.

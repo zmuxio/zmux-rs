@@ -265,10 +265,11 @@ fn bulk_streams_spread_over_lanes_and_keep_their_order_without_multipath() {
     for i in 0..STREAMS {
         assert!(got[i] == data[i], "stream {i} arrived whole and in order");
     }
-    let info = p.a.pipe_info(P0).unwrap();
-    assert!(info.lanes_out > 1, "lanes opened: {info:?}");
-    assert_eq!(info.lanes_refused, 0);
-    assert_eq!(p.b.pipe_info(P0).unwrap().lanes_in, info.lanes_out);
+    let info = p.a.pipe_lanes(P0).unwrap();
+    assert!(info.send.len() > 1, "lanes opened: {info:?}");
+    assert_eq!(info.refused, 0);
+    let receive = p.b.pipe_lanes(P0).unwrap().receive;
+    assert_eq!(receive.len(), info.send.len());
 }
 
 /// The pipe's carrier record limit holds on every lane, as on lane 0: records of at most
@@ -319,7 +320,7 @@ fn every_lane_keeps_the_pipe_s_record_limit() {
     for i in 0..STREAMS {
         assert!(got[i] == data[i], "stream {i} arrived whole and in order");
     }
-    assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1, "lanes opened");
+    assert!(p.a.pipe_lanes(P0).unwrap().send.len() > 1, "lanes opened");
     assert!(p.widest <= CAP, "a record of {} bytes", p.widest);
     assert!(p.widest > CAP / 2, "records were filled: {}", p.widest);
     assert!(p.a.state() < State::Closing, "{:?}", p.a.error());
@@ -381,7 +382,7 @@ fn data_of_the_batch_that_opens_the_first_lane_stays_on_lane_zero() {
     assert_eq!(p.b.state(), State::Active, "{:?}", p.b.error());
     assert_eq!(p.a.state(), State::Active, "{:?}", p.a.error());
     assert!(got == data, "the stream arrived whole and in order");
-    assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1);
+    assert!(p.a.pipe_lanes(P0).unwrap().send.len() > 1);
 }
 
 /// A lane that ends before it is confirmed is refused: the pipe goes on,
@@ -417,9 +418,9 @@ fn a_refused_lane_costs_the_pipe_nothing() {
     }
     assert!(got == data, "the data arrived on lane 0");
     assert_eq!(p.a.state(), State::Active);
-    let info = p.a.pipe_info(P0).unwrap();
-    assert_eq!(info.lanes_refused, 1, "one lane asked for and refused");
-    assert_eq!(info.lanes_out, 2, "and no further one");
+    let info = p.a.pipe_lanes(P0).unwrap();
+    assert_eq!(info.refused, 1, "one lane asked for and refused");
+    assert_eq!(info.send.len(), 1, "and no further one");
 }
 
 /// The unsent bytes of a pipe with lanes are the sum of its lanes'
@@ -431,20 +432,44 @@ fn the_unsent_count_of_a_pipe_is_the_sum_of_its_lanes() {
     for _ in 0..200 {
         let _ = p.a.write(k, &[7u8; 8192]);
         p.run(Duration::from_millis(1));
-        if p.lanes_a.len() == 1 && p.a.pipe_info(P0).unwrap().lanes.len() == 2 {
+        if p.lanes_a.len() == 1 && p.a.pipe_lanes(P0).unwrap().send.len() == 2 {
             break;
         }
     }
     assert_eq!(p.lanes_a.len(), 1, "a lane opened");
     let now = p.now;
     // No count reported: absent, and so is the queue delay.
-    let info = p.a.pipe_info(P0).unwrap();
-    assert_eq!((info.queued_bytes, info.queue_delay), (None, None));
+    let info = p.a.pipe_stats(P0).unwrap();
+    assert_eq!(
+        (
+            info.send.as_ref().unwrap().bytes_queued.get(),
+            info.send.as_ref().unwrap().queue_delay.get()
+        ),
+        (None, None)
+    );
     p.a.set_pipe_unsent(P0, 3000, now);
     p.a.set_pipe_unsent(P0.lane(1), 4000, now);
-    assert_eq!(p.a.pipe_info(P0).unwrap().queued_bytes, Some(7000));
+    assert_eq!(
+        p.a.pipe_stats(P0)
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .bytes_queued
+            .get(),
+        Some(7000)
+    );
     p.a.set_pipe_unsent(P0.lane(1), 0, now);
-    assert_eq!(p.a.pipe_info(P0).unwrap().queued_bytes, Some(3000));
+    assert_eq!(
+        p.a.pipe_stats(P0)
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .bytes_queued
+            .get(),
+        Some(3000)
+    );
 }
 
 /// A lane holds no record buffer of its own until a record spans reads:
@@ -508,13 +533,13 @@ fn urgent_data_of_a_single_pipe_tier_is_copied_on_the_copy_lane() {
         }
     }
     assert!(got == sent, "every message once, in order");
-    assert!(p.a.stats().bytes_redundant > 0, "copies went out");
-    let info = p.a.pipe_info(P0).unwrap();
-    assert!(info.lanes_out >= 2, "a copy lane opened: {info:?}");
+    assert!(p.a.diagnostics().bytes_redundant > 0, "copies went out");
+    let info = p.a.pipe_lanes(P0).unwrap();
+    assert!(info.send.len() >= 2, "a copy lane opened: {info:?}");
     assert!(
-        info.lanes
+        info.send
             .iter()
-            .any(|l| l.lane.get() > 0 && l.position_acked > Some(23)),
+            .any(|l| l.lane.get() > 0 && l.bytes_acked.get() > Some(23)),
         "the copies went on a lane: {info:?}"
     );
 }
@@ -649,8 +674,8 @@ fn a_simultaneous_close_with_lanes_ends_both_waits_at_once() {
     }
     // Lanes open and carry data; then both close with data in flight.
     p.run(Duration::from_millis(2));
-    assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1);
-    assert!(p.b.pipe_info(P0).unwrap().lanes_out > 1);
+    assert!(p.a.pipe_lanes(P0).unwrap().send.len() > 1);
+    assert!(p.b.pipe_lanes(P0).unwrap().send.len() > 1);
     let start = p.now;
     p.a.close(zmux::VarInt::from_u32(1), b"", start);
     p.b.close(zmux::VarInt::from_u32(2), b"", start);
@@ -703,7 +728,7 @@ fn the_last_inbound_end_during_the_close_wait_ends_its_wait() {
         p.a.finish(k).ok();
     }
     p.run(Duration::from_millis(2));
-    assert!(p.a.pipe_info(P0).unwrap().lanes_out > 1);
+    assert!(p.a.pipe_lanes(P0).unwrap().send.len() > 1);
     // More data on the lanes, which B receives but never acknowledges.
     for j in 4..8 {
         let k = p.a.open(Dir::Uni).unwrap();
@@ -824,7 +849,7 @@ fn directions_starting_together_spread_over_the_open_lanes() {
     // Three data lanes opened first, then idle again.
     spread_run(&mut p, 6, 256 * 1024);
     p.run(Duration::from_millis(200));
-    assert_eq!(p.a.pipe_info(P0).unwrap().lanes_out, 4);
+    assert_eq!(p.a.pipe_lanes(P0).unwrap().send.len(), 4);
     assert_eq!(p.a.lane_bindings(P0), []);
     let first = spread_run(&mut p, 6, 64 * 1024);
     let mut per_lane = std::collections::BTreeMap::new();
@@ -849,7 +874,7 @@ fn directions_starting_together_spread_over_the_open_lanes() {
 fn bulk_directions_leave_lane_zero_for_the_data_lanes() {
     let mut p = LanePair::new(three_lane_config(), three_lane_config());
     let first = spread_run(&mut p, 6, 1024 * 1024);
-    assert_eq!(p.a.pipe_info(P0).unwrap().lanes_out, 4);
+    assert_eq!(p.a.pipe_lanes(P0).unwrap().send.len(), 4);
     assert!(
         first.iter().all(Option::is_some),
         "every direction reached a data lane: {first:?}"
@@ -919,7 +944,7 @@ fn cut_lane_zero_handoff() {
     spread_run(&mut pair, 6, 256 * 1024);
     pair.run(Duration::from_millis(200));
     let what = "Rust lanes step=close pipe=0 outbound block";
-    assert_eq!(pair.a.pipe_info(P0).unwrap().lanes_out, 4, "{what}");
+    assert_eq!(pair.a.pipe_lanes(P0).unwrap().send.len(), 4, "{what}");
     pair.a.abort(zmux::VarInt::from_u32(42), b"", pair.now);
     let due = pair.now + Duration::from_secs(1);
     pair.a
@@ -929,4 +954,27 @@ fn cut_lane_zero_handoff() {
     pair.a.handle_timeout(due);
     assert_eq!(pair.a.state(), State::Closed, "{what}");
     assert!(pair.a.poll_timeout().is_none(), "{what}");
+}
+
+#[test]
+fn reset_uses_the_bound_lane_before_the_data_ack() {
+    let mut pair = LanePair::new(three_lane_config(), three_lane_config());
+    spread_run(&mut pair, 3, 64 * 1024);
+    pair.run(Duration::from_millis(200));
+    let key = pair.a.open(Dir::Uni).unwrap();
+    pair.a.write(key, &[7; 512]).unwrap();
+    let id = P0.lane(1);
+    assert_eq!(
+        pair.a.poll_transmit(id, pair.now, &mut pair.out),
+        Transmit::Data
+    );
+    pair.a.pipe_written(id, pair.out.stream_len(), pair.now);
+    assert_eq!(pair.a.lane_bindings(P0), [(1, key)]);
+    pair.a.reset(key, zmux::VarInt::from_u32(1)).unwrap();
+    assert!(pair.a.wants_write(id));
+    assert_eq!(
+        pair.a.poll_transmit(id, pair.now, &mut pair.out),
+        Transmit::Data
+    );
+    assert!(!pair.out.is_empty());
 }

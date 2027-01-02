@@ -16,11 +16,12 @@
 
 use super::fifo::FrameLog;
 use std::collections::{HashMap, VecDeque};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
-use super::QueuedCopy;
+use super::super::redundancy::CopyQueue;
 use super::out::WriteStall;
 use crate::proto::record::Framing;
+use crate::proto::session::path_state::LaneOffset;
 use crate::proto::session::stream::StreamKey;
 
 // ---- outbound ------------------------------------------------------------------
@@ -64,6 +65,8 @@ pub(crate) struct LaneTx {
     segs: VecDeque<Seg>,
     /// The bytes of `segs`.
     seg_bytes: u64,
+    /// How its arrivals lie beyond the reference of the path.
+    offset: Option<LaneOffset>,
 }
 
 impl LaneTx {
@@ -83,6 +86,7 @@ impl LaneTx {
             acked,
             segs,
             seg_bytes: sent - acked.min(sent),
+            offset: None,
         }
     }
 
@@ -174,7 +178,7 @@ pub(crate) struct OutLane {
     log: FrameLog,
     /// The carrier stream takes bytes, and what it holds unsent.
     writable: bool,
-    unsent: u64,
+    unsent: Option<u64>,
     /// Bytes of its batch that the carrier stream has not taken yet.
     writing: u64,
     // Bytes following the last reliable record in this batch. Compare with
@@ -183,6 +187,7 @@ pub(crate) struct OutLane {
     /// Since when the carrier stream refuses bytes it was given (its write
     /// stall).
     refused_since: Option<Instant>,
+    call: Option<WriteStall>,
     /// The driver was told to shut the lane down or to reset it, or wrote
     /// its last batch; the stream failed or ended under us.
     shutdown_reported: bool,
@@ -204,13 +209,15 @@ pub(crate) struct OutLanes {
     /// whose directions are not bound.
     before: u64,
     /// What lane 0's carrier holds unsent, when it reports it.
-    zero_unsent: u64,
+    zero_unsent: Option<u64>,
     /// Lanes 1, 2, ...: lane n at index n - 1 (numbers are given in order and
     /// each once).
     lanes: Vec<OutLane>,
     /// The last write of any lane, lane 0 included, that the carrier took
     /// bytes of: no lane's stall is longer than the time since.
     progress: Option<Instant>,
+    /// The last `PIPE_ACK` that advanced any lane, lane 0 included.
+    pub(super) advanced: Option<Instant>,
     /// A lane was not opened (no refusal): none is requested before this.
     retry_at: Option<Instant>,
     /// A lane was refused: no further lane is opened.
@@ -229,82 +236,24 @@ pub(crate) struct OutLanes {
     /// The entries of `batch` not bound yet ([`Self::batch_unbound`]),
     /// kept as `batch` and the bindings change.
     batch_unbound: usize,
-    /// The copy lane: it pairs with
-    /// lane 0 for the redundant chunks of a tier whose only usable pipe
-    /// this is, and no data direction binds to it. A lane is wanted for it
-    /// while the next confirmed lane is to become it; the copies queued for
-    /// it.
+    /// A confirmed, unbound lane reserved for copies only while its queue
+    /// has work. Opening a lane does not reserve it.
     copy_lane: Option<u64>,
-    copy_wanted: bool,
-    copies: VecDeque<QueuedCopy>,
-    /// The held bytes and their minimum over the last `RTT_base_p`.
-    held: HeldBytes,
-}
-
-/// The held bytes of a pipe with lanes: send-order bytes acknowledged on
-/// their own lane but beyond the cumulative acknowledgement point, and
-/// their minimum over a sliding window.
-///
-/// The window is a monotone deque of (time, count) with increasing counts:
-/// a new count drops the entries at or above it, and the front goes only
-/// while the entry after it began at or before the window's start, so the
-/// count in force when the window began still counts.
-#[derive(Debug, Default)]
-pub(crate) struct HeldBytes {
-    count: u64,
-    window: VecDeque<(Instant, u64)>,
-}
-
-impl HeldBytes {
-    /// The count changed to `count` at `now`, the window being `span`.
-    fn set(&mut self, now: Instant, count: u64, span: Duration) {
-        if count == self.count && !self.window.is_empty() {
-            return;
-        }
-        if self.window.is_empty() {
-            // The count so far was in force until now.
-            self.window.push_back((now, self.count));
-        }
-        self.count = count;
-        // An entry equal to the new count keeps its earlier start: the
-        // count has been at least that since then.
-        while self.window.back().is_some_and(|&(_, c)| c > count) {
-            self.window.pop_back();
-        }
-        if self.window.back().is_none_or(|&(_, c)| c < count) {
-            self.window.push_back((now, count));
-        }
-        let start = now.checked_sub(span);
-        while self.window.len() > 1
-            && start.is_some_and(|s| self.window.get(1).is_some_and(|&(t, _)| t <= s))
-        {
-            self.window.pop_front();
-        }
-    }
-
-    /// The held bytes now.
-    pub(crate) fn count(&self) -> u64 {
-        self.count
-    }
-
-    /// The smallest count at any moment of the last `span` before `now`:
-    /// the counts rise along the deque, so it is the one in force at the
-    /// window's start.
-    pub(crate) fn min(&self, now: Instant, span: Duration) -> u64 {
-        let Some(start) = now.checked_sub(span) else {
-            return self.window.front().map_or(self.count, |&(_, c)| c);
-        };
-        let after = self.window.partition_point(|&(t, _)| t <= start);
-        self.window
-            .get(after.saturating_sub(1))
-            .map_or(self.count, |&(_, c)| c)
-    }
+    copies: CopyQueue,
+    /// The held bytes: of the send order, those beyond the cumulative
+    /// acknowledgement point and acknowledged on their own lane.
+    held: u64,
+    /// One past the send-order number of the last byte that the last report of
+    /// a lane reached.
+    pub(super) top: Option<u64>,
+    /// The delivered bytes at the last arrival taken, held ones included.
+    pub(super) delivered: u64,
 }
 
 impl OutLanes {
     /// The lanes of a pipe that carried its send order on lane 0 alone up
     /// to `sent`, acknowledged up to `acked`, its carrier holding `unsent`.
-    pub(crate) fn new(sent: u64, acked: u64, unsent: u64, eliciting_zero: u64) -> Self {
+    pub(crate) fn new(sent: u64, acked: u64, unsent: Option<u64>, eliciting_zero: u64) -> Self {
         Self {
             eliciting_zero,
             entry_top: None,
@@ -313,6 +262,7 @@ impl OutLanes {
             zero_unsent: unsent,
             lanes: Vec::new(),
             progress: None,
+            advanced: None,
             retry_at: None,
             closed: false,
             refused: 0,
@@ -322,26 +272,38 @@ impl OutLanes {
             batch: Vec::new(),
             batch_unbound: 0,
             copy_lane: None,
-            copy_wanted: false,
-            copies: VecDeque::new(),
-            held: HeldBytes::default(),
+            copies: CopyQueue::default(),
+            held: 0,
+            top: None,
+            delivered: acked,
         }
     }
 
     /// The held bytes.
-    pub(crate) fn held(&self) -> &HeldBytes {
-        &self.held
+    pub(crate) fn held(&self) -> u64 {
+        self.held
     }
 
-    /// Takes the held bytes again after an acknowledgement at `now`: of
-    /// the send order up to `sent`, what is beyond the cumulative point and
-    /// no longer unacknowledged on its lane, the window being `span`.
-    pub(crate) fn note_held(&mut self, sent: u64, now: Instant, span: Duration) {
+    /// Takes the held bytes again after an acknowledgement, of the send order
+    /// up to `sent`.
+    pub(crate) fn note_held(&mut self, sent: u64) {
         let txs = || std::iter::once(&self.zero).chain(self.lanes.iter().map(|l| &l.tx));
-        let cum = txs().filter_map(LaneTx::floor).min().unwrap_or(sent);
+        let cum = self.cumulative(sent);
         let unacked: u64 = txs().map(LaneTx::unacked).sum();
-        let count = sent.saturating_sub(cum).saturating_sub(unacked);
-        self.held.set(now, count, span);
+        self.held = sent.saturating_sub(cum).saturating_sub(unacked);
+    }
+
+    /// Where the arrivals of lane `n` lie.
+    pub(super) fn offset_mut(&mut self, n: u64) -> Option<&mut Option<LaneOffset>> {
+        self.tx_mut(n).map(|t| &mut t.offset)
+    }
+
+    /// The path changed: no lane's offset holds on the new one.
+    pub(super) fn forget_offsets(&mut self) {
+        self.zero.offset = None;
+        for l in &mut self.lanes {
+            l.tx.offset = None;
+        }
     }
 
     pub(crate) fn heap_bytes(&self) -> usize {
@@ -362,8 +324,6 @@ impl OutLanes {
                 .map(|v| v.capacity() * size_of::<(StreamKey, u64)>())
                 .sum::<usize>()
             + (self.released.capacity() + self.batch.capacity()) * size_of::<StreamKey>()
-            + self.copies.capacity() * size_of::<QueuedCopy>()
-            + self.held.window.capacity() * size_of::<(Instant, u64)>()
     }
 
     /// The lanes, lane 0 excluded, opened so far (refused ones included).
@@ -445,10 +405,11 @@ impl OutLanes {
             first_owed: false,
             log: FrameLog::default(),
             writable: true,
-            unsent: 0,
+            unsent: None,
             writing: 0,
             reliable_tail: 0,
             refused_since: None,
+            call: None,
             shutdown_reported: false,
             out_closed: false,
             funding: None,
@@ -552,9 +513,6 @@ impl OutLanes {
                 LaneState::Refused => return false,
                 LaneState::Opening if pos > 0 => {
                     l.state = LaneState::Confirmed;
-                    if std::mem::take(&mut self.copy_wanted) && self.copy_lane.is_none() {
-                        self.copy_lane = Some(n);
-                    }
                 }
                 _ => {}
             }
@@ -633,8 +591,7 @@ impl OutLanes {
         self.lane_of = HashMap::new();
         self.batch_unbound = self.batch.len();
         self.by_lane = Vec::new();
-        self.copies = VecDeque::new();
-        self.held = HeldBytes::default();
+        self.held = 0;
         self.closed = true;
     }
 
@@ -649,14 +606,36 @@ impl OutLanes {
 
     // ---- write progress of the lanes ---------------------------------------------
 
-    /// What lane `n`'s carrier holds unsent; returns the pipe's sum (`Q_p`).
-    pub(crate) fn set_unsent(&mut self, n: u64, bytes: u64) -> u64 {
+    pub(crate) fn set_unsent(&mut self, n: u64, bytes: Option<u64>) {
         if n == 0 {
             self.zero_unsent = bytes;
         } else if let Some(l) = self.get_mut(n) {
             l.unsent = bytes;
         }
-        self.zero_unsent + self.lanes.iter().map(|l| l.unsent).sum::<u64>()
+    }
+
+    pub(crate) fn queued_on(&self, n: u64) -> Option<u64> {
+        if n == 0 {
+            return self.zero_unsent;
+        }
+        let lane = self.get(n)?;
+        Some(lane.unsent?.saturating_add(lane.writing))
+    }
+
+    /// Partial counts still contribute to the queue gauge.
+    pub(crate) fn unsent(&self) -> (Option<u64>, bool) {
+        let mut total = self.zero_unsent;
+        let mut covered = total.is_some();
+        for lane in &self.lanes {
+            if matches!(lane.state, LaneState::Opening | LaneState::Confirmed) {
+                if let Some(n) = lane.unsent {
+                    total = Some(total.unwrap_or(0).saturating_add(n));
+                } else {
+                    covered = false;
+                }
+            }
+        }
+        (total, covered)
     }
 
     /// A nonzero lane still holds part of a reliable record.
@@ -700,7 +679,28 @@ impl OutLanes {
         }
     }
 
-    /// A write to lane 0 that the carrier took bytes of ended at `now`.
+    pub(crate) fn write_progress(&mut self, n: u64, write: &super::super::PipeWrite, now: Instant) {
+        if let Some(lane) = self.get_mut(n) {
+            lane.call = write.end.is_none().then_some(WriteStall {
+                from: write.start,
+                bytes: write.bytes,
+            });
+        }
+        if write.end.is_some() {
+            self.set_writable(n, !write.refused, now);
+        }
+    }
+
+    pub(crate) fn refresh_refusal(&mut self, n: u64, waiting: bool, now: Instant) {
+        if let Some(l) = self.get_mut(n) {
+            if !l.writable && (waiting || l.writing > 0 || l.first_owed()) {
+                l.refused_since.get_or_insert(now);
+            } else {
+                l.refused_since = None;
+            }
+        }
+    }
+
     pub(crate) fn zero_progress(&mut self, now: Instant) {
         self.progress = Some(now);
     }
@@ -715,8 +715,10 @@ impl OutLanes {
             .lanes
             .iter()
             .filter(|l| !l.out_closed && !l.shutdown_reported)
-            .filter_map(|l| l.refused_since)
-            .map(|from| WriteStall { from, bytes: 0 });
+            .filter_map(|l| {
+                l.call
+                    .or_else(|| l.refused_since.map(|from| WriteStall { from, bytes: 0 }))
+            });
         let oldest = zero.into_iter().chain(refused).min_by_key(|s| s.from)?;
         Some(WriteStall {
             from: self.progress.map_or(oldest.from, |p| oldest.from.max(p)),
@@ -749,34 +751,33 @@ impl OutLanes {
 
     // ---- the copy lane ------------------------
 
+    /// The queue still needs draining when its writer just closed.
+    pub(crate) fn queued_lane(&self) -> Option<u64> {
+        self.copy_lane
+    }
+
     /// The copy lane, while it is open.
     pub(crate) fn copy_lane(&self) -> Option<u64> {
-        self.copy_lane.filter(|&n| {
-            self.get(n)
-                .is_some_and(|l| l.confirmed() && !l.writes_ended())
-        })
+        self.copy_lane.filter(|&n| self.takes_data(n))
     }
 
     /// Finds the copy lane: the lowest-numbered confirmed lane with no
-    /// bound direction; `None`, and the next confirmed lane is to become
-    /// it, when there is none.
+    /// bound direction.
     pub(crate) fn find_copy_lane(&mut self) -> Option<u64> {
         if let Some(n) = self.copy_lane() {
             return Some(n);
         }
         let free = self
             .iter()
-            .find(|(n, l)| l.confirmed() && !l.writes_ended() && self.bound_on(*n) == 0)
-            .map(|(n, _)| n);
+            .map(|(n, _)| n)
+            .find(|&n| self.takes_data(n) && self.bound_on(n) == 0);
         self.copy_lane = free;
-        self.copy_wanted = free.is_none();
         free
     }
 
-    /// The next lane confirmed becomes the copy lane.
-    pub(crate) fn want_copy_lane(&mut self) {
-        if self.copy_lane().is_none() {
-            self.copy_wanted = true;
+    pub(crate) fn release_copy_lane(&mut self) {
+        if self.copies.is_empty() {
+            self.copy_lane = None;
         }
     }
 
@@ -788,17 +789,27 @@ impl OutLanes {
     /// Whether lane `n` is a data lane: confirmed, open, and not the copy
     /// lane.
     pub(crate) fn data_lane(&self, n: u64) -> bool {
-        self.copy_lane != Some(n)
-            && self
-                .get(n)
-                .is_some_and(|l| l.confirmed() && !l.writes_ended())
+        self.copy_lane != Some(n) && self.takes_data(n)
     }
 
-    pub(crate) fn copies(&self, n: u64) -> Option<&VecDeque<QueuedCopy>> {
+    /// Whether lane `n` is confirmed and open, lent to the copies or not.
+    fn takes_data(&self, n: u64) -> bool {
+        self.get(n)
+            .is_some_and(|l| l.confirmed() && !l.writes_ended())
+    }
+
+    /// Whether the pipe has a lane for data besides lane 0. Copies only borrow
+    /// theirs: a direction that went on with lane 0 meanwhile would bind to it
+    /// again and again.
+    pub(crate) fn has_data_lane(&self) -> bool {
+        self.iter().any(|(n, _)| self.takes_data(n))
+    }
+
+    pub(super) fn copies(&self, n: u64) -> Option<&CopyQueue> {
         (self.copy_lane == Some(n)).then_some(&self.copies)
     }
 
-    pub(crate) fn copies_mut(&mut self, n: u64) -> Option<&mut VecDeque<QueuedCopy>> {
+    pub(super) fn copies_mut(&mut self, n: u64) -> Option<&mut CopyQueue> {
         (self.copy_lane == Some(n)).then_some(&mut self.copies)
     }
 
@@ -826,13 +837,25 @@ impl OutLanes {
         self.lane_of.get(&key).copied()
     }
 
+    /// Keys to refresh when failure removes the whole lane index.
+    pub(crate) fn bound_keys(&self) -> impl Iterator<Item = StreamKey> + '_ {
+        self.by_lane.iter().flatten().map(|&(key, _)| key)
+    }
+
     /// Every binding: lane and direction.
     #[cfg(feature = "test-hooks")]
     pub(crate) fn bindings(&self) -> Vec<(u64, StreamKey)> {
         self.lane_of.iter().map(|(&k, &n)| (n, k)).collect()
     }
 
-    /// The directions bound to lane `n`.
+    pub(crate) fn bound_key(&self, n: u64, i: usize) -> Option<StreamKey> {
+        self.by_lane
+            .get(usize::try_from(n).ok()?)?
+            .get(i)
+            .map(|b| b.0)
+    }
+
+    /// The number of directions bound to lane `n`.
     #[inline]
     pub(crate) fn bound_on(&self, n: u64) -> usize {
         usize::try_from(n)
@@ -908,10 +931,9 @@ impl OutLanes {
         std::mem::take(&mut self.released)
     }
 
-    /// Forgets the directions whose binding ended (a multipath session
-    /// needs no list of them).
-    pub(crate) fn clear_released(&mut self) {
-        self.released.clear();
+    /// Refresh multipath placement for just the bindings this ACK ended.
+    pub(crate) fn drain_released(&mut self) -> impl Iterator<Item = StreamKey> + '_ {
+        self.released.drain(..)
     }
 }
 
@@ -919,6 +941,11 @@ impl OutLane {
     #[inline]
     pub(crate) fn state(&self) -> LaneState {
         self.state
+    }
+
+    /// The peer did not take it.
+    pub(crate) fn was_refused(&self) -> bool {
+        self.state == LaneState::Refused
     }
 
     #[inline]
@@ -948,7 +975,7 @@ impl OutLane {
     }
 
     pub(crate) fn open(&self) -> bool {
-        self.writable && self.writing == 0
+        self.writable && self.call.is_none() && self.writing == 0
     }
 
     /// The driver writes no more on it.
@@ -966,23 +993,6 @@ impl OutLane {
 
 #[cfg(test)]
 mod tests {
-    /// A count falling back to a value already in the window keeps that
-    /// value's earlier start, so an older, smaller count expires on time.
-    #[test]
-    fn held_bytes_equal_count_keeps_its_start() {
-        let t0 = Instant::now();
-        let ms = Duration::from_millis;
-        let span = ms(10);
-        let mut h = HeldBytes::default();
-        h.set(t0, 2, span);
-        h.set(t0 + ms(2), 3, span);
-        h.set(t0 + ms(3), 5, span);
-        h.set(t0 + ms(4), 3, span);
-        // The window starts after 3 took over from 2 (at 2 ms).
-        assert_eq!(h.min(t0 + ms(13), span), 3);
-        assert_eq!(h.min(t0 + ms(11), span), 2);
-    }
-
     use super::*;
     use std::time::Duration;
 
@@ -992,7 +1002,7 @@ mod tests {
     fn the_oldest_lane_stall_since_any_lane_progressed() {
         let t0 = Instant::now();
         let ms = |m: u64| t0 + Duration::from_millis(m);
-        let mut l = OutLanes::new(0, 0, 0, 0);
+        let mut l = OutLanes::new(0, 0, None, 0);
         assert_eq!(l.request(), 1);
         assert_eq!(l.request(), 2);
         let stall = |l: &OutLanes, zero: Option<Instant>| {

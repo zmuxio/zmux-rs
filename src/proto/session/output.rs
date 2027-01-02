@@ -9,7 +9,7 @@ use bytes::Bytes;
 
 use super::lanes::LanePlace;
 use super::ledger::Tag;
-use super::pipes::{Attachment, BatchStart, OutPipe};
+use super::pipes::{Attachment, BatchStart, OutPipe, Probe};
 use super::sched::Decision;
 use super::stream::{self, RecvState, SendPart, SendState, StreamKey};
 use super::tier::{Backlog, Gate, GateInputs};
@@ -257,6 +257,17 @@ impl Pick for MpPick<'_> {
     }
 }
 
+/// Why sent bytes go once more.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Copied {
+    /// They were lost: this takes them off what is owed.
+    Lost,
+    /// Another pipe may deliver them earlier.
+    Extra,
+    /// They only measure the pipe, which answers for none of them.
+    Trial,
+}
+
 /// What the batch being written logs in a multipath session: the retained
 /// frames with the index of their record in the batch, the records that
 /// carry an activity frame, the `PIPE_ABANDON` frames it carries; and the
@@ -447,7 +458,7 @@ impl SessionCore {
         if o.lanes().is_some() {
             return self.data_for_lane(o, id, 0);
         }
-        Self::lane_open(o, 0) && self.data_for_pipe_unpaced(id)
+        Self::lane_open(o, 0) && self.scheduled_data(id, Some(0))
     }
 
     /// Whether the driver should write to lane `n` (not 0) of pipe `id`:
@@ -476,7 +487,17 @@ impl SessionCore {
         if !self.peer_ready() || !Self::lane_open(o, n) {
             return false;
         }
-        !o.limiter_held() && (self.copies_queued(id, n) || self.data_for_lane(o, id, n))
+        // The gate's deadline asks again.
+        let held = self.shape.is_some() && self.shape_held(id, n);
+        self.bound_control(o, n).is_some()
+            || self.copy_room(id, n).is_some()
+            || !o.limiter_held()
+                && (self.copies_queued(id, n)
+                    || !held
+                        && (self.data_for_lane(o, id, n)
+                            || self.next_leaving(id, n).is_some()
+                            || self.trial_ready(id, n))
+                    || self.mp.is_some() && self.opp_due(id, n, self.now))
     }
 
     /// Whether the lanes of `o` are to be shut down: the session closes,
@@ -485,9 +506,9 @@ impl SessionCore {
         self.state >= State::Closing || o.shutdown_pending() || o.writes_ended()
     }
 
-    /// Whether a scheduled stream has data for pipe `id`, whatever the
-    /// limiter holds back (multipath).
-    pub(super) fn data_for_pipe_unpaced(&self, id: u64) -> bool {
+    /// A lane asks as a writer, including the wakeup it needs if it
+    /// yields. A pipe-wide demand estimate ignores its own pacing.
+    pub(super) fn scheduled_data(&self, id: u64, lane: Option<u64>) -> bool {
         if self.streams.queue().is_empty() {
             return false;
         }
@@ -497,8 +518,9 @@ impl SessionCore {
         if !o.takes_new_data() {
             return false;
         }
-        let budget_left = self.mp().retained() < self.retransmit_budget();
-        let d = self.decision(id, None, self.gate());
+        let budget_left = self.retained_room(id) > 0;
+        let d = self.decision(id, lane, self.gate());
+        let d = if lane.is_some() { d.for_writer() } else { d };
         // New data waits for session credit or the retransmit budget;
         // reinjected information does not.
         let fresh = !self.streams.session_stalled() && budget_left;
@@ -510,7 +532,7 @@ impl SessionCore {
                     .streams
                     .queue()
                     .keys()
-                    .any(|key| self.fin_only(key) && self.stream_on_pipe(&d, key)));
+                    .any(|key| self.fin_only(key) && self.work_on(&d, key)));
         #[cfg(debug_assertions)]
         if self.streams.len() <= 64 {
             let scan = self.streams.queue().keys().any(|key| {
@@ -519,9 +541,9 @@ impl SessionCore {
                     .send(key)
                     .is_some_and(|send| send.has_lost() || fresh)
                     || self.fin_only(key))
-                    && self.stream_on_pipe(&d, key)
+                    && self.work_on(&d, key)
             });
-            debug_assert_eq!(found, scan, "data for pipe {id}");
+            debug_assert_eq!(found, scan, "data for pipe {id}, lane {lane:?}");
         }
         found
     }
@@ -644,6 +666,7 @@ impl SessionCore {
         let max_record = carrier_max.map_or(max_record, |m| max_record.min(m));
         let mut w = Records::new(out, max_record);
         w.history_left.set(self.history_room(id, 0));
+        w.data_end = self.data_batch(id, now);
         if self.early_retains() {
             w.provisional = Some(self.bootstrap_start());
         }
@@ -684,12 +707,12 @@ impl SessionCore {
             // gives auto-tuning an early sample.
             if id == 0
                 && !self.boot_tp_only(id)
-                && self.carrier_rtt.is_none()
+                && self.carrier_rtt().is_none()
                 && configured!(None::<std::time::Duration>, self.config.test_hooks.rtt).is_none()
                 && !configured!(false, self.config.test_hooks.no_first_ping)
                 && self.ping.outstanding.is_none()
             {
-                self.write_ping_request(&mut w, now);
+                self.write_ping_request(&mut w, id, now);
             }
         }
         if parameters && self.boot_tp_only(id) {
@@ -736,7 +759,7 @@ impl SessionCore {
             }
             if self.mp.is_some() && !held {
                 if self.is_control_pipe(id) {
-                    self.write_stream_controls(&mut w, now);
+                    self.write_stream_controls(&mut w);
                 }
                 self.write_close_wait_lost(id, &mut w);
             }
@@ -814,11 +837,11 @@ impl SessionCore {
             let control = self.is_control_pipe(id);
             let data = self.pipe_takes_data(id);
             if control {
-                self.write_control(&mut w, now);
+                self.write_control(&mut w, id, now);
                 if data {
                     self.write_openings(&mut w);
                 }
-                self.write_stream_controls(&mut w, now);
+                self.write_stream_controls(&mut w);
             }
             if data {
                 // The carrier queue limiter paces data and reinjection.
@@ -830,8 +853,8 @@ impl SessionCore {
                 // Resets whose reliable data just went out, then credit
                 // that writing stream data and these frames released (a
                 // stream they completed).
-                self.write_stream_controls(&mut w, now);
-                self.write_control(&mut w, now);
+                self.write_stream_controls(&mut w);
+                self.write_control(&mut w, id, now);
             }
             if w.shape.is_some() {
                 self.shape_inject(&mut w);
@@ -957,6 +980,7 @@ impl SessionCore {
         }
         let mut w = Records::new(out, max_record);
         w.history_left.set(self.history_room(id, n));
+        w.data_end = self.data_batch(id, now);
         if self.shape.is_some() {
             w.shape = self.shape_lend(id, n, max_record, now);
             w.cover_eligible = self.cover_eligible(id);
@@ -967,6 +991,14 @@ impl SessionCore {
             return Transmit::Idle;
         }
         self.pace_left = self.pacing_room(id, now);
+        while let Some(key) = self.out_ref(id).and_then(|o| self.bound_control(o, n)) {
+            let Some(stream_id) = self.streams.get(key).and_then(|s| s.id) else {
+                break;
+            };
+            if self.write_sending_control(key, stream_id, &mut w).is_err() {
+                break;
+            }
+        }
         self.write_data(id, &mut w, false);
         self.pace_left = None;
         if w.exchange {
@@ -984,7 +1016,7 @@ impl SessionCore {
         w.end_record();
         self.finish_sent_batch(pipe, w, w.out.eliciting_end(), now);
         if w.traffic {
-            self.note_traffic(pipe, now);
+            self.note_traffic(pipe, super::PipeHalf::Outbound, now);
         }
         self.pace_sent(pipe, w.out, now);
     }
@@ -1123,6 +1155,7 @@ impl SessionCore {
                 len,
                 fin,
                 copy,
+                trial: false,
             },
         ));
         m.txlog_new = true;
@@ -1180,10 +1213,16 @@ impl SessionCore {
                 .is_none_or(|domain| self.out_mut(id).is_some_and(|o| o.prepare_ping(&domain)))
             && w.try_frame(&Frame::PipePing)
         {
-            self.mp_mut().ping_sent(now);
-            self.requests.record(now);
+            let first = id != 0 && self.out_ref(id).is_some_and(|o| o.pings_sent() == 0);
+            let probes = self.mp_mut().probes_mut();
+            let kind = if first && probes.available(Probe::Joined, now) > 0 {
+                Probe::Joined
+            } else {
+                Probe::Pipe
+            };
+            probes.record(kind, now);
             if let Some(o) = self.out_mut(id) {
-                o.ping_written();
+                o.ping_written(w.record_index());
             }
         }
     }
@@ -1216,8 +1255,8 @@ impl SessionCore {
 
     // ---- session control frames ------------------------------------------
 
-    fn write_ping_request(&mut self, w: &mut Records<'_>, now: Instant) -> bool {
-        if self.requests.available(now) == 0 {
+    fn write_ping_request(&mut self, w: &mut Records<'_>, id: u64, now: Instant) -> bool {
+        if self.requests_free(now) == 0 {
             // Rate-limited: later, not lost.
             return true;
         }
@@ -1231,9 +1270,18 @@ impl SessionCore {
         }
         self.ping.next_seq += 1;
         self.ping.request_pending = false;
-        self.requests.record(now);
+        self.request_sent(now);
         self.ping.outstanding = Some((seq, now));
-        self.ping.largest_sent = Some(seq);
+        self.ping.pipe = id;
+        if self
+            .mp
+            .as_deref()
+            .is_some_and(|mp| mp.keep_alive == super::outage::KeepAlive::Requested)
+            && let Some(pipe) = self.control_pipe(None)
+        {
+            // Session control goes on the control pipe.
+            self.mp_mut().keep_alive = super::outage::KeepAlive::Sent(pipe);
+        }
         self.log(w, pipes::SentFrame::Ping { seq });
         self.note_activity(w);
         if self.goaway().fence_pending {
@@ -1243,7 +1291,7 @@ impl SessionCore {
         true
     }
 
-    fn write_control(&mut self, w: &mut Records<'_>, now: Instant) {
+    pub(super) fn write_control(&mut self, w: &mut Records<'_>, id: u64, now: Instant) {
         if let Some(seq) = self.ping.response_pending {
             let f = Frame::QxPing(QxPing {
                 response: true,
@@ -1259,7 +1307,7 @@ impl SessionCore {
         if self.ping.request_pending
             && self.ping.outstanding.is_none()
             && !(self.goaway().fence_pending && self.goaway().pending.is_some())
-            && !self.write_ping_request(w, now)
+            && !self.write_ping_request(w, id, now)
         {
             return;
         }
@@ -1269,7 +1317,7 @@ impl SessionCore {
             let outstanding = f.update_pending;
             let (value, waiting) = if ready {
                 self.reclaim_receive_space(false);
-                let wanted = self.session_credit_value(now);
+                let wanted = self.session_credit_value();
                 let value = self.reserve_receive_credit(wanted);
                 (value, value < wanted && self.receive_credit.is_some())
             } else {
@@ -1374,7 +1422,7 @@ impl SessionCore {
             self.log(w, pipes::SentFrame::GoAway(bidi, uni));
             self.goaway_mut().resend = None;
             if self.goaway().fence_pending && self.ping.outstanding.is_none() {
-                self.write_ping_request(w, now);
+                self.write_ping_request(w, id, now);
             }
         }
         if let Some((bidi, uni, code)) = self.goaway().pending {
@@ -1394,16 +1442,16 @@ impl SessionCore {
                 self.streams.goaway_written(d, wm);
             }
             if self.goaway().fence_pending && self.ping.outstanding.is_none() {
-                self.write_ping_request(w, now);
+                self.write_ping_request(w, id, now);
             }
         }
     }
 
     // ---- per-stream control frames ------------------------------------------
 
-    fn write_stream_controls(&mut self, w: &mut Records<'_>, now: Instant) {
+    pub(super) fn write_stream_controls(&mut self, w: &mut Records<'_>) {
         while let Some(key) = self.streams.pop_ctrl() {
-            if self.write_one_control(key, w, now).is_err() {
+            if self.write_one_control(key, w).is_err() {
                 self.streams.requeue_ctrl(key);
                 return;
             }
@@ -1414,12 +1462,7 @@ impl SessionCore {
     /// Writes the control frames a stream owes, in this order:
     /// `STOP_SENDING`, `MAX_STREAM_DATA`, `PRIORITY_UPDATE`, `STREAM_DATA_BLOCKED`,
     /// and its reset.
-    fn write_one_control(
-        &mut self,
-        key: StreamKey,
-        w: &mut Records<'_>,
-        now: Instant,
-    ) -> Result<(), Full> {
+    fn write_one_control(&mut self, key: StreamKey, w: &mut Records<'_>) -> Result<(), Full> {
         let Some(s) = self.streams.get_mut(key) else {
             return Ok(());
         };
@@ -1450,7 +1493,7 @@ impl SessionCore {
             .as_ref()
             .is_some_and(|r| r.update_pending || r.resend)
         {
-            let value = self.stream_credit_value(key, now);
+            let value = self.stream_credit_value(key);
             if let Some(value) = value {
                 let r = self.recv_mut(key);
                 if value > r.limit || r.resend {
@@ -1465,11 +1508,7 @@ impl SessionCore {
                     let remaining = r.limit.saturating_sub(r.received);
                     let bottleneck =
                         remaining < r.window / 4 || r.cold().blocked_seen == Some(r.limit);
-                    let old = r.limit;
                     r.limit = value;
-                    if value > old {
-                        r.tuner.sent(old, value, r.received == old);
-                    }
                     self.log(w, pipes::SentFrame::MaxStreamData { key, value });
                     if bottleneck {
                         self.copy_credit(mpath::CreditCopy::Stream(key));
@@ -1507,10 +1546,17 @@ impl SessionCore {
             self.log(w, pipes::SentFrame::PriorityUpdate { key, seq });
         }
         if self.send_ctrl_elsewhere(key) {
-            // The sending part's frames stay on its lane until a PIPE_ACK
-            // covers them there: these go once it does.
             return Ok(());
         }
+        self.write_sending_control(key, id, w)
+    }
+
+    fn write_sending_control(
+        &mut self,
+        key: StreamKey,
+        id: u64,
+        w: &mut Records<'_>,
+    ) -> Result<(), Full> {
         let s = self.stream_mut(key);
         if let Some(send) = s.send.as_mut()
             && let Some(limit) = send.blocked_at
@@ -1527,6 +1573,9 @@ impl SessionCore {
                     return Err(Full);
                 }
                 send.blocked_reported = Some(limit);
+                if !self.is_multipath() {
+                    self.note_lane_frame(key);
+                }
                 self.log(w, pipes::SentFrame::StreamDataBlocked { key, value: limit });
             } else {
                 send.blocked_at = None;
@@ -1652,6 +1701,7 @@ impl SessionCore {
                     len,
                     fin: false,
                     copy: false,
+                    trial: false,
                 },
             );
             self.note_activity(w);
@@ -1743,9 +1793,13 @@ impl SessionCore {
             send.state = SendState::ResetRecvd;
         }
         let after = send.flight();
+        if !self.is_multipath() {
+            self.note_lane_frame(key);
+        }
         self.preamble_change(0, removed_pre);
         self.drop_unsent(key, unsent);
         if mp {
+            self.prune_copies(key);
             self.flight_change(before, after);
             self.log(w, pipes::SentFrame::Reset { key });
             self.note_activity(w);
@@ -1934,12 +1988,21 @@ impl SessionCore {
         datagram_limit: Option<usize>,
     ) {
         // Redundant copies queued for the pipe go first.
-        if !self.write_copies(pipe, w) {
+        let copy_lane = self.copy_lane(super::PipeId(pipe)) == Some(self.tx_lane);
+        if self.pace_left == Some(0)
+            && let Some(room) = self.copy_room(pipe, self.tx_lane)
+        {
+            self.pace_left = Some(room);
+            self.write_copies(pipe, w);
+            return;
+        }
+        if !self.write_copies(pipe, w) || copy_lane {
             return;
         }
         if self.streams.queue().is_empty()
-            && self.next_leaving(pipe).is_none()
-            && !self.opp_due(pipe, self.now)
+            && self.next_leaving(pipe, self.tx_lane).is_none()
+            && !self.opp_due(pipe, self.tx_lane, self.now)
+            && !self.trial_ready(pipe, self.tx_lane)
             && (datagram_limit.is_none() || self.ready_record_datagram(pipe).is_none())
         {
             return;
@@ -1972,6 +2035,7 @@ impl SessionCore {
             at: (0, 0),
         };
         self.write_streams(pipe, &mut pick, w, datagram_limit);
+        self.write_trial(pipe, w);
     }
 
     /// The next decision of a multipath batch, and the copies that go before
@@ -2014,11 +2078,10 @@ impl SessionCore {
             }
             // Copies for directions that leave a slow pipe for this one go
             // before new data of the same urgency, and use no credit.
-            let leaving = self.next_leaving(pipe).filter(|_| self.tx_lane == 0);
+            let d = d.for_writer();
+            let leaving = self.next_leaving(pipe, self.tx_lane);
             // Lost data needs neither session credit nor retransmit budget.
-            let fresh = !p.full
-                && !self.streams.session_stalled()
-                && self.mp().retained() < self.retransmit_budget();
+            let fresh = !p.full && !self.streams.session_stalled() && self.retained_room(pipe) > 0;
             // Without a direction that goes on the pipe, the ledger tells
             // so without a pass over the queues.
             let found = self
@@ -2077,6 +2140,9 @@ impl SessionCore {
                     continue;
                 }
                 if !self.stream_on_pipe(d, key) {
+                    if lanes && self.tx_lane == 0 && self.needs_lane(d, key) {
+                        self.request_lane(pipe);
+                    }
                     passed = passed || !self.bound_elsewhere(d, key);
                     i += 1;
                     continue;
@@ -2171,7 +2237,7 @@ impl SessionCore {
             return Step::More { rotate: false };
         }
         let end = end.min(start.saturating_add(room));
-        let Ok((n, fin)) = self.write_copy(key, start, end, fin_ok, w, false) else {
+        let Ok((n, fin)) = self.write_copy(key, start, end, fin_ok, w, Copied::Lost) else {
             return Step::Full;
         };
         let tx = self.tx;
@@ -2218,7 +2284,7 @@ impl SessionCore {
         end: u64,
         fin_ok: bool,
         w: &mut Records<'_>,
-        replica: bool,
+        why: Copied,
     ) -> Result<(u64, bool), Full> {
         let Some(s) = self.streams.get(key) else {
             return Ok((0, false));
@@ -2231,6 +2297,12 @@ impl SessionCore {
         // Only bytes still held are ever copied: what was released (an
         // acknowledged range, or data dropped by a reset) is never sent
         // again.
+        let end = send
+            .mp()
+            .acked
+            .within(start, end)
+            .next()
+            .map_or(end, |(gap, _)| gap);
         let held_end = send.mp().buf_floor + send.buf.kept();
         let end = if start < base {
             if send.preamble.is_none() {
@@ -2283,7 +2355,9 @@ impl SessionCore {
         let send = self.stream_mut(key).send.as_mut().expect("present");
         let mut at = start;
         let stop = start + n;
-        send.mp_mut().repeated.insert(start, stop);
+        if why != Copied::Trial {
+            send.mp_mut().repeated.insert(start, stop);
+        }
         if at < base {
             if let Some(p) = &send.preamble {
                 let (from, k) = (usize_sat(at), usize_sat(base.min(stop) - at));
@@ -2321,12 +2395,13 @@ impl SessionCore {
             off: start,
             len: n,
             fin,
-            copy: false,
+            copy: why == Copied::Trial,
+            trial: why == Copied::Trial,
         };
         self.log(w, frame);
         // A scheduled repair owns its queue turn until write_lost_frame
         // returns. Only an independent copy can retire that work here.
-        if replica {
+        if why == Copied::Extra {
             self.cancel_repair(frame);
         }
         self.note_activity(w);
@@ -2438,14 +2513,13 @@ impl SessionCore {
         // a fragment to wait for the stream's next turn.
         let paced_out = self.pace_left == Some(0) || w.gate_out();
         if mp {
-            let budget = self.retransmit_budget();
-            let retained = self.mp().retained();
+            let room = self.retained_room(pipe);
             let fin_only = self.fin_only(key);
             // Preserve one slot each for control, FIN and reinjection.
-            if (retained >= budget || w.history_left.get() <= 3) && !fin_only {
+            if (room == 0 || w.history_left.get() <= 3) && !fin_only {
                 return Step::Budget;
             }
-            cap = cap.min(budget.saturating_sub(retained));
+            cap = cap.min(room);
             // Redundant frames are chunks under every policy: each is
             // copied whole to the other pipe of the pair.
             if !matches!(self.policy_for(key), super::Scheduler::Affinity)
@@ -2723,10 +2797,11 @@ impl SessionCore {
         let Some(s) = self.streams.get(key) else {
             return 0;
         };
-        let grease = (!self.grease_tlv_used).then(|| self.grease_tlv());
-        let g = grease
-            .as_ref()
-            .map(|(ty, v)| GreaseTlv { ty: *ty, value: v });
+        let g = Self::grease_tlv(
+            self.first_grease,
+            configured!(None, self.config.test_hooks.grease_tlv.as_ref()),
+            &[0; 8],
+        );
         WirePreamble {
             open_info: s.extra().open_info.as_deref(),
             priority: s.extra().peer_priority,
@@ -2746,14 +2821,17 @@ impl SessionCore {
         let client = matches!(self.role, Role::Client);
         let mp = self.retains();
         let preamble = self.features.preamble;
-        let grease = (preamble && !self.grease_tlv_used).then(|| self.grease_tlv());
         let Some(s) = self.streams.assign_id(key, client) else {
             return;
         };
         if preamble && let (Some(send), extra) = s.send_and_extra() {
-            let g = grease
-                .as_ref()
-                .map(|(ty, v)| GreaseTlv { ty: *ty, value: v });
+            let first = self.first_grease.take();
+            let random = first.map_or([0; 8], |_| super::random_u64().to_le_bytes());
+            let g = Self::grease_tlv(
+                first,
+                configured!(None, self.config.test_hooks.grease_tlv.as_ref()),
+                &random,
+            );
             let p = WirePreamble {
                 open_info: extra.open_info.as_deref(),
                 priority: extra.peer_priority,
@@ -2785,42 +2863,33 @@ impl SessionCore {
             send.preamble_left = n;
             send.preamble = Some(bytes);
             self.preamble_change(n as u64, 0);
-            if grease.is_some() {
-                self.grease_tlv_used = true;
-            }
+            self.streams.sync_waiting(key);
         }
         // Control state set before the identifier existed (a receive
         // window, STOP_SENDING, PRIORITY_UPDATE) goes out now.
         self.streams.queue_ctrl(key);
-        if (self.shape.is_some() || self.shape_pending.is_some())
+        if self.shaped()
             && let Some(id) = self.streams.get(key).and_then(|s| s.id)
         {
             self.shape_stream(super::shaping::EventKind::StreamOpen, id, true);
         }
     }
 
-    /// The GREASE TLV of the session's first preamble: the test hook's, or
-    /// a random one.
-    #[allow(
-        clippy::cast_possible_truncation,
-        reason = "takes 5-bit-spaced bytes of a random value"
-    )]
-    #[cfg_attr(
-        not(feature = "test-hooks"),
-        expect(
-            clippy::unused_self,
-            reason = "only the test hooks read the session here"
-        )
-    )]
-    fn grease_tlv(&self) -> (u64, Vec<u8>) {
-        #[cfg(feature = "test-hooks")]
-        if let Some(g) = &self.config.test_hooks.grease_tlv {
-            return g.clone();
+    /// The 1024 type indices and nine possible value lengths are sampled
+    /// together. Only encoding needs the actual bytes.
+    fn grease_tlv<'a>(
+        shape: Option<u16>,
+        fixture: Option<&'a (u64, Vec<u8>)>,
+        bytes: &'a [u8; 8],
+    ) -> Option<GreaseTlv<'a>> {
+        let shape = shape?;
+        if let Some((ty, value)) = fixture {
+            return Some(GreaseTlv { ty: *ty, value });
         }
-        let r = super::random_u64();
-        let ty = crate::proto::payload::grease_tlv_type(r % 1024).unwrap_or(0x21);
-        let len = ((r >> 10) % 9) as usize;
-        (ty, (0..len).map(|i| (r >> (16 + 5 * i)) as u8).collect())
+        Some(GreaseTlv {
+            ty: crate::proto::payload::grease_tlv_type(u64::from(shape % 1024))?,
+            value: &bytes[..usize::from(shape / 1024)],
+        })
     }
 
     /// Data left a stream's send buffer: wake writers that have room again.
@@ -2925,6 +2994,8 @@ pub(super) struct Records<'a> {
     /// A frame that cannot be split was longer than the record limit.
     pub(super) oversized: bool,
     history_left: std::cell::Cell<usize>,
+    /// Stream data fills the batch up to this size ([`SessionCore::data_batch`]).
+    data_end: usize,
 }
 
 impl<'a> Records<'a> {
@@ -2959,6 +3030,7 @@ impl<'a> Records<'a> {
             allow_peer_quality: false,
             oversized: false,
             history_left: std::cell::Cell::new(usize::MAX),
+            data_end: usize::MAX,
         }
     }
 
@@ -3339,6 +3411,16 @@ impl<'a> Records<'a> {
         REPORT_ROOM.min(room.saturating_sub(MAX_STREAM_HEADER + preamble) / 4)
     }
 
+    /// What the batch still takes of stream data, framing included. The first
+    /// frame may take its `preamble` whole beyond that.
+    fn data_room(&self, preamble: usize) -> usize {
+        let mut room = self.data_end.saturating_sub(self.out.len());
+        if preamble > 0 && !self.traffic {
+            room = room.max(self.size_width() + MAX_STREAM_HEADER + preamble);
+        }
+        room.min(self.out.room())
+    }
+
     /// Data room for a STREAM frame, keeping an indivisible preamble whole.
     /// Rate debt can come only from that preamble. The ordinary fragment
     /// preference yields when a gate has already opened on a smaller quantum.
@@ -3373,7 +3455,7 @@ impl<'a> Records<'a> {
             let (gate, least, preferred) = limits(self, cap);
             let left = cap
                 .saturating_sub(self.out.record_len())
-                .min(self.out.room())
+                .min(self.data_room(preamble))
                 .min(gate);
             let left = left - self.report_room(preamble, left);
             if left >= MAX_STREAM_HEADER + preferred {
@@ -3385,7 +3467,10 @@ impl<'a> Records<'a> {
                 return None;
             }
         }
-        let physical = self.out.room().saturating_sub(self.size_width()).min(cap);
+        let physical = self
+            .data_room(preamble)
+            .saturating_sub(self.size_width())
+            .min(cap);
         let physical = physical - self.report_room(preamble, physical);
         let (_, least, _) = limits(self, cap);
         if physical < MAX_STREAM_HEADER + least
@@ -3495,18 +3580,15 @@ mod receive_credit_tests {
         assert!(core.max_data_ready());
 
         let mut transmit = TransmitBuf::default();
-        core.write_control(&mut Records::new(&mut transmit, 8192), now);
+        core.write_control(&mut Records::new(&mut transmit, 8192), 0, now);
         assert_eq!(core.streams.recv_flow().limit_sent, initial + half);
         assert!(core.streams.recv_flow().update_pending);
         assert!(!core.max_data_ready());
 
         drop(hold);
         assert!(core.max_data_ready());
-        core.write_control(&mut Records::new(&mut transmit, 8192), now);
+        core.write_control(&mut Records::new(&mut transmit, 8192), 0, now);
         assert_eq!(core.streams.recv_flow().limit_sent, initial + delta);
         assert!(!core.streams.recv_flow().update_pending);
     }
 }
-
-#[cfg(test)]
-mod trial_tests;

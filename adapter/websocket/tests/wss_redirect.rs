@@ -113,7 +113,7 @@ async fn a_bound_join_over_wss() {
         .expect("joined in time")
         .unwrap();
     echo(&cs, &ss).await;
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     listener.close();
     serving.await.unwrap();
 }
@@ -188,19 +188,25 @@ fn redirect_error(e: &std::io::Error) -> &zmux_websocket::RedirectError {
 async fn a_same_host_redirect_is_followed() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let seen = attempts.clone();
+    let options =
+        zmux_websocket::Options::new().with_socket_setup(zmux::TcpSetup::new(move |_, peer| {
+            assert_eq!(peer, addr);
+            seen.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }));
     let cs = async {
-        let pipe = zmux_websocket::dial(
-            format!("ws://{addr}/old"),
-            &zmux_websocket::Options::default(),
-        )
-        .await
-        .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
+        let pipe = zmux_websocket::dial(format!("ws://{addr}/old"), &options)
+            .await
+            .map_err(|e| zmux::ConnectError::Io(Arc::new(e)))?;
         Session::start(pipe, zmux::Role::Client, Config::default()).await
     }
     .await
     .unwrap();
     let ss = listener.accept().await.unwrap();
     assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
     echo(&cs, &ss).await;
     // Following none, the redirect is a refusal.
     let options = zmux_websocket::Options::default().with_max_redirects(0);
@@ -208,7 +214,7 @@ async fn a_same_host_redirect_is_followed() {
         .await
         .unwrap_err();
     assert_eq!(redirect_error(&e).reason, "too many redirects");
-    cs.close(zmux::VarInt::ZERO, b"").await;
+    let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     front.abort();
     serving.abort();
 }
@@ -293,11 +299,11 @@ async fn redirects_stop_at_the_bound() {
 
 /// A candidate's later carriers start at the URL its redirect led to.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_candidate_starts_at_the_redirected_url() {
+async fn a_candidate_starts_at_the_configured_url() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
     let candidate = zmux_websocket::candidate(
-        move || async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
+        move |_| async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
         &format!("ws://{addr}/old"),
         &zmux_websocket::Options::default(),
     );
@@ -321,25 +327,24 @@ async fn a_candidate_starts_at_the_redirected_url() {
         );
         sessions.push((cs.unwrap(), ss.unwrap()));
     }
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
     for (cs, _) in &sessions {
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     }
     front.abort();
     serving.abort();
 }
 
-/// A carrier mode keeps the URL redirects led a usable kind to in its
-/// cache, and a new candidate under the same key starts there.
+/// A new candidate with a reused key visits its own entry.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn a_carrier_mode_caches_the_redirected_url() {
+async fn a_carrier_mode_does_not_cache_the_redirected_url() {
     let (backend, listener, serving) = ws_server().await;
     let (addr, count, front) = front(backend, &[("/old", "/zmux")]).await;
     let cache = zmux::control::CarrierCache::default();
     let mut sessions = Vec::new();
     for index in 0..2 {
         let candidate = zmux_websocket::candidate(
-            move || async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
+            move |_| async move { Ok((TcpStream::connect(addr).await?, zmux::CarrierInfo::new())) },
             &format!("ws://{addr}/old"),
             &zmux_websocket::Options::default(),
         )
@@ -359,10 +364,9 @@ async fn a_carrier_mode_caches_the_redirected_url() {
         }
         sessions.push((client, peer.unwrap()));
     }
-    // The second candidate started at the cached URL: one redirect in all.
-    assert_eq!(count.load(Ordering::SeqCst), 1);
+    assert_eq!(count.load(Ordering::SeqCst), 2);
     for (cs, _) in &sessions {
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
     }
     front.abort();
     serving.abort();

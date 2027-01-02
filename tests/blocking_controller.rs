@@ -30,7 +30,12 @@ fn native_controller_opens_transfers_and_releases() {
         TcpStream::connect(socket.local_addr().unwrap()).unwrap(),
     ));
     let peer_io = socket.accept().unwrap().0;
-    let listener = Listener::new(config.clone(), zmux::ListenerConfig::default(), None).unwrap();
+    let listener = Listener::new(
+        config.clone(),
+        zmux::ListenerConfig::default(),
+        zmux::blocking::ListenerHooks::default(),
+    )
+    .unwrap();
     let acceptor = listener.clone();
     let handler = std::thread::spawn(move || {
         acceptor.handle_pipe(
@@ -99,10 +104,10 @@ fn native_controller_opens_transfers_and_releases() {
     assert!(managed.snapshot().generation > successor.snapshot().generation);
     managed.claim(&first_pipe).unwrap();
     managed.claim(&first_pipe.clone().with_keep(true)).unwrap();
-    let member = session.membership().capacity().members.pop().unwrap();
+    let member = session.snapshot().capacity.members.pop().unwrap();
     assert!(member.kept);
     managed.unclaim(member.id).unwrap();
-    let member = session.membership().capacity().members.pop().unwrap();
+    let member = session.snapshot().capacity.members.pop().unwrap();
     assert!(member.candidate.is_none() && !member.kept);
     managed.claim(&first_pipe).unwrap();
     managed.release().unwrap();
@@ -120,7 +125,7 @@ fn native_controller_opens_transfers_and_releases() {
 }
 
 #[test]
-fn native_open_timeout_keeps_the_key_until_host_return() {
+fn native_open_timeout_frees_the_key_before_the_host_returns() {
     use std::sync::mpsc;
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
     let mut cache_options = zmux::control::CarrierCacheConfig::default();
@@ -153,12 +158,10 @@ fn native_open_timeout_keeps_the_key_until_host_return() {
     started.recv().unwrap();
     clock.advance(Duration::from_secs(3));
     assert!(opening.join().unwrap().is_err());
-    assert!(cache.retry_metrics("uplink", kind, "").in_flight);
+    assert!(!cache.retry_metrics("uplink", kind, "").in_flight);
     release.send(()).unwrap();
     controller.close();
     controller.done_blocking().unwrap();
-    assert_eq!(
-        cache.retry_admission("uplink", kind, ""),
-        Err(zmux::RetryAdmission::Cooling)
-    );
+    // The attempt's own limit is no fault of the candidate.
+    assert_eq!(cache.retry_admission("uplink", kind, ""), Ok(()));
 }

@@ -4,8 +4,8 @@
 //! a callback on the thread that produced it. Pushing never blocks and
 //! never waits for the host.
 //!
-//! The trace records of a session have a backlog of their own, fixed at
-//! 256 events per session: an event that finds it full is
+//! The trace records of a session have a backlog of their own
+//! ([`crate::HooksConfig::tracer_backlog`]): an event that finds it full is
 //! dropped and counted, and the count is read as a
 //! [`TraceRecord::Dropped`] of that session where the dropped events would
 //! have stood (before the next event accepted, or before the end,
@@ -71,13 +71,10 @@ pub enum HostEvent {
     Overflowed(u64),
 }
 
-/// The log lines a session has queued unread, at most; fixed.
-#[cfg(any(feature = "tokio", feature = "blocking", test))]
-pub(crate) const LOG_BACKLOG: usize = 256;
-
-/// The events a session's trace backlog holds, at most; fixed.
-#[cfg(any(feature = "tokio", feature = "blocking", test))]
-pub(crate) const TRACE_BACKLOG: usize = 256;
+/// The default of
+/// [`HooksConfig::tracer_backlog`](crate::HooksConfig::tracer_backlog).
+pub const DEFAULT_TRACER_BACKLOG: std::num::NonZeroUsize =
+    std::num::NonZeroUsize::new(256).unwrap();
 
 /// What the queue holds of one session's trace records.
 #[derive(Default)]
@@ -329,12 +326,12 @@ impl Sender {
     }
 
     /// Queues a log line of `session`; `false` when the session already has
-    /// 256 lines queued unread and this one is dropped (the caller counts it
+    /// `limit` lines queued unread and this one is dropped (the caller counts it
     /// in `log_lines_dropped`).
     #[cfg(any(feature = "tokio", feature = "blocking", test))]
     pub(crate) fn push_log(
         &self,
-        session: SessionId,
+        (session, limit): (SessionId, usize),
         level: LogLevel,
         message: &str,
         wake: &mut dyn FnMut(Waker),
@@ -345,7 +342,7 @@ impl Sender {
                 return true;
             }
             let backlog = q.sessions.entry(session).or_default();
-            if backlog.logs >= LOG_BACKLOG {
+            if backlog.logs >= limit {
                 return false;
             }
             backlog.logs += 1;
@@ -363,14 +360,14 @@ impl Sender {
     }
 
     /// Queues `record` of `session`, and nothing once the subscription is
-    /// closed. An event past the session's backlog is dropped and counted,
+    /// closed. An event past the session's backlog of `limit` is dropped and counted,
     /// the count queued as a `Dropped` before the next event the backlog
     /// accepts or before `Closed`. The readers to wake go to `wake`, for a
     /// caller that holds a lock until it may wake them.
     #[cfg(any(feature = "tokio", feature = "blocking", test))]
     pub(crate) fn push_trace(
         &self,
-        session: SessionId,
+        (session, limit): (SessionId, usize),
         record: &TraceRecord,
         wake: &mut dyn FnMut(Waker),
     ) {
@@ -381,7 +378,7 @@ impl Sender {
             }
             let lost = if matches!(record, TraceRecord::Event(_)) {
                 let backlog = q.sessions.entry(session).or_default();
-                if backlog.queued >= TRACE_BACKLOG {
+                if backlog.queued >= limit {
                     backlog.dropped += 1;
                     return;
                 }
@@ -519,7 +516,7 @@ mod tests {
     }
 
     fn push_trace(tx: &Sender, session: SessionId, record: &TraceRecord) {
-        tx.push_trace(session, record, &mut |_| {});
+        tx.push_trace((session, DEFAULT_TRACER_BACKLOG.get()), record, &mut |_| {});
     }
 
     fn event(i: u64) -> TraceRecord {
@@ -547,7 +544,7 @@ mod tests {
         let (events, tx) = HostEvents::channel(1);
         let s = SessionId::next();
         push_trace(&tx, s, &TraceRecord::Established);
-        for i in 0..TRACE_BACKLOG as u64 + 10 {
+        for i in 0..DEFAULT_TRACER_BACKLOG.get() as u64 + 10 {
             push_trace(&tx, s, &event(i));
         }
         push_trace(
@@ -556,11 +553,17 @@ mod tests {
             &TraceRecord::Closed(crate::SessionError::HandshakeTimeout),
         );
         let got = read(&events);
-        assert_eq!(got.len(), TRACE_BACKLOG + 3);
+        assert_eq!(got.len(), DEFAULT_TRACER_BACKLOG.get() + 3);
         assert_eq!(got[0].1, TraceRecord::Established);
-        assert_eq!(got[TRACE_BACKLOG].1.clone(), event(255));
-        assert_eq!(got[TRACE_BACKLOG + 1].1, TraceRecord::Dropped(10));
-        assert!(matches!(got[TRACE_BACKLOG + 2].1, TraceRecord::Closed(_)));
+        assert_eq!(got[DEFAULT_TRACER_BACKLOG.get()].1.clone(), event(255));
+        assert_eq!(
+            got[DEFAULT_TRACER_BACKLOG.get() + 1].1,
+            TraceRecord::Dropped(10)
+        );
+        assert!(matches!(
+            got[DEFAULT_TRACER_BACKLOG.get() + 2].1,
+            TraceRecord::Closed(_)
+        ));
         assert!(got.iter().all(|(id, _)| *id == s));
         assert!(events.0.lock().sessions.is_empty());
     }
@@ -572,7 +575,7 @@ mod tests {
         let (events, tx) = HostEvents::channel(1);
         let s = SessionId::next();
         push_trace(&tx, s, &TraceRecord::Established);
-        for i in 0..TRACE_BACKLOG as u64 + 3 {
+        for i in 0..DEFAULT_TRACER_BACKLOG.get() as u64 + 3 {
             push_trace(&tx, s, &event(i));
         }
         // Read the start and the first two events: room for two.
@@ -606,7 +609,7 @@ mod tests {
     fn backlogs_are_per_session() {
         let (events, tx) = HostEvents::channel(1);
         let (a, b) = (SessionId::next(), SessionId::next());
-        for i in 0..TRACE_BACKLOG as u64 + 2 {
+        for i in 0..DEFAULT_TRACER_BACKLOG.get() as u64 + 2 {
             push_trace(&tx, a, &event(i));
         }
         push_trace(&tx, b, &event(1));
@@ -636,8 +639,15 @@ mod tests {
     fn a_sessions_log_backlog_refuses_the_line_past_256() {
         let (events, tx) = HostEvents::channel(1);
         let (a, b) = (SessionId::next(), SessionId::next());
-        let line = |s, tx: &Sender| tx.push_log(s, LogLevel::Info, "x", &mut |_| {});
-        for _ in 0..LOG_BACKLOG {
+        let line = |s, tx: &Sender| {
+            tx.push_log(
+                (s, DEFAULT_TRACER_BACKLOG.get()),
+                LogLevel::Info,
+                "x",
+                &mut |_| {},
+            )
+        };
+        for _ in 0..DEFAULT_TRACER_BACKLOG.get() {
             assert!(line(a, &tx));
         }
         assert!(!line(a, &tx));
@@ -697,5 +707,21 @@ mod tests {
         push_trace(&tx, SessionId::next(), &event(1));
         let q = tx.0.lock();
         assert!(q.closed && q.items.is_empty() && q.sessions.is_empty());
+    }
+
+    #[test]
+    fn the_backlog_is_the_sessions() {
+        let (events, tx) = HostEvents::channel(1);
+        let s = SessionId::next();
+        for i in 0..5 {
+            tx.push_trace((s, 2), &event(i), &mut |_| {});
+        }
+        tx.push_trace(
+            (s, 2),
+            &TraceRecord::Closed(crate::SessionError::HandshakeTimeout),
+            &mut |_| {},
+        );
+        let got: Vec<_> = read(&events).into_iter().map(|(_, r)| r).collect();
+        assert_eq!(got[..3], [event(0), event(1), TraceRecord::Dropped(3)]);
     }
 }

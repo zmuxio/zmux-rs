@@ -87,6 +87,10 @@ fn secure(scheme: &str) -> Option<bool> {
     }
 }
 
+fn default_port(secure: bool) -> u16 {
+    if secure { 443 } else { 80 }
+}
+
 /// The host and port of an authority, `None` when it is malformed or has
 /// credentials.
 fn host_port(authority: &str) -> Option<(&str, Option<u16>)> {
@@ -149,7 +153,63 @@ impl Url<'_> {
     }
 
     fn effective_port(&self) -> u16 {
-        self.port.unwrap_or(if self.secure() { 443 } else { 80 })
+        self.port.unwrap_or(default_port(self.secure()))
+    }
+}
+
+/// Where a request goes: what an HTTP or WebSocket carrier's `connect`
+/// function is asked to connect to. It is the configured URL's origin, or
+/// the secure one of the same host that a redirect upgraded the request to.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub struct Origin {
+    /// Whether the connection must carry TLS (`https`, `wss`).
+    pub secure: bool,
+    /// The host and, if it is not the scheme's default, the port.
+    pub authority: String,
+}
+
+impl Origin {
+    /// The origin at `authority` (`host` or `host:port`).
+    pub fn new(secure: bool, authority: impl Into<String>) -> Self {
+        Self {
+            secure,
+            authority: authority.into(),
+        }
+    }
+
+    /// The origin of `url`; `None` when it is not a URL of an HTTP-based
+    /// carrier.
+    #[must_use]
+    pub fn of(url: &str) -> Option<Self> {
+        parse(url).map(|u| Self::new(u.secure(), u.authority))
+    }
+
+    /// The host, without brackets around an IPv6 address.
+    #[must_use]
+    pub fn host(&self) -> &str {
+        host_port(&self.authority).map_or(&self.authority, |(host, _)| host)
+    }
+
+    /// The port, by default the scheme's.
+    #[must_use]
+    pub fn port(&self) -> u16 {
+        host_port(&self.authority)
+            .and_then(|(_, port)| port)
+            .unwrap_or(default_port(self.secure))
+    }
+}
+
+/// The refusal of a redirect with `status` to `location` when connecting to
+/// where it leads failed with `error`: [`io::ErrorKind::Unsupported`] says
+/// that the carrier's `connect` makes no TLS connections.
+#[must_use]
+pub fn connect_error(status: u16, location: &str, error: io::Error) -> io::Error {
+    if error.kind() == io::ErrorKind::Unsupported {
+        let reason = "the carrier's connections carry no TLS";
+        RedirectError::new(status, location.to_owned(), reason).into()
+    } else {
+        error
     }
 }
 
@@ -226,7 +286,7 @@ pub fn check(
     if from_secure && !to_secure {
         return Err(refuse("downgrade to an insecure scheme"));
     }
-    let to_port = port.unwrap_or(if to_secure { 443 } else { 80 });
+    let to_port = port.unwrap_or(default_port(to_secure));
     if from_secure == to_secure && to_port != from.effective_port() {
         return Err(refuse("another port"));
     }
@@ -379,6 +439,16 @@ mod tests {
             "would change the method to GET"
         );
         assert_eq!(post(301, "https://a/x").unwrap(), "https://a/x");
+    }
+
+    #[test]
+    fn an_origin_names_what_to_connect_to() {
+        let o = Origin::of("wss://[::1]/x").unwrap();
+        assert_eq!((o.secure, o.host(), o.port()), (true, "::1", 443));
+        let o = Origin::of("http://a.example:8080/x").unwrap();
+        assert_eq!((o.secure, o.host(), o.port()), (false, "a.example", 8080));
+        assert_eq!(Origin::new(false, "a.example").port(), 80);
+        assert_eq!(Origin::of("ftp://a.example/"), None);
     }
 
     #[test]

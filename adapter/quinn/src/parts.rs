@@ -27,6 +27,89 @@ use zmux::adapter::{
 };
 use zmux::{CarrierInfo, Listener, PipeHint, PipeIo};
 
+pub use crate::window::{ReceiveWindow, WindowCharge};
+
+/// All simultaneous bindings of one Quinn connection share this observer.
+/// The registry keeps only weak references. Pending reports retain the
+/// identity independently of the driver and its connection handle.
+pub struct Physical {
+    key: usize,
+    id: zmux::CarrierConnId,
+    watcher: tokio::task::AbortHandle,
+}
+
+static PHYSICAL: std::sync::LazyLock<
+    Mutex<std::collections::HashMap<usize, std::sync::Weak<Physical>>>,
+> = std::sync::LazyLock::new(Mutex::default);
+
+impl Physical {
+    /// Observes the connection, including loss while data streams are idle.
+    #[must_use]
+    pub fn of(conn: &quinn::Connection) -> Arc<Self> {
+        let conn = conn.clone();
+        Self::observe(conn.stable_id(), async move { conn.closed().await })
+    }
+
+    fn observe(
+        key: usize,
+        closed: impl Future<Output = quinn::ConnectionError> + Send + 'static,
+    ) -> Arc<Self> {
+        let mut bindings = PHYSICAL.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(binding) = bindings.get(&key).and_then(std::sync::Weak::upgrade) {
+            return binding;
+        }
+        let id = zmux::CarrierConnId::multiplexed();
+        let control = id.clone();
+        let watcher = tokio::spawn(async move {
+            control.connection_failed(io::Error::from(closed.await));
+        })
+        .abort_handle();
+        let binding = Arc::new(Self { key, id, watcher });
+        bindings.insert(key, Arc::downgrade(&binding));
+        binding
+    }
+
+    /// The physical identity, independent of a WebTransport session's lane scope.
+    #[must_use]
+    pub fn id(&self) -> zmux::CarrierConnId {
+        self.id.clone()
+    }
+}
+
+impl Drop for Physical {
+    fn drop(&mut self) {
+        self.watcher.abort();
+        let mut bindings = PHYSICAL.lock().unwrap_or_else(PoisonError::into_inner);
+        if bindings
+            .get(&self.key)
+            .is_some_and(|binding| std::ptr::eq(binding.as_ptr(), self))
+        {
+            bindings.remove(&self.key);
+        }
+    }
+}
+
+/// Quinn reports connection loss on a stream before the close waiter
+/// necessarily runs. Error kinds alone also match single-stream failures.
+fn connection_error(error: io::Error) -> io::Error {
+    let Some(cause) = error.get_ref() else {
+        return error;
+    };
+    if cause.is::<quinn::ConnectionError>()
+        || matches!(
+            cause.downcast_ref(),
+            Some(quinn::ReadError::ConnectionLost(_))
+        )
+        || matches!(
+            cause.downcast_ref(),
+            Some(quinn::WriteError::ConnectionLost(_))
+        )
+    {
+        return zmux::CarrierError::connection(error).into();
+    }
+    error
+}
+
 /// The connection state a carrier's streams keep alive.
 pub type Keep = Arc<dyn Any + Send + Sync>;
 
@@ -147,7 +230,7 @@ impl<S: SendPart> ChunkWrite for QuicSend<S> {
             .extend(chunks.iter().cloned().map(zmux::Chunk::into_bytes));
         let result = std::task::ready!(this.stream.poll_send_bytes(cx, &mut this.staged));
         this.staged.clear();
-        let taken = result?;
+        let taken = result.map_err(connection_error)?;
         let mut remaining = taken;
         for chunk in chunks {
             let n = remaining.min(chunk.len());
@@ -161,11 +244,11 @@ impl<S: SendPart> ChunkWrite for QuicSend<S> {
     }
 
     fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        self.stream.poll_flush(cx)
+        self.stream.poll_flush(cx).map_err(connection_error)
     }
 
     fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
-        let r = self.stream.poll_finish(cx);
+        let r = self.stream.poll_finish(cx).map_err(connection_error);
         // Only a finish that succeeded is the graceful end; a failed one
         // leaves the stream to be reset when dropped.
         if matches!(r, Poll::Ready(Ok(()))) {
@@ -181,7 +264,7 @@ impl<S: SendPart> AsyncWrite for QuicSend<S> {
         cx: &mut Context<'_>,
         bytes: &[u8],
     ) -> Poll<io::Result<usize>> {
-        self.stream.poll_write(cx, bytes)
+        self.stream.poll_write(cx, bytes).map_err(connection_error)
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
@@ -210,13 +293,18 @@ impl<S: SendPart> Drop for QuicSend<S> {
 /// `ZMUX_CARRIER_FAILED` when dropped (a no-op after its end).
 pub struct QuicRecv<R: RecvPart> {
     stream: R,
+    window: Option<Arc<ReceiveWindow>>,
     keep: Option<Keep>,
 }
 
 impl<R: RecvPart> QuicRecv<R> {
     /// `stream`, wrapped as soon as it is opened or accepted.
     pub fn new(stream: R) -> Self {
-        Self { stream, keep: None }
+        Self {
+            stream,
+            window: None,
+            keep: None,
+        }
     }
 
     /// The stream.
@@ -248,7 +336,15 @@ impl<R: RecvPart> AsyncRead for QuicRecv<R> {
         cx: &mut Context<'_>,
         buf: &mut ReadBuf<'_>,
     ) -> Poll<io::Result<()>> {
-        self.stream.poll_read(cx, buf)
+        let before = buf.filled().len();
+        let polled = self.stream.poll_read(cx, buf).map_err(connection_error);
+        if let Some(window) = &self.window {
+            let read = buf.filled().len() - before;
+            if read != 0 {
+                window.consumed(read);
+            }
+        }
+        polled
     }
 }
 
@@ -256,15 +352,20 @@ impl<R: RecvPart> AsyncRead for QuicRecv<R> {
 /// (the connection's state) while they live, and once the session is done
 /// with a pipe whose sending half ended gracefully, its drain keeps it
 /// until the peer acknowledged the stream, within [`DRAIN_LIMIT`]
-/// ([`PipeIo::with_drain`]).
+/// ([`PipeIo::with_drain`]). What it reads counts for the connection's
+/// `window`, which its session is charged for.
 pub fn pipe<S: SendPart, R: RecvPart>(
     mut send: QuicSend<S>,
     mut recv: QuicRecv<R>,
+    window: &Arc<ReceiveWindow>,
     keep: Keep,
 ) -> PipeIo {
+    recv.window = Some(window.clone());
     recv.keep = Some(keep.clone());
     let drain = send.drain(keep);
-    PipeIo::from_chunk_halves(recv, send).with_drain(drain, DRAIN_LIMIT)
+    window
+        .charge(PipeIo::from_chunk_halves(recv, send))
+        .with_drain(drain, DRAIN_LIMIT)
 }
 
 /// A lane on the unidirectional stream `send`, which keeps `keep` while it
@@ -274,6 +375,92 @@ pub fn lane<S: SendPart>(send: S, keep: Keep) -> Lane {
     let mut send = QuicSend::new(send);
     let drain = send.drain(keep);
     Lane::from_chunks(send).with_drain(drain, DRAIN_LIMIT)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Admission {
+    Fresh,
+    Writing,
+    Ready,
+    Failed,
+}
+
+/// Orders the first credential write before subsequent opens.
+pub struct FirstPrefix(watch::Sender<Admission>);
+
+impl Default for FirstPrefix {
+    fn default() -> Self {
+        Self(watch::channel(Admission::Fresh).0)
+    }
+}
+
+impl FirstPrefix {
+    /// Waits without occupying a transport stream.
+    ///
+    /// # Errors
+    /// Returns `NotConnected` after a failed initial credential write.
+    pub async fn begin(&self) -> io::Result<Submission<'_>> {
+        let mut state = self.0.subscribe();
+        loop {
+            let current = *state.borrow_and_update();
+            match current {
+                Admission::Failed => return Err(io::ErrorKind::NotConnected.into()),
+                Admission::Ready => return Ok(Submission(None)),
+                Admission::Writing => {
+                    let _ = state.changed().await;
+                }
+                Admission::Fresh => {
+                    if self.0.send_if_modified(|value| {
+                        if *value != Admission::Fresh {
+                            return false;
+                        }
+                        *value = Admission::Writing;
+                        true
+                    }) {
+                        return Ok(Submission(Some(self)));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Completes only on failure of the initial credential write.
+    pub async fn failed(&self) {
+        let _ = self
+            .0
+            .subscribe()
+            .wait_for(|value| *value == Admission::Failed)
+            .await;
+    }
+}
+
+/// Dropping a cancelled open allows another caller to lead.
+#[must_use]
+pub struct Submission<'a>(Option<&'a FirstPrefix>);
+
+impl Submission<'_> {
+    /// Publishes the write result to all waiters.
+    ///
+    /// # Errors
+    /// Propagates the credential write error.
+    pub fn finish(mut self, result: io::Result<()>) -> io::Result<()> {
+        if let Some(first) = self.0.take() {
+            first.0.send_replace(if result.is_ok() {
+                Admission::Ready
+            } else {
+                Admission::Failed
+            });
+        }
+        result
+    }
+}
+
+impl Drop for Submission<'_> {
+    fn drop(&mut self) {
+        if let Some(first) = self.0.take() {
+            first.0.send_replace(Admission::Fresh);
+        }
+    }
 }
 
 /// The pipes the peer opened that nobody took yet, on a carrier without a
@@ -305,7 +492,12 @@ impl<T> AcceptQueue<T> {
 
     /// Queues `pipe`, the peer's.
     pub fn push(&self, pipe: T) {
-        self.lock().0.push_back(pipe);
+        let mut st = self.lock();
+        if st.1 {
+            return;
+        }
+        st.0.push_back(pipe);
+        drop(st);
         self.notify.notify_waiters();
     }
 
@@ -368,6 +560,8 @@ pub trait CarrierState<S: SendPart, R: RecvPart>: Send + Sync + 'static {
     fn lane_reader(&self, recv: QuicRecv<R>) -> PipeIo {
         PipeIo::reader(recv).with_carrier_transport(self.kind(), self.conn_id())
     }
+    /// The connection's receive window.
+    fn window(&self) -> &Arc<ReceiveWindow>;
     /// The connection's identity.
     fn conn_id(&self) -> zmux::CarrierConnId;
     /// The carrier's close responsibility.
@@ -687,8 +881,9 @@ pub(crate) async fn accept_lanes<C, I>(
             joined = setups.join_next(), if !setups.is_empty() => { drop(joined); }
             stream = conn.accept_uni() => {
                 let Some(recv) = stream else { break };
-                let recv = QuicRecv::new(recv);
+                let mut recv = QuicRecv::new(recv);
                 let Some(state) = state.upgrade() else { break };
+                recv.window = Some(state.window().clone());
                 let io = state.lane_reader(recv);
                 if let Some(listener) = listener {
                     setups.spawn(listener.handle_pipe(io, hint()));
@@ -749,10 +944,32 @@ impl ConnectionClose {
     }
 }
 
+/// QUIC application payload ceiling of a connection whose UDP payloads are
+/// at most `max_udp_payload` bytes ([`LaneWindows::max_udp_payload`](crate::LaneWindows::max_udp_payload)),
+/// before any HTTP/3 routing prefix.
+#[must_use]
+pub fn quic_datagram_limit(conn: &quinn::Connection, max_udp_payload: u16) -> usize {
+    // Host endpoints may expose only Quinn's combined path reading.
+    conn.handshake_data()
+        .and_then(|data| {
+            data.downcast_ref::<crate::ServerHandshake>()
+                .map(|server| server.datagrams)
+                .or_else(|| {
+                    data.downcast_ref::<crate::ClientHandshake>()
+                        .map(|client| client.datagrams)
+                })
+        })
+        .unwrap_or_default()
+        .payload(max_udp_payload)
+}
+
 /// A connection's datagrams as the adapter's layer has them.
 pub trait DatagramConn: Send + Sync + 'static {
-    /// The largest datagram the connection sends now, 0 when it sends none.
-    fn max_datagram_size(&self) -> usize;
+    /// The transport ceiling, independent of MTU observations.
+    fn datagram_limit(&self) -> Option<usize>;
+
+    /// Current room, including zero. `None` means datagrams are disabled.
+    fn max_datagram_size(&self) -> Option<usize>;
 
     /// Sends `datagram`, waiting for room.
     fn send_datagram(&self, datagram: Bytes) -> impl Future<Output = io::Result<()>> + Send + '_;
@@ -772,7 +989,7 @@ pub struct Datagrams<C: DatagramConn> {
     conn: C,
     demux: ChannelDemux,
     receiving: OnceLock<tokio::task::AbortHandle>,
-    capacity: OnceLock<usize>,
+    limit: Option<usize>,
 }
 
 impl<C: DatagramConn> std::fmt::Debug for Datagrams<C> {
@@ -796,10 +1013,10 @@ impl<C: DatagramConn> Datagrams<C> {
     /// takes every datagram of the connection.
     pub fn with(conn: C) -> Arc<Self> {
         Arc::new(Self {
+            limit: conn.datagram_limit(),
             conn,
             demux: ChannelDemux::new(),
             receiving: OnceLock::new(),
-            capacity: OnceLock::new(),
         })
     }
 
@@ -864,16 +1081,13 @@ impl<C: DatagramConn> DatagramChannel for QuicChannel<C> {
         DatagramChannelPrefix::Pipe(self.id())
     }
 
-    fn datagram_capacity(&self) -> (usize, usize) {
-        let room = self.datagrams.conn.max_datagram_size();
-        // The carrier exposes the minimum of its MTU and the peer's limit.
-        // Declare the first usable size as this connection's service capacity.
-        let capacity = if room > 0 {
-            *self.datagrams.capacity.get_or_init(|| room)
-        } else {
-            self.datagrams.capacity.get().copied().unwrap_or(0)
+    fn datagram_capacity(&self) -> (Option<usize>, usize) {
+        let Some(room) = self.datagrams.conn.max_datagram_size() else {
+            return (Some(0), 0);
         };
-        (capacity, room.min(capacity))
+        // A host can configure a larger discovery range. Only the
+        // current path can show that larger packets fit.
+        (self.datagrams.limit.map(|limit| limit.max(room)), room)
     }
 
     fn send(&self, datagram: Bytes) -> Pin<Box<dyn Future<Output = io::Result<()>> + Send + '_>> {
@@ -885,4 +1099,69 @@ impl<C: DatagramConn> DatagramChannel for QuicChannel<C> {
         self.datagrams.receive();
         r
     }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn cancelled_unopened_stream_leaves_the_first_prefix_uncommitted() {
+    let gate = FirstPrefix::default();
+    drop(gate.begin().await.unwrap());
+    let first = gate.begin().await.unwrap();
+    let mut next = Box::pin(gate.begin());
+    let mut cx = Context::from_waker(std::task::Waker::noop());
+    assert!(next.as_mut().poll(&mut cx).is_pending());
+    first.finish(Ok(())).unwrap();
+    next.await.unwrap().finish(Ok(())).unwrap();
+}
+
+#[test]
+fn quinn_terminal_causes_exclude_stream_resets_and_stops() {
+    use quinn::{ConnectionError, ReadError, WriteError};
+    let code = quinn::VarInt::from_u32(1);
+    for (error, terminal) in [
+        (
+            io::Error::from(ReadError::ConnectionLost(ConnectionError::Reset)),
+            true,
+        ),
+        (
+            io::Error::from(WriteError::ConnectionLost(ConnectionError::TimedOut)),
+            true,
+        ),
+        (io::Error::from(ReadError::Reset(code)), false),
+        (io::Error::from(WriteError::Stopped(code)), false),
+        (io::Error::from(io::ErrorKind::ConnectionReset), false),
+    ] {
+        let id = zmux::CarrierConnId::multiplexed();
+        assert_eq!(
+            id.failure_report(Some(&connection_error(error).into()))
+                .is_some(),
+            terminal
+        );
+    }
+}
+
+#[tokio::test]
+async fn control_and_stream_reports_share_identity_until_reconnect() {
+    let (tx, rx) = oneshot::channel();
+    let key = std::ptr::from_ref(&tx) as usize;
+    let (published, ready) = oneshot::channel();
+    let first = Physical::observe(key, async move {
+        let cause = rx.await.unwrap();
+        // The current-thread watcher publishes before yielding back.
+        let _ = published.send(());
+        cause
+    });
+    let second = Physical::observe(key, std::future::pending());
+    let stream =
+        connection_error(quinn::WriteError::ConnectionLost(quinn::ConnectionError::Reset).into());
+    let early = first.id().failure_report(Some(&stream.into())).unwrap();
+    tx.send(quinn::ConnectionError::Reset).unwrap();
+    ready.await.unwrap();
+    let control = second.id().failure_report(None).unwrap();
+    assert_eq!(early.connection, control.connection);
+    assert_eq!(early.round, control.round);
+    drop((first, second));
+    let replacement = Physical::observe(key, std::future::pending());
+    assert_ne!(early.connection, replacement.id());
+    assert!(replacement.id().failure_report(None).is_none());
 }

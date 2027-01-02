@@ -694,7 +694,7 @@ struct DoneState {
 }
 
 impl PipeDone {
-    #[cfg(all(any(test, feature = "test-hooks"), feature = "tokio", not(loom)))]
+    #[cfg(all(feature = "tokio", not(loom)))]
     pub(crate) fn is_done(&self) -> bool {
         lock(&self.state).done
     }

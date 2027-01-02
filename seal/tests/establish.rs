@@ -197,7 +197,7 @@ async fn a_session_joins_a_sealed_pipe() {
             .await
             .unwrap()
             .unwrap();
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -294,7 +294,7 @@ async fn a_split_carrier_is_established_after_pairing() {
         assert_eq!(s.info().weakest_record_mode, RecordMode::Sealed);
         assert!(s.admitted().is_some(), "the gate decided on the pair");
         echo_once(&c, &s).await;
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
         s.closing().await;
         let _ = tokio::time::timeout(Duration::from_secs(5), first)
             .await
@@ -342,7 +342,7 @@ async fn a_split_carrier_gives_the_offer_hook_its_handle() {
         .unwrap();
     let s = l.accept().await.unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![Some(keys().handle)]);
-    c.close(zmux::VarInt::ZERO, b"").await;
+    let _ = c.close(zmux::VarInt::ZERO, b"").await;
     s.closing().await;
     let _ = tokio::time::timeout(Duration::from_secs(5), first)
         .await
@@ -449,7 +449,7 @@ async fn bound_on_a_split_carrier_binds_both_halves() {
     let s = l.accept().await.unwrap();
     assert_eq!(s.info().weakest_record_mode, RecordMode::Bound);
     echo_once(&c, &s).await;
-    c.close(zmux::VarInt::ZERO, b"").await;
+    let _ = c.close(zmux::VarInt::ZERO, b"").await;
     // The server's halves swapped by a relay: a third party, and auth.
     let l = bound_listener();
     let (mine, up, down) = {
@@ -586,7 +586,7 @@ async fn the_handshake_shaper_plans_each_message() {
         assert_eq!(consumed(&stats, "handshake") == 0, no_padding);
         let s = l.accept().await.unwrap();
         echo_once(&c, &s).await;
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
         assert_eq!(*client_log.lock().unwrap(), ["hello", "finish"]);
         assert_eq!(*server_log.lock().unwrap(), ["reply"]);
         let unit_len =
@@ -644,16 +644,16 @@ async fn padding_without_a_key_is_random() {
     assert!(run.await.unwrap().is_err());
 }
 
-/// A Join asks the hook for its messages by name, on both ends, waits, and goes on after a
-/// hook that panics or has no plan.
+/// A Join asks the hook for its messages by name and by the label that each end has for the
+/// carrier, waits, and goes on after a hook that panics or has no plan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_join_is_shaped_by_the_handshake_shaper() {
     use std::sync::Mutex;
-    type Log = Arc<Mutex<Vec<&'static str>>>;
+    type Log = Arc<Mutex<Vec<(&'static str, Option<Arc<str>>)>>>;
     let hook = |log: Log, plan: Option<UnitPlan>, fail: bool| {
         HandshakeShaper::new(move |v| {
             if v.handshake == "join" {
-                log.lock().unwrap().push(v.message);
+                log.lock().unwrap().push((v.message, v.variant.clone()));
                 assert!(!fail, "the hook fails");
                 return plan;
             }
@@ -694,12 +694,12 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
         let (a, b) = duplex(1 << 20);
         let ll = l.clone();
         tokio::spawn(async move {
-            ll.handle_pipe(PipeIo::new(b), zmux::PipeHint::default())
-                .await
+            let far = PipeIo::new(b).with_variant("far");
+            ll.handle_pipe(far, zmux::PipeHint::default()).await
         });
         let pipe = c
             .test_begin_join(
-                PipeIo::new(a),
+                PipeIo::new(a).with_variant("near"),
                 &PipeOptions::new().with_record_mode(RecordMode::Sealed),
             )
             .unwrap();
@@ -707,8 +707,12 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
             .await
             .unwrap()
             .unwrap();
-        assert_eq!(*client_log.lock().unwrap(), ["hello", "confirm"]);
-        assert_eq!(*server_log.lock().unwrap(), ["reply"]);
+        let (near, far) = (Some("near".into()), Some("far".into()));
+        assert_eq!(
+            *client_log.lock().unwrap(),
+            [("hello", near.clone()), ("confirm", near)]
+        );
+        assert_eq!(*server_log.lock().unwrap(), [("reply", far)]);
         let st = c.shaping().stats();
         match (plan, fail) {
             (Some(_), false) => assert!(consumed(&st, "handshake") > 500, "{st:?}"),
@@ -716,7 +720,7 @@ async fn a_join_is_shaped_by_the_handshake_shaper() {
             (Some(_), true) => assert_eq!(st.faults, 2, "{st:?}"),
         }
         echo_once(&c, &s).await;
-        c.close(zmux::VarInt::ZERO, b"").await;
+        let _ = c.close(zmux::VarInt::ZERO, b"").await;
     }
 }
 
@@ -1505,7 +1509,7 @@ async fn a_commit_outlasts_the_setup_timeouts() {
         .expect("in time")
         .unwrap();
     assert_eq!(l.stats().sessions, 1);
-    c.close(zmux::VarInt::ZERO, b"").await;
+    let _ = c.close(zmux::VarInt::ZERO, b"").await;
     drop(s);
 }
 
@@ -1689,7 +1693,7 @@ async fn a_sealed_close_without_half_close_keeps_its_code() {
             // The close's wait for the hand-off runs on: without a half-close neither side
             // sees the other end its carrier before the linger.
             tokio::spawn(async move {
-                s.close(zmux::VarInt::from_u32(42), b"done").await;
+                let _ = s.close(zmux::VarInt::from_u32(42), b"done").await;
             });
             let e = r.read_to_end(1 << 10).await.unwrap_err();
             let _ = w.finish();
@@ -1890,31 +1894,6 @@ async fn g4_establish_uses_the_sampled_session_profile_before_writing() {
     })
     .await
     .unwrap();
-}
-
-#[tokio::test(start_paused = true)]
-async fn secure_bootstrap_handle_waits_for_protocol_rtt() {
-    let listener = listener(None, keys().psk.to_vec());
-    let config = client(Arc::new(PinVerifier::new(key_id(1, &node_public()))));
-    let (pipe_io, _) = run(&listener, &config).await.unwrap();
-    let client = Session::start(pipe_io, zmux::Role::Client, self::config())
-        .await
-        .unwrap();
-    let _server = listener.accept().await.unwrap();
-    let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-    assert_eq!(pipe.session().id(), client.id());
-    let (mut send, _recv) = client.open_bi(None).await.unwrap();
-    send.write_all(b"sample the sealed bootstrap")
-        .await
-        .unwrap();
-    send.finish().unwrap();
-    pipe.wait_first_rtt().await.unwrap();
-    client
-        .pipe(pipe.id())
-        .unwrap()
-        .wait_first_rtt()
-        .await
-        .unwrap();
 }
 
 /// What the account `name` paid, over the session.

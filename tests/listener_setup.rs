@@ -174,7 +174,7 @@ async fn a_session_is_selected_once_and_a_join_never() {
         joined.wait_attached().await.unwrap();
         handled.await.unwrap().unwrap();
         assert_eq!(calls.counts(), (2, 1, 1));
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         drop(server);
         listener.close();
         assert_eq!(calls.abandoned(), []);
@@ -193,7 +193,8 @@ fn a_blocking_session_is_selected_once_and_a_join_never() {
         assert!(request.offered.is_some());
         Ok(None)
     });
-    let listener = b::Listener::new(config, limits, None).expect("valid listener configuration");
+    let listener = b::Listener::new(config, limits, b::ListenerHooks::default())
+        .expect("valid listener configuration");
     assert_eq!(calls.counts(), (0, 0, 0));
     let tcp = TcpListener::bind("127.0.0.1:0").unwrap();
     let carrier = || {
@@ -396,7 +397,12 @@ async fn an_application_refusal_needs_no_offer() {
         assert_eq!(budget.used(), 0, "{case}");
 
         let (config_, limits, calls, budget) = limited();
-        let listener = zmux::blocking::Listener::new(config_, limits, None).unwrap();
+        let listener = zmux::blocking::Listener::new(
+            config_,
+            limits,
+            zmux::blocking::ListenerHooks::default(),
+        )
+        .unwrap();
         let result = std::thread::spawn(move || {
             let result = refused_on_threads(&listener);
             listener.close();
@@ -448,7 +454,9 @@ async fn an_application_refusal_follows_a_delayed_offer() {
     assert_eq!(calls.counts().0, 1);
 
     let (config_, limits, calls) = delayed();
-    let listener = zmux::blocking::Listener::new(config_, limits, None).unwrap();
+    let listener =
+        zmux::blocking::Listener::new(config_, limits, zmux::blocking::ListenerHooks::default())
+            .unwrap();
     let (got, _) = std::thread::spawn(move || refused_on_threads(&listener))
         .join()
         .unwrap();
@@ -496,7 +504,8 @@ fn an_unselected_session_on_threads_is_told_why_and_abandoned_once() {
     use zmux::blocking;
     for (case, answer, close, why) in unselected() {
         let (config_, limits, calls) = counting(ClockDomain::default(), answer);
-        let listener = blocking::Listener::new(config_, limits, None).expect("valid configuration");
+        let listener = blocking::Listener::new(config_, limits, blocking::ListenerHooks::default())
+            .expect("valid configuration");
         let result = refused_on_threads(&listener);
         assert_eq!(result, (Some(close), Err(why.clone())), "{case}");
         assert_eq!(calls.abandoned(), [why], "{case}");
@@ -579,7 +588,7 @@ async fn the_value_of_an_offer_is_returned_for_its_session() {
             .await
             .unwrap();
         handled.await.unwrap().unwrap();
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("in time");
@@ -601,7 +610,7 @@ async fn a_selected_session_may_raise_the_offered_stream_limit() {
         handled.await.unwrap().unwrap();
         let server = listener.accept().await.unwrap();
         assert_eq!(calls.abandoned(), []);
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
         drop(server);
     })
     .await

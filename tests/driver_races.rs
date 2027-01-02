@@ -571,7 +571,7 @@ async fn multipath_pipe_loss_under_concurrency() {
         }
     })
     .await;
-    client.close(VarInt::ZERO, b"").await;
+    let _ = client.close(VarInt::ZERO, b"").await;
     watchdog(10, "server sees the close", server.closing()).await;
 }
 
@@ -616,7 +616,7 @@ async fn send_capacity_waits_end_on_credit_stop_close_and_cancellation() {
         send2.write_all(&vec![3; window as usize]).await.unwrap();
         let mut closed = pin!(send2.wait_send_capacity(1));
         assert!(is_pending(closed.as_mut()).await);
-        server.close(VarInt::ZERO, b"").await;
+        let _ = server.close(VarInt::ZERO, b"").await;
         assert!(closed.await.is_err());
     })
     .await;
@@ -661,7 +661,7 @@ async fn application_bytes_read_concurrently_are_monotonic_and_exact() {
         let s = server.meter().get();
         assert_eq!((s.bytes_written, s.bytes_read), (len as u64, len as u64));
         assert_eq!(client.meter().bytes_written(), len as u64);
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
     })
     .await;
 }

@@ -3,6 +3,7 @@
 //! the core under it. The core's `Q_p` is the bytes of the write calls in
 //! progress plus this count.
 
+use std::task::Poll;
 use std::time::Instant;
 
 use crate::proto::session::{LaneId, SessionCore as Core};
@@ -20,8 +21,8 @@ pub(crate) struct UnsentQuery {
     query: Unsent,
     /// When the next query is due.
     next: Instant,
-    /// The last count, for [`UnsentQuery::feed`].
-    count: Option<u64>,
+    /// A completed query, including withdrawal.
+    pending: Poll<Option<u64>>,
 }
 
 impl UnsentQuery {
@@ -30,7 +31,7 @@ impl UnsentQuery {
         Self {
             query,
             next: now,
-            count: None,
+            pending: Poll::Pending,
         }
     }
 
@@ -41,13 +42,13 @@ impl UnsentQuery {
             return false;
         }
         self.next = now + PROBE_INTERVAL;
-        self.count = (self.query)();
+        self.pending = Poll::Ready((self.query)());
         true
     }
 
     /// Step 2, under the core lock: a count goes to the core.
     pub(crate) fn feed(&mut self, core: &mut Core, at: LaneId, now: Instant) {
-        if let Some(n) = self.count.take() {
+        if let Poll::Ready(n) = std::mem::replace(&mut self.pending, Poll::Pending) {
             core.set_pipe_unsent(at, n, now);
         }
     }
@@ -65,4 +66,46 @@ impl std::fmt::Debug for UnsentQuery {
             .field("next", &self.next)
             .finish_non_exhaustive()
     }
+}
+
+#[test]
+fn skipped_probe_keeps_count_but_failed_probe_withdraws_it() {
+    use crate::proto::session::{Config, PipeId, Role};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let now = Instant::now();
+    let mut core = Core::new(Config::default(), Role::Client, None, now).unwrap();
+    let id = PipeId(0);
+    core.attach_pipe(id, crate::proto::record::Framing::ByteStream, now);
+    let first = AtomicBool::new(true);
+    let mut q = UnsentQuery::new(
+        Box::new(move || first.swap(false, Ordering::Relaxed).then_some(42)),
+        now,
+    );
+    assert!(q.query(now));
+    q.feed(&mut core, id.into(), now);
+    assert!(!q.query(now));
+    q.feed(&mut core, id.into(), now);
+    assert_eq!(
+        core.pipe_stats(id)
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .bytes_queued
+            .get(),
+        Some(42)
+    );
+    let next = now + PROBE_INTERVAL;
+    assert!(q.query(next));
+    q.feed(&mut core, id.into(), next);
+    assert_eq!(
+        core.pipe_stats(id)
+            .unwrap()
+            .send
+            .as_ref()
+            .unwrap()
+            .bytes_queued
+            .get(),
+        None
+    );
 }

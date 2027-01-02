@@ -9,7 +9,7 @@
 //!   drop it. A panic counts as a refusal;
 //! - the `tracer` runs on the same hook context, started with the session,
 //!   fed through the [`TraceQueue`], the one queue of the host events: the
-//!   session's backlog holds 256 events, past it the new event is dropped
+//!   session's backlog holds `tracer_backlog` events, past it the new event is dropped
 //!   and counted, the session's start, the counts and its end never are.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use super::wake::WakeList;
 #[cfg(test)]
-use crate::proto::host_events::TRACE_BACKLOG;
+use crate::proto::host_events::DEFAULT_TRACER_BACKLOG as TRACE_BACKLOG;
 use crate::proto::host_events::{HostEvent, HostEvents, Sender};
 use crate::proto::session::{
     Config, LogLevel, Logger, SessionCore as Core, SessionId, TraceRecord, Tracer, WindowIncrease,
@@ -25,7 +25,7 @@ use crate::proto::session::{
 
 /// Where a session's trace records go: the queues of the observers of the
 /// session. One queue implementation serves all of them
-/// ([`HostEvents`]): the session's backlog holds 256 events, past it the
+/// ([`HostEvents`]): the session's backlog holds `tracer_backlog` events, past it the
 /// newly arriving event is dropped and counted, where it would have stood
 /// (the session's `Established`, the counts and its `Closed` take no room
 /// and are never dropped). An observer is either a subscription
@@ -35,6 +35,8 @@ use crate::proto::session::{
 /// each, with its own count of what it dropped.
 pub(crate) struct TraceQueue {
     pub(crate) session: SessionId,
+    /// [`crate::HooksConfig::tracer_backlog`].
+    backlog: usize,
     /// The tracer callback and the queue it consumes.
     callback: Option<(Arc<dyn Tracer>, Sender, HostEvents)>,
     /// The subscriptions of the configuration.
@@ -51,6 +53,7 @@ impl TraceQueue {
         }
         Some(Self {
             session,
+            backlog: config.hooks.tracer_backlog.get(),
             callback: config.hooks.tracer.clone().map(|t| {
                 let (reader, tx) = HostEvents::channel(1);
                 (t, tx, reader)
@@ -74,11 +77,11 @@ impl TraceQueue {
         }
         self.closed = matches!(item, TraceRecord::Closed(_));
         for tx in &self.subscriptions {
-            tx.push_trace(self.session, item, &mut |w| wakes.push(w));
+            tx.push_trace((self.session, self.backlog), item, &mut |w| wakes.push(w));
         }
         match &self.callback {
             Some((_, tx, _)) => {
-                tx.push_trace(self.session, item, &mut |w| wakes.push(w));
+                tx.push_trace((self.session, self.backlog), item, &mut |w| wakes.push(w));
                 true
             }
             None => false,
@@ -317,7 +320,7 @@ mod tests {
         let mut q = TraceQueue::new(&config, SessionId::next()).expect("observed");
         let mut wakes = WakeList::default();
         assert!(q.push(&TraceRecord::Established, &mut wakes));
-        for _ in 0..TRACE_BACKLOG + 10 {
+        for _ in 0..TRACE_BACKLOG.get() + 10 {
             q.push(
                 &TraceRecord::Event(SessionEvent::SessionResumed),
                 &mut wakes,
@@ -333,8 +336,8 @@ mod tests {
         assert_eq!(got.first(), Some(&TraceRecord::Established));
         assert!(matches!(got.last(), Some(TraceRecord::Closed(_))));
         // The start, 256 events, the 10 dropped counted before the end, the end.
-        assert_eq!(got.len(), TRACE_BACKLOG + 3);
-        assert_eq!(got[TRACE_BACKLOG + 1], TraceRecord::Dropped(10));
+        assert_eq!(got.len(), TRACE_BACKLOG.get() + 3);
+        assert_eq!(got[TRACE_BACKLOG.get() + 1], TraceRecord::Dropped(10));
         assert!(q.finished());
         // The subscription, with its own queue and count, saw the start and
         // the end too.

@@ -11,7 +11,7 @@ use crate::ClockDomain;
 #[cfg(feature = "tokio")]
 use crate::proto::setup::{Bound, SetupClock};
 
-pub(super) async fn sleep<D: Driver>(clock: &ClockDomain, deadline: Option<Instant>) {
+pub(crate) async fn sleep<D: Driver>(clock: &ClockDomain, deadline: Option<Instant>) {
     match deadline {
         Some(at) => match clock.wait_until(at) {
             Some(wait) => wait.await,

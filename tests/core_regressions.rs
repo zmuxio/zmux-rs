@@ -259,7 +259,7 @@ fn no_stream_opens_after_a_goaway() {
     p.a.receive(P0, &held, p.now);
     p.pump();
     assert!(matches!(p.a.open(Dir::Uni), Err(OpenError::GoingAway)));
-    assert_eq!(p.b.stats().streams_opened_remote, 1);
+    assert_eq!(p.b.stats().streams.opened_by_peer, 1);
 }
 
 /// Unread stream datagrams stay within each stream's own byte bound
@@ -269,7 +269,6 @@ fn no_stream_opens_after_a_goaway() {
 fn stream_datagrams_stay_within_their_stream_bound() {
     let mut cfg = Config::default();
     cfg.enable_datagrams = true;
-    cfg.datagram.stream_queue = Some(64);
     let mut p = Pair::new(cfg.clone(), cfg);
     let mut keys = Vec::new();
     for _ in 0..4 {
@@ -298,18 +297,19 @@ fn stream_datagrams_stay_within_their_stream_bound() {
             p.pump();
         }
     }
+    let fit = 1024 * 1024 / (16_000 + SessionCore::DATAGRAM_COSTS.1);
     let mut total = 0usize;
     for &s in &peer {
         let mut held = 0usize;
         while let Ok(Some((_, d))) = p.b.recv_stream_datagram(s, p.now) {
             held += d.len();
         }
-        // 65 packets fit globally. The longest queue gives up its
-        // oldest first, with the arrival's queue losing a tie.
-        assert!([16 * 16_000, 17 * 16_000].contains(&held));
+        // The longest queue gives up its oldest first, with the arrival's
+        // queue losing a tie.
+        assert!([fit / 4, fit.div_ceil(4)].contains(&(held / 16_000)));
         total += held;
     }
-    assert_eq!(total, 65 * 16_000);
+    assert_eq!(total, fit * 16_000);
 }
 
 fn shutdown_with_unwritten_close(linger: Duration) -> Pair {
@@ -443,7 +443,7 @@ fn pinned_openings_go_out_in_identifier_order() {
     // The first opening does not fit in the session credit; the second
     // would, but must not precede it.
     p.send(true);
-    assert_eq!(p.b.stats().streams_opened_remote, 0);
+    assert_eq!(p.b.stats().streams.opened_by_peer, 0);
     assert!(!p.a.wants_write(P0), "no spinning while blocked");
 }
 
@@ -508,26 +508,23 @@ fn shutdown_before_establishment_drains_after_it() {
 }
 
 /// A preamble is bounded by the carrier record floor, not by the pipes there are: at the
-/// floor a preamble of the largest size opens and arrives, whatever Maximum Preamble Size
-/// the peer announces, and one beyond the bound fails at the open, nothing sent.
+/// floor a preamble of the largest size opens and arrives when both ends allow it, and one beyond the bound fails at the open, nothing sent.
 #[test]
 fn a_preamble_fits_the_record_floor() {
-    let probe = Pair::attached(Config::default(), Config::default());
-    let mut big = probe.b.local_parameters();
-    big.zmux_preamble = Some(8160);
-    let mut b_cfg = Config::default();
-    b_cfg.test_hooks().transport_parameters = Some(big);
-    let mut p = Pair::attached(Config::default(), b_cfg);
+    let mut config = Config::default();
+    config.max_preamble = zmux::MAX_PREAMBLE;
+    let mut p = Pair::attached(config.clone(), config);
     p.a.set_pipe_max_record(P0, 8192).unwrap();
     p.b.set_pipe_max_record(P0, 8192).unwrap();
     p.pump();
-    // Beyond the local limit of 4096 whatever the peer allows.
     assert_eq!(
-        p.a.open_with(Dir::Bidi, &Preamble::new().with_info(vec![b'x'; 5000]))
+        p.a.open_with(Dir::Bidi, &Preamble::new().with_info(vec![b'x'; 8200]))
             .err(),
-        Some(OpenError::PreambleTooLarge { max: 4096 })
+        Some(OpenError::PreambleTooLarge {
+            max: zmux::MAX_PREAMBLE
+        })
     );
-    let len = 4000;
+    let len = 8000;
     let k =
         p.a.open_with(Dir::Bidi, &Preamble::new().with_info(vec![b'x'; len]))
             .unwrap();
@@ -586,14 +583,18 @@ fn pipe_ack_samples_after_a_long_receive_only_period_stay_fresh() {
         p.a.handle_timeout(p.now);
         p.b.handle_timeout(p.now);
         p.pump();
-        let st = p.a.stats();
-        if let Some(latest) = st.latest_rtt {
+        let rtt = p.a.pipe_stats(P0).unwrap().rtt;
+        if let Some(latest) = rtt.latest.last() {
             samples += 1;
             assert!(latest <= bound, "RTT sample {latest:?}");
-            let srtt = st.smoothed_rtt.expect("a smoothed RTT");
+            let srtt = rtt.smoothed.last().expect("a smoothed RTT");
             assert!(srtt <= bound, "smoothed RTT {srtt:?}");
         }
-        if left == 0 && p.a.stream_stats(s).is_none_or(|x| x.send_buffered == 0) {
+        if left == 0
+            && p.a
+                .stream_stats(s)
+                .is_none_or(|x| x.send.unwrap().bytes_unsent == 0)
+        {
             break;
         }
     }
@@ -761,7 +762,8 @@ impl Line {
             self.now = self.now.max(t);
             let now = self.now;
             for i in 0..2 {
-                while let Some((_, v)) = self.ends[i].line.pop_front_if(|x| x.0 <= now) {
+                while self.ends[i].line.front().is_some_and(|x| x.0 <= now) {
+                    let (_, v) = self.ends[i].line.pop_front().expect("one is due");
                     self.ends[1 - i].s.receive(P0, &v, now);
                 }
             }
@@ -1331,15 +1333,15 @@ fn queued_close_deadlines_and_local_release() {
     for mode in 0..4 {
         let mut p = queued_before_close();
         assert_eq!(p.b.state(), State::Closing);
-        assert_eq!(p.b.stats().recv_buffered, 3);
-        assert_eq!(p.b.stats().streams_active, 4);
+        assert_eq!(p.b.stats().receive.bytes_unread, 3);
+        assert_eq!(p.b.stats().streams.active, 4);
         let start = p.now;
         match mode {
             0 => {
                 let end = start + Duration::from_secs(2);
                 p.b.handle_timeout(end.checked_sub(Duration::from_nanos(1)).unwrap());
                 assert_eq!(p.b.state(), State::Closing);
-                assert_eq!(p.b.stats().streams_active, 4);
+                assert_eq!(p.b.stats().streams.active, 4);
                 p.b.handle_timeout(end);
             }
             1 => {
@@ -1350,7 +1352,7 @@ fn queued_close_deadlines_and_local_release() {
                 let end = start + Duration::from_secs(3);
                 p.b.handle_timeout(end.checked_sub(Duration::from_nanos(1)).unwrap());
                 assert_eq!(p.b.state(), State::Closing);
-                assert!(p.b.stats().streams_active > 0);
+                assert!(p.b.stats().streams.active > 0);
                 p.b.handle_timeout(end);
             }
             2 => p.b.close(VarInt::ZERO, b"", start),
@@ -1358,8 +1360,8 @@ fn queued_close_deadlines_and_local_release() {
         }
         assert_eq!(p.b.state(), State::Closed);
         assert!(p.b.accept(Dir::Bidi).is_err());
-        assert_eq!(p.b.stats().recv_buffered, 0);
-        assert_eq!(p.b.stats().streams_active, 0);
+        assert_eq!(p.b.stats().receive.bytes_unread, 0);
+        assert_eq!(p.b.stats().streams.active, 0);
     }
 }
 
@@ -1370,7 +1372,7 @@ fn local_abort_abandons_offers_but_preserves_an_accepted_read() {
     p.b.abort(VarInt::ZERO, b"", p.now);
     assert!(p.b.accept(Dir::Bidi).is_err());
     assert!(p.b.accept(Dir::Uni).is_err());
-    assert_eq!(p.b.stats().recv_buffered, 1);
+    assert_eq!(p.b.stats().receive.bytes_unread, 1);
     assert_eq!(p.b.read(k, &mut [0]).unwrap(), Some((1, true)));
     assert_eq!(p.b.state(), State::Closed);
 }
@@ -1385,7 +1387,7 @@ fn stopping_a_queued_stream_does_not_consume_its_offer() {
     }
     assert_eq!(p.b.accept(Dir::Bidi).unwrap(), Some(key));
     p.b.release(key);
-    assert_eq!(p.b.stats().recv_buffered, 2);
+    assert_eq!(p.b.stats().receive.bytes_unread, 2);
     for n in 2..=3 {
         let next = p.b.accept(Dir::Bidi).unwrap().unwrap();
         let mut buf = [0];
@@ -1405,7 +1407,7 @@ fn releasing_a_queued_stream_then_closing_counts_it_once() {
     p.b.release_recv(key);
     p.b.abort(VarInt::ZERO, b"", p.now);
     assert_eq!(p.b.state(), State::Closed);
-    assert_eq!(p.b.stats().recv_buffered, 0);
+    assert_eq!(p.b.stats().receive.bytes_unread, 0);
 }
 
 #[test]

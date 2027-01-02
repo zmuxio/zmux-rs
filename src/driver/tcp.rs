@@ -35,16 +35,38 @@ pub(crate) struct TcpInfo {
 /// abort: one duplicate per carrier, shared by its clones.
 #[derive(Debug, Clone)]
 pub(crate) struct TcpSocket {
+    lowat: LowWater,
     socket: std::sync::Arc<std::net::TcpStream>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LowWater {
+    Disabled,
+    Pending,
+    Installed,
+}
+
 impl TcpSocket {
+    /// Only registered, exclusive writers may change socket options.
+    pub(super) fn enable_low_water(&mut self, initial: u64) -> bool {
+        self.lowat = LowWater::Pending;
+        self.adjust(initial);
+        self.lowat == LowWater::Installed
+    }
+
+    fn adjust(&mut self, want: u64) {
+        if self.lowat != LowWater::Disabled && tune(self, want, self.lowat == LowWater::Installed) {
+            self.lowat = LowWater::Installed;
+        }
+    }
+
     /// Duplicates the socket's descriptor (`None` when that fails).
     #[cfg(unix)]
     #[cfg(feature = "tokio")]
     pub(crate) fn new(socket: &impl std::os::fd::AsFd) -> Option<Self> {
         let fd = socket.as_fd().try_clone_to_owned().ok()?;
         Some(Self {
+            lowat: LowWater::Disabled,
             socket: std::sync::Arc::new(fd.into()),
         })
     }
@@ -55,6 +77,7 @@ impl TcpSocket {
     pub(crate) fn new(socket: &impl std::os::windows::io::AsSocket) -> Option<Self> {
         let socket = socket.as_socket().try_clone_to_owned().ok()?;
         Some(Self {
+            lowat: LowWater::Disabled,
             socket: std::sync::Arc::new(socket.into()),
         })
     }
@@ -112,7 +135,10 @@ impl TcpSocket {
     /// A socket shared with its carrier (no duplicate).
     #[cfg(feature = "blocking")]
     pub(crate) fn shared(socket: std::sync::Arc<std::net::TcpStream>) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            lowat: LowWater::Disabled,
+        }
     }
 
     /// Shuts the socket down both ways: the carrier fails without the
@@ -145,32 +171,6 @@ impl TcpSocket {
         TcpInfo::default()
     }
 
-    /// The socket's send buffer (`SO_SNDBUF`), where the low-water mark is
-    /// supported.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android", target_vendor = "apple")),
-        allow(
-            clippy::unused_self,
-            reason = "the socket is read only where the option exists"
-        )
-    )]
-    pub(crate) fn send_buffer(&self) -> Option<u64> {
-        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
-        {
-            use std::os::fd::AsRawFd;
-            let mut buf = [0u8; 4];
-            let len = getsockopt(
-                self.socket.as_raw_fd(),
-                libc::SOL_SOCKET,
-                libc::SO_SNDBUF,
-                &mut buf,
-            )?;
-            field(&buf, len, 0).filter(|&v| v > 0).map(u64::from)
-        }
-        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
-        None
-    }
-
     /// The carrier's unsent-count query of this socket, where the platform
     /// reports one (Linux, Android: `tcpi_notsent_bytes`).
     #[allow(
@@ -190,6 +190,7 @@ impl TcpSocket {
 
     pub(crate) fn from_weak(socket: &std::sync::Weak<std::net::TcpStream>) -> Option<Self> {
         Some(Self {
+            lowat: LowWater::Disabled,
             socket: socket.upgrade()?,
         })
     }
@@ -199,7 +200,7 @@ impl TcpSocket {
     }
 
     /// Samples the platform's pair with a single socket query.
-    pub(crate) fn carrier_counters(&self) -> Option<crate::CarrierCounts> {
+    pub(crate) fn carrier_counters(&self) -> Option<crate::CarrierCounters> {
         #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
         {
             use std::os::fd::AsRawFd;
@@ -218,27 +219,65 @@ impl TcpSocket {
         }
     }
 
-    /// Limits the unsent bytes the kernel queues for the socket: it is
-    /// writable only below `bytes`. Whether it was set.
-    #[cfg_attr(
-        not(any(target_os = "linux", target_os = "android", target_vendor = "apple")),
-        allow(
-            clippy::unused_self,
-            reason = "the socket is read only where the option exists"
-        )
-    )]
-    pub(crate) fn set_notsent_lowat(&self, bytes: u64) -> bool {
+    #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+    fn option(&self, level: libc::c_int, name: libc::c_int) -> Option<u64> {
+        use std::os::fd::AsRawFd;
+        let mut buf = [0u8; 4];
+        let len = getsockopt(self.socket.as_raw_fd(), level, name, &mut buf)?;
+        field(&buf, len, 0).map(u64::from)
+    }
+}
+
+trait SocketOptions {
+    fn send_buffer(&self) -> Option<u64>;
+    fn mark(&self) -> Option<u64>;
+    fn set_mark(&self, value: u64) -> bool;
+}
+
+impl SocketOptions for TcpSocket {
+    fn send_buffer(&self) -> Option<u64> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            self.option(libc::SOL_SOCKET, libc::SO_SNDBUF)
+                .filter(|&v| v > 0)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        None
+    }
+    fn mark(&self) -> Option<u64> {
+        #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
+        {
+            self.option(libc::IPPROTO_TCP, NOTSENT_LOWAT)
+        }
+        #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
+        None
+    }
+    fn set_mark(&self, value: u64) -> bool {
         #[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
         {
             use std::os::fd::AsRawFd;
-            setsockopt(self.socket.as_raw_fd(), NOTSENT_LOWAT, bytes)
+            setsockopt(self.socket.as_raw_fd(), NOTSENT_LOWAT, value)
         }
         #[cfg(not(any(target_os = "linux", target_os = "android", target_vendor = "apple")))]
         {
-            let _ = bytes;
+            let _ = value;
             false
         }
     }
+}
+
+// Do not apply hysteresis until a mark was installed successfully.
+fn tune(socket: &impl SocketOptions, want: u64, installed: bool) -> bool {
+    let Some(limit) = socket.send_buffer() else {
+        return false;
+    };
+    let target = want.min(limit);
+    if !installed {
+        return socket.set_mark(target);
+    }
+    socket
+        .mark()
+        .is_some_and(|old| (old > limit || changed(old, target)) && socket.set_mark(target))
 }
 
 /// Cancels the I/O blocked on a socket in other threads (Windows: a
@@ -264,11 +303,6 @@ pub(crate) struct Probe {
     socket: TcpSocket,
     /// When the next query is due.
     next: Instant,
-    /// The low-water mark the socket has.
-    lowat: u64,
-    /// The socket's send buffer, read once: the low-water mark never
-    /// exceeds it.
-    send_buffer: Option<u64>,
     /// The last query, for [`Probe::feed`].
     info: Option<TcpInfo>,
     /// The core's wanted low-water mark, for [`Probe::apply`].
@@ -276,15 +310,11 @@ pub(crate) struct Probe {
 }
 
 impl Probe {
-    /// A probe of a socket whose low-water mark is `lowat` now; the first
-    /// query is due at once.
-    pub(crate) fn new(socket: TcpSocket, lowat: u64, now: Instant) -> Self {
-        let send_buffer = socket.send_buffer();
+    /// The first query is due at once.
+    pub(crate) fn new(socket: TcpSocket, now: Instant) -> Self {
         Self {
             socket,
             next: now,
-            lowat,
-            send_buffer,
             info: None,
             want: None,
         }
@@ -310,32 +340,23 @@ impl Probe {
             return;
         };
         if core.is_multipath() {
-            if let Some(rtt) = info.min_rtt {
-                core.set_pipe_carrier_rtt(pipe, Some(rtt));
-            }
-        } else if let Some(rtt) = info.min_rtt {
-            core.set_carrier_rtt(Some(rtt));
+            core.set_pipe_carrier_rtt(pipe, info.min_rtt);
+        } else {
+            core.set_carrier_rtt(info.min_rtt);
         }
-        self.want = Some(core.notsent_lowat(pipe));
+        if self.socket.lowat == LowWater::Installed {
+            core.set_pipe_low_water(pipe, true);
+        }
+        if self.socket.lowat != LowWater::Disabled {
+            self.want = Some(core.notsent_lowat(pipe));
+        }
     }
 
-    /// Step 3, after the core lock: sets the low-water mark when the wanted
-    /// value (capped by the send buffer) differs from the current one by more
-    /// than 25 %.
+    /// Step 3, after releasing the core lock.
     pub(crate) fn apply(&mut self) {
-        let Some(want) = self.want.take() else {
-            return;
-        };
-        let want = self.send_buffer.map_or(want, |b| want.min(b));
-        if changed(self.lowat, want) && self.socket.set_notsent_lowat(want) {
-            self.lowat = want;
+        if let Some(want) = self.want.take() {
+            self.socket.adjust(want);
         }
-    }
-
-    /// The low-water mark the socket has.
-    #[cfg(test)]
-    pub(crate) fn lowat(&self) -> u64 {
-        self.lowat
     }
 }
 
@@ -345,7 +366,7 @@ fn changed(old: u64, new: u64) -> bool {
 }
 
 /// Reads a socket option into `buf`; the bytes the kernel wrote.
-#[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
+#[cfg(any(target_os = "linux", target_os = "android", target_vendor = "apple"))]
 fn getsockopt(
     fd: std::os::fd::RawFd,
     level: libc::c_int,
@@ -393,7 +414,7 @@ fn field(buf: &[u8], len: usize, off: usize) -> Option<u32> {
 }
 
 #[cfg(any(target_os = "linux", target_os = "android", target_os = "macos"))]
-type CounterParser = fn(&[u8], usize) -> Option<crate::CarrierCounts>;
+type CounterParser = fn(&[u8], usize) -> Option<crate::CarrierCounters>;
 
 fn tcp_source() -> crate::CarrierSource {
     if cfg!(any(target_os = "linux", target_os = "android")) {
@@ -408,21 +429,23 @@ fn tcp_source() -> crate::CarrierSource {
 }
 
 #[cfg(any(test, target_os = "linux", target_os = "android"))]
-fn linux_counters(buf: &[u8], len: usize) -> Option<crate::CarrierCounts> {
-    Some(crate::CarrierCounts::TcpSegments {
-        data_segs_out: u64::from(field(buf, len, 156)?),
-        total_retrans: u64::from(field(buf, len, 100)?),
-    })
+fn linux_counters(buf: &[u8], len: usize) -> Option<crate::CarrierCounters> {
+    Some(crate::CarrierCounters::new(
+        crate::LossUnit::TcpSegments,
+        u64::from(field(buf, len, 156)?),
+        u64::from(field(buf, len, 100)?),
+    ))
 }
 
 #[cfg(any(test, target_os = "macos"))]
-fn macos_counters(buf: &[u8], len: usize) -> Option<crate::CarrierCounts> {
+fn macos_counters(buf: &[u8], len: usize) -> Option<crate::CarrierCounters> {
     // XNU tcp_connection_info: txpackets at 56, txretransmitpackets at 104.
     let bytes = buf.get(..len)?;
-    Some(crate::CarrierCounts::TcpPackets {
-        packets_sent: u64::from_ne_bytes(bytes.get(56..64)?.try_into().ok()?),
-        packets_retransmitted: u64::from_ne_bytes(bytes.get(104..112)?.try_into().ok()?),
-    })
+    Some(crate::CarrierCounters::new(
+        crate::LossUnit::TcpPackets,
+        u64::from_ne_bytes(bytes.get(56..64)?.try_into().ok()?),
+        u64::from_ne_bytes(bytes.get(104..112)?.try_into().ok()?),
+    ))
 }
 
 #[cfg(any(target_os = "linux", target_os = "android"))]
@@ -645,21 +668,12 @@ mod tests {
         } else {
             assert_eq!(info.unsent, None);
         }
-        assert!(s.carrier_counters().is_none_or(|pair| matches!(
-            pair,
-            crate::CarrierCounts::TcpSegments {
-                total_retrans: 0,
-                ..
-            } | crate::CarrierCounts::TcpPackets {
-                packets_retransmitted: 0,
-                ..
-            }
-        )));
+        assert!(s.carrier_counters().is_none_or(|pair| pair.lost == 0));
     }
 
     #[test]
     fn carrier_counter_layouts_require_the_complete_pair() {
-        use crate::CarrierCounts;
+        use crate::CarrierCounters;
 
         let mut linux = [0; 160];
         linux[100..104].copy_from_slice(&7_u32.to_ne_bytes());
@@ -667,10 +681,7 @@ mod tests {
         assert_eq!(linux_counters(&linux, 159), None);
         assert_eq!(
             linux_counters(&linux, 160),
-            Some(CarrierCounts::TcpSegments {
-                data_segs_out: 42,
-                total_retrans: 7,
-            })
+            Some(CarrierCounters::new(crate::LossUnit::TcpSegments, 42, 7))
         );
         let mut macos = [0; 112];
         macos[56..64].copy_from_slice(&u64::MAX.to_ne_bytes());
@@ -678,10 +689,11 @@ mod tests {
         assert_eq!(macos_counters(&macos, 111), None);
         assert_eq!(
             macos_counters(&macos, 112),
-            Some(CarrierCounts::TcpPackets {
-                packets_sent: u64::MAX,
-                packets_retransmitted: 5,
-            })
+            Some(CarrierCounters::new(
+                crate::LossUnit::TcpPackets,
+                u64::MAX,
+                5
+            ))
         );
     }
 
@@ -737,6 +749,106 @@ mod tests {
         assert!(changed(0, 1));
     }
 
+    #[cfg(all(feature = "tokio", target_os = "linux"))]
+    #[test]
+    fn shared_counters_survive_the_first_socket_wrapper() {
+        let (stream, _peer) = pair();
+        let owner = std::sync::Arc::new(());
+        let attach = |socket: &TcpSocket| {
+            let mut source = socket.counter_source();
+            source.set_connection(Some(crate::CarrierConnId::new(&owner)));
+            source.attach(Instant::now).unwrap()
+        };
+        let first = TcpSocket::new(&stream).unwrap();
+        let second = TcpSocket::new(&stream).unwrap();
+        let a = attach(&first);
+        let b = attach(&second);
+        assert!(std::sync::Arc::ptr_eq(&a.cache, &b.cache));
+        let now = Instant::now();
+        let sample = |at| {
+            b.cache.set_now(at);
+            b.cache.request().unwrap().run();
+            b.cache.counters().unwrap()
+        };
+        let before = sample(now);
+        assert!(before.counts.is_some());
+        drop((a, first));
+        let after = sample(now + Duration::from_secs(2));
+        assert!(after.counts.is_some());
+        assert_eq!(after.generation, before.generation);
+    }
+
+    #[cfg(all(feature = "tokio", target_os = "linux"))]
+    #[tokio::test]
+    async fn shared_tcp_does_not_tune_through_wrappers() {
+        let (a, _peer) = pair();
+        let owner = std::sync::Arc::new(());
+        let conn = crate::CarrierConnId::new(&owner);
+        let s = TcpSocket::new(&a).unwrap();
+        assert!(s.set_mark(777));
+        let mut observed = None;
+        for mode in 0..5 {
+            let pipe = crate::PipeIo::new(tokio::io::duplex(64).0);
+            let mut pipe = match mode {
+                0 => pipe.with_tcp_socket(&a).with_carrier_conn(conn.clone()),
+                1 => pipe.with_carrier_conn(conn.clone()).with_tcp_socket(&a),
+                2 => pipe
+                    .with_tcp_socket(&a)
+                    .with_carrier_counters(crate::CarrierSource::Quinn, || None)
+                    .with_carrier_counter_identity::<()>(123, conn.clone()),
+                3 => {
+                    let sources = pipe.with_carrier_conn(conn.clone()).record_sources();
+                    crate::PipeIo::new(tokio::io::duplex(64).0)
+                        .with_accounting_sources(sources)
+                        .with_tcp_socket(&a)
+                }
+                _ => {
+                    let mut pipe = pipe.with_carrier_conn(conn.clone());
+                    pipe.hide_capabilities();
+                    pipe.with_tcp_socket(&a)
+                }
+            };
+            pipe.register_carrier_stats(super::super::NOTSENT_LOWAT_MULTIPATH);
+            assert_eq!(s.mark(), Some(777));
+            assert!(!pipe.low_water);
+            if mode != 2 {
+                let cache = pipe.attachment().sample_cache().unwrap();
+                assert!(std::sync::Arc::ptr_eq(
+                    observed.get_or_insert_with(|| cache.clone()),
+                    cache
+                ));
+            }
+            let now = Instant::now();
+            let mut core =
+                Core::new(crate::Config::default(), crate::Role::Client, None, now).unwrap();
+            let mut probe = Probe::new(pipe.socket.take().unwrap(), now);
+            assert!(probe.query(now));
+            probe.feed(&mut core, PipeId(1));
+            probe.apply();
+            assert_eq!(s.mark(), Some(777));
+        }
+    }
+
+    #[test]
+    fn unknown_rtt_withdraws_the_last_kernel_reading() {
+        let (a, _b) = pair();
+        let socket = TcpSocket {
+            lowat: LowWater::Disabled,
+            socket: std::sync::Arc::new(a),
+        };
+        let now = Instant::now();
+        let mut core = Core::new(crate::Config::default(), crate::Role::Client, None, now).unwrap();
+        let mut probe = Probe::new(socket, now);
+        for min_rtt in [Some(Duration::from_millis(12)), None] {
+            probe.info = Some(TcpInfo {
+                min_rtt,
+                unsent: None,
+            });
+            probe.feed(&mut core, PipeId::new(0));
+            assert_eq!(core.carrier_rtt(), min_rtt);
+        }
+    }
+
     #[test]
     fn probe_applies_capped_by_the_send_buffer() {
         let (a, _b) = pair();
@@ -744,9 +856,10 @@ mod tests {
         let s = TcpSocket::new(&a).expect("descriptor");
         #[cfg(not(feature = "tokio"))]
         let s = TcpSocket::shared(std::sync::Arc::new(a));
-        let supported = s.set_notsent_lowat(128 * 1024);
+        let mut s = s;
+        let supported = s.enable_low_water(128 * 1024);
         let now = Instant::now();
-        let mut p = Probe::new(s, 128 * 1024, now);
+        let mut p = Probe::new(s, now);
         assert!(p.query(now));
         assert!(
             !p.query(now + Duration::from_millis(1)),
@@ -757,15 +870,71 @@ mod tests {
         p.want = Some(u64::MAX / 2);
         p.apply();
         if supported {
-            let cap = p.send_buffer.expect("SO_SNDBUF");
-            let want = if changed(128 * 1024, cap) {
+            let cap = p.socket.send_buffer().expect("SO_SNDBUF");
+            let want = if 128 * 1024 > cap || changed(128 * 1024, cap) {
                 cap
             } else {
                 128 * 1024
             };
-            assert_eq!(p.lowat(), want);
-        } else {
-            assert_eq!(p.lowat(), 128 * 1024);
+            assert_eq!(p.socket.mark(), Some(want));
         }
+    }
+
+    #[derive(Default)]
+    struct Options {
+        buffer: std::cell::Cell<Option<u64>>,
+        actual: std::cell::Cell<u64>,
+        fail: std::cell::Cell<bool>,
+    }
+    impl SocketOptions for Options {
+        fn send_buffer(&self) -> Option<u64> {
+            self.buffer.get()
+        }
+        fn mark(&self) -> Option<u64> {
+            Some(self.actual.get())
+        }
+        fn set_mark(&self, value: u64) -> bool {
+            if self.fail.replace(false) {
+                return false;
+            }
+            self.actual.set(value);
+            true
+        }
+    }
+
+    #[test]
+    fn lowat_tracks_live_limits_and_retries_rejected_changes() {
+        let socket = Options::default();
+        socket.buffer.set(Some(64));
+        let a = &socket;
+        let b = &socket;
+        tune(a, 512, true);
+        assert_eq!(socket.actual.get(), 64);
+        socket.buffer.set(Some(1024));
+        socket.fail.set(true);
+        tune(a, 512, true);
+        assert_eq!(socket.actual.get(), 64);
+        tune(a, 512, true);
+        assert_eq!(socket.actual.get(), 512);
+        tune(b, 128, true);
+        assert_eq!(socket.actual.get(), 128);
+        tune(a, 512, true);
+        assert_eq!(socket.actual.get(), 512);
+        socket.buffer.set(Some(480));
+        tune(a, 512, true);
+        assert_eq!(socket.actual.get(), 480);
+        socket.buffer.set(None);
+        tune(a, 1024, true);
+        assert_eq!(socket.actual.get(), 480);
+    }
+    #[test]
+    fn initial_failure_retries_even_near_the_target() {
+        let socket = Options::default();
+        socket.buffer.set(Some(1024));
+        socket.actual.set(500);
+        socket.fail.set(true);
+        assert!(!tune(&socket, 512, false));
+        assert!(tune(&socket, 512, false));
+        assert_eq!(socket.actual.get(), 512);
     }
 }

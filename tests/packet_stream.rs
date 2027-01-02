@@ -895,7 +895,7 @@ async fn cancel_a_stalled_send(size: usize) -> (u64, u64, u64) {
         .await
         .unwrap();
     common::eventually(30, "all peer credit occupied", || {
-        far_recv.stats().bytes_received == credit
+        far_recv.stats().receive.unwrap().bytes_received == credit
     })
     .await;
     send.set_send_buffer(SEND_BUFFER).unwrap();
@@ -1227,7 +1227,7 @@ fn a_packet_relay_holds_only_the_header_while_the_limiter_waits() {
         s.write_all(&c).await.unwrap();
         // The relay read the header and waits: nothing more is read,
         // nothing granted, nothing forwarded.
-        let read = || hop.inbound.stats().bytes_read;
+        let read = || hop.inbound.stats().receive.bytes_read;
         watchdog(30, "exact reservation requested", rec.requested.notified()).await;
         assert_eq!(read(), 4, "only the complete capsule header is held");
         assert_eq!(rec.outstanding(), 0);

@@ -123,9 +123,11 @@ pub use server::{
 };
 
 /// The adapter's options.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 #[non_exhaustive]
 pub struct Options {
+    /// Runs before each built-in TCP connection attempt.
+    pub socket_setup: Option<zmux::TcpSetup>,
     /// The request target of the carriers (default `/zmux`): a client's
     /// requests go to it, and a server takes carriers only on it.
     pub path: String,
@@ -162,18 +164,25 @@ pub struct Options {
     /// the metadata of the connection each request goes out on, as the
     /// caller gave them with the connection ([`dial_http1_carrier_over`]).
     pub credential: Option<Arc<dyn CarrierCredential>>,
+    /// Client: further fields of each request's head, a lane's included (none
+    /// by default), such as those a gateway on the path asks for. One the
+    /// carrier sets itself, [`Options::pair_field`] and those that frame the
+    /// message or belong to the connection fail the request with
+    /// `InvalidInput`.
+    pub headers: http::HeaderMap,
     /// Client: the connections carry TLS, so the carriers' URL is
     /// `https://` (default `false`, `http://`): the scheme redirects are
     /// checked against and HTTP/2 requests name, and a bidirectional
     /// carrier on a [`zmux_rustls::TlsConnection`] declares its binding.
     pub https: bool,
     /// Client: the redirects a carrier request follows (default
-    /// [`zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS`]; 0 follows none). One is
-    /// followed only within the origin, since the connection's endpoint is
-    /// the caller's: the same scheme, host and port, as
-    /// [`zmux::adapter::redirect::check`] allows (a `POST` only for 307 and 308). The
-    /// request is repeated on a new connection that the carrier's `connect`
-    /// makes (an HTTP/2 connection's further request), with the credential
+    /// [`zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS`]; 0 follows none), as
+    /// [`zmux::adapter::redirect::check`] allows: within the origin (a
+    /// `POST` only for 307 and 308), or from `http` to `https` on the same
+    /// host. The request is repeated on a new connection that the carrier's
+    /// `connect` makes to the [`zmux::adapter::redirect::Origin`] it is
+    /// given; on an HTTP/2 connection it is a further request, so within the
+    /// origin only. It goes out with the credential
     /// presented anew and every uplink byte written before the response,
     /// up to 64 KiB; past that a later redirect is refused. A carrier over
     /// one connection the caller gave (`*_over`) follows none. A redirect
@@ -196,6 +205,26 @@ pub struct Options {
     pub idle_timeout: Option<Duration>,
 }
 
+impl std::fmt::Debug for Options {
+    /// Of the header fields only the names: a value may be a credential.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Options")
+            .field("socket_setup", &self.socket_setup)
+            .field("path", &self.path)
+            .field("lanes", &self.lanes)
+            .field("timeout", &self.timeout)
+            .field("exchange", &self.exchange)
+            .field("fallback", &self.fallback)
+            .field("credential", &self.credential)
+            .field("headers", &self.headers.keys().collect::<Vec<_>>())
+            .field("https", &self.https)
+            .field("max_redirects", &self.max_redirects)
+            .field("pair_field", &self.pair_field)
+            .field("idle_timeout", &self.idle_timeout)
+            .finish()
+    }
+}
+
 impl Default for Options {
     fn default() -> Self {
         Self {
@@ -204,7 +233,9 @@ impl Default for Options {
             timeout: zmux::adapter::DIAL_TIMEOUT,
             exchange: None,
             fallback: None,
+            socket_setup: None,
             credential: None,
+            headers: http::HeaderMap::new(),
             https: false,
             max_redirects: zmux::adapter::redirect::DEFAULT_MAX_REDIRECTS,
             pair_field: PairField::default(),
@@ -268,6 +299,13 @@ impl Options {
         self
     }
 
+    /// With these further request fields ([`Options::headers`]).
+    #[must_use]
+    pub fn with_headers(mut self, headers: http::HeaderMap) -> Self {
+        self.headers = headers;
+        self
+    }
+
     /// With the carriers' URL `https://` ([`Options::https`]).
     #[must_use]
     pub fn with_https(mut self, on: bool) -> Self {
@@ -311,3 +349,17 @@ use zmux::{ClockDomain, MonotonicClock};
 #[cfg(test)]
 #[path = "../../../tests/common/clock.rs"]
 mod test_clock;
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn options_print_no_header_value() {
+        let mut options = super::Options::default();
+        options
+            .headers
+            .insert("authorization", http::HeaderValue::from_static("hidden"));
+        let printed = format!("{options:?}");
+        assert!(printed.contains("authorization"), "{printed}");
+        assert!(!printed.contains("hidden"), "{printed}");
+    }
+}

@@ -170,23 +170,35 @@ pub enum PipeProofKind {
     VerifiedRecord,
 }
 
-/// A committed snapshot of one local direction.
+/// Whether one direction of a pipe works, and how well that is known.
+///
+/// `can_carry` means that the direction is known to work now and can take on
+/// more. It is false while zmux has doubts about the pipe and while the pipe
+/// closes, when [`PipeSend::live`](super::PipeSend::live) can still be true:
+/// what the pipe already holds may yet get through. Use `can_carry` to decide
+/// whether a pipe is good enough, and `live` to decide whether to wait for it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DirectionHealth {
     /// Service phase.
     pub state: PipeHealthState,
     /// Cause or current suppression.
     pub reason: PipeHealthReason,
-    /// Monotonic time at which this phase or its evidence changed.
+    /// When this phase or its evidence last changed.
     pub since: Option<Instant>,
-    /// The direction can carry data. Actual writes also require scheduling eligibility.
+    /// The start of continuous service in the current episode. `None` while
+    /// the direction does not serve.
+    pub stable_since: Option<Instant>,
+    /// The direction can carry data. Actual writes also require scheduling
+    /// eligibility.
     pub can_carry: bool,
-    /// Generation and continuous service start at this transition.
-    pub evidence: Option<DirectionEvidence>,
-    /// Evidence recorded for this direction in the current round.
-    pub proof_kind: Option<PipeProofKind>,
-    /// This direction completed the current stability hold and supplied its evidence.
+    /// The direction completed the stability hold of the current episode and
+    /// supplied its evidence.
     pub settled: bool,
+    /// The evidence of the current episode.
+    pub proof: Option<PipeProofKind>,
+    /// The episode of service: another one after every interruption, 0 while
+    /// the direction does not serve.
+    pub generation: u64,
 }
 
 impl DirectionHealth {
@@ -199,59 +211,35 @@ impl DirectionHealth {
     }
 }
 
-/// Both directions of an attachment, at one protocol state commit.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+/// What zmux concludes about both directions of a pipe. The facts are the
+/// other fields of [`PipeStats`](super::PipeStats).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PipeHealth {
-    /// Last directional transition in the session's sequence space.
+    /// The last transition of this pipe in the session's sequence space.
     pub seq: u64,
     /// Local sending direction.
     pub send: DirectionHealth,
     /// Local receiving direction.
     pub receive: DirectionHealth,
-    /// The peer's attachment was confirmed locally.
-    pub peer_attached: bool,
-    /// Local Join or Establish success time.
-    pub joined_at: Option<Instant>,
-    /// Local time at which peer attachment was first confirmed.
-    pub attached_at: Option<Instant>,
-    /// Evidence generation of the local sending direction.
-    pub send_evidence: Option<DirectionEvidence>,
-    /// Evidence generation of the local receiving direction.
-    pub receive_evidence: Option<DirectionEvidence>,
-    /// The outbound half passes its local liveness and stability gates.
-    pub eligible_for_new_data: bool,
-    /// Time since that handshake completed.
-    pub since_join: Duration,
-    /// Original failure classification, where available.
-    pub failure: Option<PipeFailure>,
-}
-
-/// The current directional generation and the start of continuous service.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct DirectionEvidence {
-    /// Sequence of the core commit that began the generation.
-    pub generation: u64,
-    /// Monotonic start of the current service interval.
-    pub since: Instant,
 }
 
 impl PipeHealth {
+    fn present(&self) -> impl Iterator<Item = DirectionHealth> + use<> {
+        [self.send, self.receive]
+            .into_iter()
+            .filter(|direction| direction.state != PipeHealthState::Absent)
+    }
+
     /// Whether all present directions completed the current stability hold.
     #[must_use]
     pub fn settled(&self) -> bool {
-        self.peer_attached
-            && [self.send, self.receive]
-                .into_iter()
-                .all(|direction| direction.state == PipeHealthState::Absent || direction.settled)
+        self.present().next().is_some() && self.present().all(|direction| direction.settled)
     }
 
     /// Whether all present directions can currently serve the member.
     #[must_use]
     pub fn can_carry(&self) -> bool {
-        self.peer_attached
-            && [self.send, self.receive]
-                .into_iter()
-                .all(|direction| direction.state == PipeHealthState::Absent || direction.can_carry)
+        self.present().next().is_some() && self.present().all(|direction| direction.can_carry)
     }
 
     /// Whether a direction of this member is draining or ended.
@@ -292,7 +280,9 @@ pub struct PipeHealthChange {
 }
 
 #[derive(Debug, Default)]
-pub(super) struct PhysicalFailures(pub(super) std::collections::HashMap<CarrierConnId, NonZeroU64>);
+pub(super) struct PhysicalFailures(
+    pub(super) std::collections::HashSet<(CarrierConnId, NonZeroU64)>,
+);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Round {
@@ -351,7 +341,6 @@ struct Snapshot {
     send: DirectionHealth,
     receive: DirectionHealth,
     joined_at: Option<Instant>,
-    attached_after_join: Option<NonZeroU64>,
 }
 
 #[derive(Debug, Default)]
@@ -378,21 +367,22 @@ impl HealthTracker {
                     reason: PipeHealthReason::None,
                     since: None,
                     can_carry: false,
-                    proof_kind: None,
-                    evidence: None,
                     settled: false,
+                    stable_since: None,
+                    proof: None,
+                    generation: 0,
                 },
                 receive: DirectionHealth {
                     state: PipeHealthState::Absent,
                     reason: PipeHealthReason::None,
                     since: None,
                     can_carry: false,
-                    proof_kind: None,
-                    evidence: None,
                     settled: false,
+                    stable_since: None,
+                    proof: None,
+                    generation: 0,
                 },
                 joined_at: None,
-                attached_after_join: None,
             },
             round: None,
             receive_override: None,
@@ -496,12 +486,13 @@ enum DirectionPhase {
     Ended,
     Excluded,
     Suspect,
+    Unproven,
     Probation,
     Open,
 }
 
 struct DirectionInputs<'a> {
-    round: Option<DirectionEvidence>,
+    round: Option<Round>,
     attachment: AttachmentPhase,
     evidence: Evidence,
     failure: Option<&'a PipeFailure>,
@@ -509,10 +500,8 @@ struct DirectionInputs<'a> {
 }
 
 pub(super) fn covered_directions(health: &PipeHealth) -> (Directions, Directions) {
-    let covers = |d: DirectionHealth| {
-        health.peer_attached
-            && matches!(d.state, PipeHealthState::Usable | PipeHealthState::Unknown)
-    };
+    let covers =
+        |d: DirectionHealth| matches!(d.state, PipeHealthState::Usable | PipeHealthState::Unknown);
     let send = covers(health.send);
     let receive = covers(health.receive);
     (
@@ -561,6 +550,7 @@ impl DirectionInputs<'_> {
             (AttachmentPhase::Joining, _) => (S::Joining, R::AwaitAttachment),
             (_, DirectionPhase::Suspect) => (S::Unavailable, self.fault.unwrap_or(R::AckStall)),
             (_, DirectionPhase::Excluded) => (S::Unavailable, R::TopologyExcluded),
+            (_, DirectionPhase::Unproven) => (S::Unavailable, R::Revalidate),
             (AttachmentPhase::Revalidating, _) => (S::Unknown, R::Revalidate),
             (_, DirectionPhase::Probation) => (S::Unknown, R::Probation),
             _ => match self.evidence {
@@ -576,13 +566,14 @@ impl DirectionInputs<'_> {
             state,
             reason,
             since: before.since,
-            evidence: self.round,
+            stable_since: self.round.map(|round| round.since),
             can_carry,
-            proof_kind: match self.evidence {
+            proof: match self.evidence {
                 Evidence::Current(kind) | Evidence::Settled(kind) if can_carry => Some(kind),
                 _ => None,
             },
             settled: matches!(self.evidence, Evidence::Settled(_)) && can_carry,
+            generation: self.round.map_or(0, |round| round.generation),
         };
         if before != after {
             after.since = Some(now);
@@ -600,26 +591,25 @@ impl SessionCore {
         )
     }
 
+    /// What the attachments of other members than `members` cover. Nor does one
+    /// count that a join of these replaces: the peer may have retired it
+    /// already, and without the join neither would be left.
+    #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
+    pub(crate) fn covered_without(&self, members: &[crate::MemberId]) -> Directions {
+        let theirs = |a: &super::pipes::Attachment| {
+            self.member_for_pipe(PipeId(a.id()))
+                .is_some_and(|member| members.contains(&member))
+        };
+        let replaced = |id| {
+            self.atts
+                .iter()
+                .any(|a| a.replaces() == Some(id) && theirs(a))
+        };
+        self.coverage_of(|a| !theirs(a) && !replaced(a.id())).0
+    }
+
     pub(super) fn coverage_except(&self, except: &[PipeId]) -> (Directions, Directions) {
-        let mut covered = Directions::NONE;
-        let mut stable = Directions::NONE;
-        for a in &self.atts {
-            let id = PipeId(a.id());
-            // A held attachment serves no direction.
-            if except.contains(&id) || a.held() {
-                continue;
-            }
-            let Some(h) = self.pipe_health(id) else {
-                continue;
-            };
-            let (att_covered, att_stable) = covered_directions(&h);
-            covered = covered.union(att_covered);
-            stable = stable.union(att_stable);
-            if stable == Directions::BOTH {
-                break;
-            }
-        }
-        (covered, stable)
+        self.coverage_of(|a| !except.contains(&PipeId(a.id())))
     }
 
     /// The generation of the send direction of pipe `id` (0 without
@@ -642,30 +632,10 @@ impl SessionCore {
         let a = self.att(id.0).filter(|a| !a.unattached())?;
         if let Some(health) = a.health().filter(|_| self.mp.is_some()) {
             let h = health.snapshot;
-            let [send, receive] = health.rounds(a.out().is_some(), a.inp().is_some());
-            let evidence = |round: Round| DirectionEvidence {
-                since: round.since,
-                generation: round.generation,
-            };
             return Some(PipeHealth {
                 seq: h.seq,
                 send: h.send,
                 receive: h.receive,
-                joined_at: h.joined_at,
-                attached_at: h.attached_after_join.and_then(|delta| {
-                    h.joined_at?
-                        .checked_add(Duration::from_nanos(delta.get() - 1))
-                }),
-                send_evidence: send.map(evidence),
-                receive_evidence: receive.map(evidence),
-                eligible_for_new_data: h.send.can_carry
-                    && !health.outbound_held()
-                    && a.out().is_some_and(|o| o.usable(false)),
-                failure: a.failure(),
-                peer_attached: h.joined_at.is_some() && a.peer_attached(),
-                since_join: h
-                    .joined_at
-                    .map_or(Duration::ZERO, |at| self.now.saturating_duration_since(at)),
             });
         }
         let plain = |ended| {
@@ -681,23 +651,35 @@ impl SessionCore {
             DirectionHealth {
                 state,
                 reason,
-                since: None,
                 can_carry: state == PipeHealthState::Usable,
-                proof_kind: None,
-                evidence: None,
                 settled: state == PipeHealthState::Usable,
+                ..DirectionHealth::default()
             }
         };
         Some(PipeHealth {
-            peer_attached: self.is_established(),
             send: a
                 .out()
                 .map_or_else(DirectionHealth::default, |o| plain(!o.is_live())),
             receive: a.inp().map_or_else(DirectionHealth::default, |i| {
                 plain(i.state() == InState::Ended)
             }),
-            failure: a.failure(),
             ..PipeHealth::default()
+        })
+    }
+
+    /// When the Join of a pipe, or the session's establishment for its first
+    /// one, succeeded here.
+    #[cfg(all(feature = "blocking", not(loom)))]
+    pub(crate) fn pipe_joined_at(&self, id: PipeId) -> Option<Instant> {
+        self.att(id.0)?.health()?.snapshot.joined_at
+    }
+
+    /// Whether the peer confirmed the pipe.
+    pub(crate) fn pipe_serves(&self, id: PipeId) -> bool {
+        self.att(id.0).is_some_and(|a| {
+            !a.unattached()
+                && self.was_established()
+                && (self.mp.is_none() || (a.joined() || id.0 == 0) && a.peer_attached())
         })
     }
 
@@ -712,6 +694,7 @@ impl SessionCore {
         if self.mp.is_none() {
             return;
         }
+        self.settle_stall(id.0);
         let Some(health) = self
             .att_mut(id.0)
             .and_then(super::pipes::Attachment::health_mut)
@@ -735,6 +718,7 @@ impl SessionCore {
             self.observe_pipe_stability(id, now);
         }
         self.views_changed();
+        self.review_service(now);
         self.check_standby_takeover();
     }
 
@@ -902,6 +886,7 @@ impl SessionCore {
         let probation = a.out().is_some_and(OutPipe::in_probation);
         let revalidating = a.out().is_some_and(OutPipe::revalidating);
         let pings = a.out().map_or(0, OutPipe::pings_sent);
+        let unproven = a.out().is_some_and(OutPipe::awaiting_proof);
         // A blocked-flow penalty changes scheduling eligibility. The
         // direction still provides service in its current health generation.
         let out_can_carry = a.out().is_some_and(OutPipe::takes_new_data) && !probation;
@@ -910,14 +895,6 @@ impl SessionCore {
         let was_held = h.outbound_held();
         if joined && h.snapshot.joined_at.is_none() {
             h.snapshot.joined_at = Some(now);
-        }
-        if attached
-            && h.snapshot.attached_after_join.is_none()
-            && let Some(joined) = h.snapshot.joined_at
-        {
-            let ns =
-                u64::try_from(now.saturating_duration_since(joined).as_nanos()).unwrap_or(u64::MAX);
-            h.snapshot.attached_after_join = NonZeroU64::new(ns.saturating_add(1));
         }
         let active = attached && !closing && !draining && failure.is_none();
         let healthy = [
@@ -970,10 +947,7 @@ impl SessionCore {
                     None => Evidence::Idle,
                 };
             DirectionInputs {
-                round: round.map(|r| DirectionEvidence {
-                    generation: r.generation,
-                    since: r.since,
-                }),
+                round,
                 attachment: if revalidating && phase == AttachmentPhase::Observing {
                     AttachmentPhase::Revalidating
                 } else {
@@ -990,6 +964,7 @@ impl SessionCore {
             Some(_) if failure.is_some() => DirectionPhase::Ended,
             Some(OutState::Suspect) => DirectionPhase::Suspect,
             Some(_) if h.exclusion.send => DirectionPhase::Excluded,
+            Some(_) if unproven => DirectionPhase::Unproven,
             Some(_) if probation => DirectionPhase::Probation,
             Some(_) => DirectionPhase::Open,
         };

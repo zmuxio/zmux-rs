@@ -94,7 +94,7 @@ fn listener(adm: Admission, fallback: Option<Fallback>) -> Listener {
     let mut limits = ListenerConfig::default();
     limits.admission = Some(adm);
     limits.fallback = fallback;
-    limits.limits.max_pending_per_source = 2;
+    limits.limits.max_pending = Some(2);
     Listener::new(Config::default(), limits).expect("valid listener configuration")
 }
 
@@ -104,16 +104,15 @@ fn enter(l: &Listener) -> Entry {
     l.adapter().enter(PEER.parse().unwrap(), None).unwrap()
 }
 
-/// accepted, fallback, stalled, closed, stall overflow, too large, timed
-/// out, failed handshake.
-fn counts(l: &Listener) -> [u64; 8] {
+/// accepted, fallback, stalled, closed, too large, timed out, failed
+/// handshake.
+fn counts(l: &Listener) -> [u64; 7] {
     let a = l.stats().admission;
     [
         a.accepted,
         a.fallback,
         a.stalled,
         a.closed,
-        a.stall_overflow,
         a.too_large,
         a.peek_timed_out,
         a.handshake_failed,
@@ -156,7 +155,7 @@ async fn a_deferred_upgrade_is_decided_on_its_first_message() {
     let mut e = enter(&l);
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     // The deferral itself is no outcome.
-    assert_eq!(counts(&l), [0; 8]);
+    assert_eq!(counts(&l), [0; 7]);
     let carrier = messages(vec![msg(b"hello"), msg(b"next")]);
     let mut p = e
         .admit_first(CarrierInfo::new(), now(carrier))
@@ -182,7 +181,7 @@ async fn a_deferred_upgrade_is_decided_on_its_first_message() {
             ),
         ]
     );
-    assert_eq!(counts(&l), [1, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [1, 0, 0, 0, 0, 0, 0]);
     // The first message stays the carrier's.
     assert_eq!(unit(&mut p).await, b"hello");
     assert_eq!(unit(&mut p).await, b"next");
@@ -233,14 +232,14 @@ async fn a_deferred_carrier_falls_back_with_its_first_message() {
         (first, second),
         (b"tunnel hello".to_vec(), b"more".to_vec())
     );
-    assert_eq!(counts(&l), [0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 1, 0, 0, 0, 0, 0]);
     // The slots went back before the fallback: the source has its whole
     // share while the entry lives on.
     let held = (enter(&l), enter(&l));
     held.0.release();
     held.1.release();
     drop(e);
-    assert_eq!(counts(&l), [0, 1, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 1, 0, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -259,7 +258,7 @@ async fn defer_and_more_where_they_do_not_apply_close() {
     let carrier = messages(vec![msg(b"m")]);
     assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     assert_eq!(calls.lock().unwrap().len(), 3);
-    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0]);
 
     // More on an upgrade's head and on a first message.
     let (adm, calls) = recorded(1, |_, _| AdmissionVerdict::More { need: 8 });
@@ -271,7 +270,7 @@ async fn defer_and_more_where_they_do_not_apply_close() {
     let carrier = messages(vec![msg(b"abc"), msg(b"defgh")]);
     assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     assert_eq!(calls.lock().unwrap().len(), 2);
-    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0]);
     // On a byte stream it reads on.
     let (mut a, b) = tokio::io::duplex(64);
     tokio::io::AsyncWriteExt::write_all(&mut a, b"0123456789")
@@ -284,7 +283,7 @@ async fn defer_and_more_where_they_do_not_apply_close() {
         .map(|c| c.4.len())
         .collect();
     assert_eq!(lens, [1, 8], "then a More not above the prefix closes");
-    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -297,7 +296,7 @@ async fn a_first_message_is_bounded_by_max_message() {
         assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     }
     assert_eq!(calls.lock().unwrap().len(), 1, "the longer one undecided");
-    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0]);
 
     // A bound of the host's; max_peek bounds byte streams only.
     let (adm, calls) = recorded(1, |_, _| AdmissionVerdict::Close);
@@ -308,7 +307,7 @@ async fn a_first_message_is_bounded_by_max_message() {
     }
     assert_eq!(calls.lock().unwrap()[0].4.len(), 8);
     assert_eq!(calls.lock().unwrap().len(), 1);
-    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0]);
 
     let (adm, calls) = recorded(0, defer_then(b"ok"));
     let l = listener(adm.with_max_message(8), None);
@@ -323,7 +322,7 @@ async fn a_first_message_is_bounded_by_max_message() {
     );
     drop(entry);
     assert_eq!(calls.lock().unwrap().len(), 1);
-    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 1, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 0, 1, 0, 0]);
 
     // Above the largest record: an invalid configuration.
     let mut limits = ListenerConfig::default();
@@ -349,7 +348,7 @@ async fn no_first_message_closes_without_a_decision() {
         assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     }
     assert!(calls.lock().unwrap().is_empty());
-    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 3, 0, 0, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -364,7 +363,7 @@ async fn a_deferral_is_bounded_by_the_peek_timeout_from_the_head() {
     assert!(e.admit_first(CarrierInfo::new(), first).await.is_none());
     assert_eq!(started.elapsed(), Duration::from_secs(1));
     drop(e);
-    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 0, 1, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 1, 0]);
     // The timeout runs on from the head's decision.
     let mut e = enter(&l);
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
@@ -374,13 +373,13 @@ async fn a_deferral_is_bounded_by_the_peek_timeout_from_the_head() {
         now(messages(vec![msg(b"x")])).await
     };
     assert!(e.admit_first(CarrierInfo::new(), first).await.is_none());
-    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 0, 2, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 2, 0]);
     // A first message that does not come in time either.
     let mut e = enter(&l);
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     let carrier = now(messages(vec![]));
     assert!(e.admit_first(CarrierInfo::new(), carrier).await.is_none());
-    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 0, 3, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 3, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -391,19 +390,19 @@ async fn an_unconsumed_deferral_counts_once() {
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     // Its carrier ended first.
     drop(e);
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 0]);
     let mut e = enter(&l);
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     tokio::time::sleep(Duration::from_secs(2)).await;
     drop(e);
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 1, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 1, 0]);
     // A failed upgrade after a deferral is a failed handshake alone.
     let mut e = enter(&l);
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     let failed = async { Err(io::Error::other("the upgrade failed")) };
     assert!(e.admit_first(CarrierInfo::new(), failed).await.is_none());
     drop(e);
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 1, 1]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 1, 1]);
 }
 
 #[tokio::test]
@@ -433,7 +432,7 @@ async fn closing_the_listener_ends_the_wait_and_the_read() {
     assert!(tokio::time::timeout(LIMIT, w).await.unwrap().unwrap());
     assert!(tokio::time::timeout(LIMIT, r).await.unwrap().unwrap());
     assert_eq!(calls.lock().unwrap().len(), 1, "the head's decision only");
-    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 2, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -448,7 +447,7 @@ async fn panics_in_the_decision_and_the_fallback_close_the_carrier() {
     assert_eq!(e.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     let carrier = now(messages(vec![msg(b"m")]));
     assert!(e.admit_first(CarrierInfo::new(), carrier).await.is_none());
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 0]);
 
     // The fallback panics, when called and while it runs.
     let calls = Arc::new(Mutex::new(0));
@@ -474,7 +473,7 @@ async fn panics_in_the_decision_and_the_fallback_close_the_carrier() {
         assert!(enter(&l).admit(CarrierInfo::new(), carrier).await.is_none());
     }
     assert_eq!(*calls.lock().unwrap(), 2);
-    assert_eq!(counts(&l), [0, 2, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 2, 0, 0, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -502,7 +501,7 @@ async fn an_accepted_head_hands_its_carrier_on_as_it_comes() {
     let failed = async { Err(io::Error::other("the upgrade failed")) };
     assert!(e.admit_first(CarrierInfo::new(), failed).await.is_none());
     drop(e);
-    assert_eq!(counts(&l), [2, 0, 0, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [2, 0, 0, 0, 0, 0, 0]);
     assert_eq!(l.stats().setup_failures, 1);
 }
 
@@ -521,7 +520,7 @@ async fn a_stalled_message_carrier_discards_its_messages() {
     ]);
     let stalled = tokio::time::timeout(LIMIT, e.admit(CarrierInfo::new(), carrier)).await;
     assert!(stalled.unwrap().is_none());
-    assert_eq!(counts(&l), [0, 0, 1, 0, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 1, 0, 0, 0, 0]);
 }
 
 #[tokio::test(start_paused = true)]
@@ -556,7 +555,7 @@ async fn targetless_deferred_handoffs_and_setup_outcomes_reconcile() {
             drop(entry);
         }
         drop(held);
-        assert_eq!(counts(&l), [0, 0, 1, 0, 2, 0, 0, 0]);
+        assert_eq!(counts(&l), [0, 0, 3, 0, 0, 0, 0]);
         assert_eq!(l.stats().admission.takeover, 0);
         assert_eq!(l.variant_stats().variants["route"].stalled, 3);
     }
@@ -588,7 +587,7 @@ async fn targetless_deferred_handoffs_and_setup_outcomes_reconcile() {
     let mut entry = enter(&l);
     assert_eq!(entry.decide_upgrade(CarrierInfo::new()).await, Admit::Defer);
     drop(entry);
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 1, 1]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 1, 1]);
     assert_eq!(l.stats().setup_failures, 0);
     assert_eq!(l.stats().rejected, 0);
 }
@@ -610,7 +609,7 @@ async fn labelled_admission_outcomes_count_every_variant() {
     }
     let closed: u64 = variants.variants.values().map(|v| v.closed).sum();
     assert_eq!(closed, l.stats().admission.closed);
-    assert_eq!(counts(&l), [0, 0, 0, 70, 0, 0, 0, 0]);
+    assert_eq!(counts(&l), [0, 0, 0, 70, 0, 0, 0]);
 }
 
 #[tokio::test]
@@ -618,12 +617,12 @@ async fn closing_a_pending_handshake_counts_as_cancellation() {
     let (adm, calls) = recorded(0, |_, _| AdmissionVerdict::accept(0));
     let l = listener(adm, None);
     drop(enter(&l));
-    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 0, 0, 1]);
+    assert_eq!(counts(&l), [0, 0, 0, 0, 0, 0, 1]);
 
     let cancelled = enter(&l);
     l.close();
     drop(cancelled);
-    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 0, 1]);
+    assert_eq!(counts(&l), [0, 0, 0, 1, 0, 0, 1]);
     assert_eq!(
         *calls.lock().unwrap(),
         [] as [(AdmissionStage, Framing, bool, Option<SocketAddr>, Vec<u8>); 0]

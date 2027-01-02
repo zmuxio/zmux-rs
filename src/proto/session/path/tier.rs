@@ -16,11 +16,13 @@ use crate::proto::Error;
 use crate::proto::frame::{Frame, PipeHold, PipeStatus, PipeStatusValue};
 use crate::proto::session::hold;
 use crate::proto::session::output::Records;
+use crate::proto::session::path_state::Propagation;
 use crate::proto::session::pipes::RequestStatus;
 use crate::proto::session::pipes::{Attachment, History, OutPipe, OutState, SentFrame, TierState};
 use crate::proto::session::{
     Cap, Change, CoreEvent, Inherit, PipeError, PipeId, PipeLiveness, Scheduler, SessionCore,
 };
+use crate::util::u64_sat;
 
 /// The floor of the probation base for a path with history.
 const PROBATION_FLOOR: Duration = Duration::from_secs(1);
@@ -31,8 +33,9 @@ const SATURATION_EVENTS: Duration = Duration::from_secs(1);
 
 /// Which outbound pipes are usable for new stream data at one moment
 /// (11 and 11.1): ACTIVE, not penalized, out of
-/// probation and not awaiting revalidation unless no pipe in neither state
-/// is usable, and standby pipes only on failover.
+/// probation and awaiting neither revalidation nor proof of a delivery
+/// unless no pipe in none of these states is usable, and standby pipes only
+/// on failover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(in crate::proto::session) struct Class {
     /// Failover: only standby pipes are usable.
@@ -40,9 +43,17 @@ pub(in crate::proto::session) struct Class {
     /// Pipes in probation or awaiting revalidation count as usable: no
     /// pipe in neither state, standby pipes included, is usable.
     probation_ok: bool,
+    /// Pipes that still have to show that they deliver count as usable: no
+    /// other pipe is.
+    unproven_ok: bool,
 }
 
 impl Class {
+    /// Pipes of an ordinary session: no failover, no pipe in probation.
+    pub(super) fn regular(self) -> bool {
+        !self.standby && !self.probation_ok
+    }
+
     /// Whether the attachment's outbound pipe is usable in this class.
     pub(in crate::proto::session) fn usable(self, a: &Attachment) -> bool {
         hold::may_send(a.held(), hold::SendClass::Data)
@@ -50,7 +61,9 @@ impl Class {
             && a.health().is_none_or(|health| {
                 !health.exclusion.send && (self.probation_ok || !health.outbound_held())
             })
-            && a.out().is_some_and(|o| o.usable(self.probation_ok))
+            && a.out().is_some_and(|o| {
+                o.usable(self.probation_ok) && (self.unproven_ok || !o.awaiting_proof())
+            })
     }
 
     /// Failover: the usable pipes are standby ones.
@@ -75,6 +88,7 @@ pub(in crate::proto::session) struct Gate {
     /// eligible because data has waited longer than D, and takes data only
     /// while no pipe of a more-preferred tier can take it.
     fed: u64,
+    active_fed: u64,
     /// `last` is saturated too (every usable tier is).
     all_saturated: bool,
 }
@@ -125,10 +139,14 @@ impl Gate {
                 top: t.priority,
                 last: t.priority,
                 fed: t.priority,
+                active_fed: t.priority,
                 all_saturated: false,
             });
             g.last = t.priority;
-            if t.offered > 0 {
+            if t.restricted > 0 {
+                g.active_fed = t.priority;
+            }
+            if t.offered > t.restricted {
                 g.fed = t.priority;
             }
             g.all_saturated = t.saturated;
@@ -147,6 +165,11 @@ pub(in crate::proto::session) struct TierLoad {
     priority: u64,
     queued: u64,
     rate: u64,
+    /// The service of some pipe is not known: `rate` leaves it out.
+    unknown: bool,
+    active_rate: u64,
+    active_unknown: bool,
+    active_queue: u64,
     since: Option<Instant>,
 }
 
@@ -174,6 +197,7 @@ impl GateInputs {
 /// waiting data has waited D for it.
 struct Cascade {
     offered: u64,
+    restricted: u64,
     oldest: Option<Instant>,
     now: Instant,
     d: Duration,
@@ -183,8 +207,20 @@ struct Cascade {
 
 impl Cascade {
     fn next(&mut self, t: &TierLoad) -> Tier {
-        let drain = crate::util::drain_time(t.queued.saturating_add(self.offered), t.rate);
-        let drained_late = drain > self.d;
+        let capacity = |rate| u64_sat(crate::util::f64_of(rate) * self.d.as_secs_f64());
+        let shared = self.offered - self.restricted;
+        // Nothing tells when a pipe of unknown service is saturated but the
+        // age of what waits for it: it passes no excess on.
+        let restricted = if t.active_unknown { 0 } else { self.restricted };
+        let (rate, queued, unknown) = if self.restricted > 0 && shared == 0 {
+            (t.active_rate, t.active_queue, t.active_unknown)
+        } else {
+            (t.rate, t.queued, t.unknown)
+        };
+        let used = restricted.min(capacity(t.active_rate).saturating_sub(t.active_queue));
+        let room = capacity(rate);
+        let drained_late = restricted > used
+            || !unknown && queued.saturating_add(shared).saturating_add(used) > room;
         // The age test: the oldest waiting data has waited D or longer,
         // counted for a tier other than the most-preferred one from when
         // it last became eligible.
@@ -198,15 +234,17 @@ impl Cascade {
         });
         let tier = Tier {
             priority: t.priority,
-            queued: t.queued,
-            rate: t.rate,
+            queued,
+            rate,
+            restricted: self.restricted,
             offered: self.offered,
             saturated: drained_late || aged,
         };
         // Only what this tier cannot absorb within D moves on.
-        let room = crate::util::u64_sat(crate::util::f64_of(t.rate) * self.d.as_secs_f64());
-
-        self.offered = self.offered.saturating_sub(room.saturating_sub(t.queued));
+        let shared = if unknown { 0 } else { shared };
+        self.restricted = restricted - used;
+        self.offered = self.restricted
+            + shared.saturating_sub(room.saturating_sub(queued).saturating_sub(used));
         self.first = false;
         tier
     }
@@ -223,6 +261,7 @@ pub(in crate::proto::session) struct Tier {
     /// The data offered to the tier: ready data for the most-preferred
     /// tier, the excess of the tier before it otherwise.
     pub(in crate::proto::session) offered: u64,
+    restricted: u64,
     pub(in crate::proto::session) saturated: bool,
 }
 
@@ -231,6 +270,7 @@ pub(in crate::proto::session) struct Tier {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(in crate::proto::session) struct Backlog {
     pub(in crate::proto::session) bytes: u64,
+    restricted: u64,
     pub(in crate::proto::session) oldest: Option<Instant>,
 }
 
@@ -280,8 +320,11 @@ pub(crate) struct TierReport {
 #[derive(Debug, Default, PartialEq)]
 pub(crate) struct Views {
     generation: Option<u64>,
-    /// The smallest `min_rtt` of the live outbound pipes (OWD).
-    owd_floor: Duration,
+    /// The path of the live outbound pipes with the shortest round trip, for
+    /// the one-way delays.
+    nearest: Option<Propagation>,
+    /// When the first path of a live pipe that they rest on lapses.
+    until: Option<Instant>,
     /// The usable class, `None` when no pipe is usable.
     class: Option<Class>,
     /// The usable tiers, most preferred first.
@@ -342,18 +385,34 @@ impl Views {
     }
 
     /// The estimated one-way delay of an outbound pipe.
-    pub(in crate::proto::session) fn owd(&self, o: &OutPipe) -> Duration {
-        owd(o, self.owd_floor)
+    pub(in crate::proto::session) fn owd(&self, o: &OutPipe, now: Instant) -> Duration {
+        owd(o, self.nearest, now)
     }
 }
 
-/// The one-way delay of a pipe given the smallest `min_rtt` of the live
-/// pipes: its `min_rtt` less half that, or srtt / 2 before a sample.
-pub(in crate::proto::session) fn owd(o: &OutPipe, floor: Duration) -> Duration {
-    match o.est().min_rtt.get() {
-        None => o.est().srtt / 2,
-        Some(m) => m.saturating_sub(floor / 2),
+/// The one-way delay of a pipe given the nearest path. That one takes half its
+/// round trip there. Another takes as much longer as its forward delay is, if
+/// both are known, else as its round trip is. Without a path of its own it is
+/// half the least round trip, or half the smoothed one before a sample.
+pub(in crate::proto::session) fn owd(
+    o: &OutPipe,
+    nearest: Option<Propagation>,
+    now: Instant,
+) -> Duration {
+    let Some((own, _)) = o.est().propagation(now) else {
+        return o.path_base().unwrap_or_else(|| o.path_rtt()) / 2;
+    };
+    let nearest = nearest.unwrap_or(own);
+    let half = nearest.rtt / 2;
+    if let (Some(there), Some(least)) = (own.forward, nearest.forward) {
+        let more = Duration::from_nanos(there.abs_diff(least));
+        return if there < least {
+            half.saturating_sub(more)
+        } else {
+            half.saturating_add(more)
+        };
     }
+    own.rtt.saturating_sub(nearest.rtt.min(own.rtt) / 2)
 }
 
 impl SessionCore {
@@ -375,7 +434,10 @@ impl SessionCore {
     pub(in crate::proto::session) fn views(&self) -> std::cell::Ref<'_, Views> {
         let tiers = self.mp().tiers();
         let generation = tiers.view_generation;
-        if tiers.views.borrow().generation != Some(generation) {
+        let stands = |v: &Views| {
+            v.generation == Some(generation) && v.until.is_none_or(|until| self.now < until)
+        };
+        if !stands(&tiers.views.borrow()) {
             let mut v = tiers.views.borrow_mut();
             #[cfg(all(feature = "test-hooks", feature = "tokio", not(loom)))]
             self.count_work(|mut work| {
@@ -390,7 +452,8 @@ impl SessionCore {
         {
             let mut fresh = Views::default();
             self.build_views(&mut fresh);
-            fresh.generation = v.generation;
+            // Confirmed since, a path stands longer.
+            (fresh.generation, fresh.until) = (v.generation, v.until);
             debug_assert_eq!(
                 *v, fresh,
                 "pipe views out of date: a change did not advance the view generation"
@@ -400,31 +463,27 @@ impl SessionCore {
     }
 
     fn build_views(&self, v: &mut Views) {
-        v.owd_floor = self
-            .atts
-            .outs()
-            .filter(|x| x.is_live())
-            .filter_map(|x| x.est().min_rtt.get())
-            .min()
-            .unwrap_or_default();
+        (v.nearest, v.until) = (None, None);
+        for o in self.atts.outs().filter(|x| x.is_live()) {
+            let Some((path, valid)) = o.est().propagation(self.now) else {
+                continue;
+            };
+            v.until = v.until.into_iter().chain([valid.expires]).min();
+            if v.nearest.is_none_or(|n| path.rtt < n.rtt) {
+                v.nearest = Some(path);
+            }
+        }
         let any = |c: Class| self.atts.iter().any(|a| c.usable(a));
-        let settled = any(Class {
-            standby: false,
-            probation_ok: false,
-        }) || any(Class {
-            standby: true,
-            probation_ok: false,
-        });
-        let probation_ok = !settled;
-        let standby = !any(Class {
-            standby: false,
-            probation_ok,
-        });
-        let class = Class {
-            standby,
-            probation_ok,
-        };
-        v.class = any(class).then_some(class);
+        v.class = [(false, false), (true, false), (true, true)]
+            .into_iter()
+            .flat_map(|(probation_ok, unproven_ok)| {
+                [false, true].map(|standby| Class {
+                    standby,
+                    probation_ok,
+                    unproven_ok,
+                })
+            })
+            .find(|&class| any(class));
         v.usable.clear();
         v.tiers.clear();
         if let Some(class) = v.class {
@@ -444,7 +503,7 @@ impl SessionCore {
                     .iter()
                     .filter_map(|&i| {
                         let a = self.atts.at(i);
-                        Some((owd(a.out()?, v.owd_floor), a.id(), i))
+                        Some((owd(a.out()?, v.nearest, self.now), a.id(), i))
                     })
                     .min()
                     .map_or(v.usable[start], |(_, _, i)| i);
@@ -475,7 +534,7 @@ impl SessionCore {
                 a.health().is_some_and(|h| h.exclusion.send),
                 a.standby(),
                 a.send_tier(),
-                owd(o, v.owd_floor),
+                owd(o, v.nearest, self.now),
                 a.id(),
             )
         };
@@ -498,7 +557,8 @@ impl SessionCore {
             return Backlog::default();
         };
         let session_room = self.streams.send_flow().room();
-        let fresh = l.ready_below(8).min(session_room);
+        let ready = l.ready_below(8);
+        let fresh = ready.min(session_room);
         let (marks, waits) = l.oldest();
         // Ready data waits from when session credit last arrived at the
         // earliest.
@@ -507,6 +567,7 @@ impl SessionCore {
             .map(|t| self.streams.send_flow().credit_at.map_or(t, |c| c.max(t)));
         let datagrams = &self.dgram().send;
         Backlog {
+            restricted: l.restricted_within(fresh, ready, self.streams.queue().keys()),
             bytes: (fresh + l.lost()).saturating_add(datagrams.bytes()),
             oldest: marks
                 .into_iter()
@@ -541,6 +602,7 @@ impl SessionCore {
     fn cascade(&self, backlog: Backlog) -> Cascade {
         Cascade {
             offered: backlog.bytes,
+            restricted: backlog.restricted,
             oldest: backlog.oldest,
             now: self.now,
             d: self.overflow_delay(),
@@ -551,26 +613,31 @@ impl SessionCore {
     /// `Q_t` and `R_t` of a usable tier, and when it last became eligible
     /// unless it is the most-preferred one (`first`).
     fn tier_load(&self, views: &Views, t: &TierView, first: bool) -> TierLoad {
-        let (mut queued, mut rate) = (0u64, 0u64);
-        // Under `session-affinity` a tier consists of its active pipe only:
-        // the other pipes, which carry nothing, count neither in Q_t nor in
-        // R_t.
-        let only = [t.active];
-        let pipes = match self.config.scheduling.scheduler {
-            Scheduler::SessionAffinity => &only[..],
-            _ => views.pipes(t),
+        let (mut queued, mut rate, mut unknown) = (0u64, 0u64, false);
+        let known = |o: &OutPipe| {
+            let service = self.route_service(o);
+            service.known.then(|| u64_sat(service.rate))
         };
+        // Keep the active contribution separately for constrained demand.
+        let active = self.atts.at(t.active).out().expect("active pipe");
+        let pipes = views.pipes(t);
         for &i in pipes {
             if let Some(o) = self.atts.at(i).out() {
                 // Q_p of tier saturation: what is known committed, with no
                 // allowance for a pipe that merely refuses bytes: "not
                 // writable" is not saturation.
                 queued += o.queued();
-                rate = rate.saturating_add(o.est().rate.max(1));
+                let service = known(o);
+                unknown |= service.is_none();
+                rate = rate.saturating_add(service.unwrap_or(0));
             }
         }
         TierLoad {
             priority: t.priority,
+            unknown,
+            active_rate: known(active).unwrap_or(0),
+            active_unknown: known(active).is_none(),
+            active_queue: active.queued(),
             queued,
             rate,
             since: (!first).then(|| self.eligible_since(t.priority)).flatten(),
@@ -623,7 +690,7 @@ impl SessionCore {
         self.atts
             .iter()
             .filter(|a| class.usable(a) && a.send_tier() == tier)
-            .filter_map(|a| Some((views.owd(a.out()?), a.id())))
+            .filter_map(|a| Some((views.owd(a.out()?, self.now), a.id())))
             .min()
             .map(|(_, id)| id)
     }
@@ -675,36 +742,52 @@ impl SessionCore {
     /// eligible only because data waited too long takes data only while no
     /// pipe of a more-preferred tier can take bytes.
     pub(in crate::proto::session) fn takes(&self, gate: &Gate, a: &Attachment) -> bool {
+        self.takes_work(gate, a, None, 0)
+    }
+
+    pub(super) fn takes_work(
+        &self,
+        gate: &Gate,
+        a: &Attachment,
+        key: Option<super::StreamKey>,
+        need: u64,
+    ) -> bool {
         if !gate.admits(a) {
             return false;
         }
         let tier = a.send_tier();
-        if tier <= gate.fed {
+        let active = need == 0
+            && key.is_some_and(|k| matches!(self.policy_for(k), Scheduler::SessionAffinity));
+        if tier <= if active { gate.active_fed } else { gate.fed } {
             return true;
         }
-        let sa = matches!(self.config.scheduling.scheduler, Scheduler::SessionAffinity);
-        let open = |b: &Attachment| b.out().is_some_and(OutPipe::stream_open);
-        let views = self.views();
-        if views.class() != Some(gate.class()) {
-            // A gate of an earlier moment of the same decision.
-            return !self.atts.iter().any(|b| {
-                gate.usable(b)
-                    && b.send_tier() < tier
-                    && (!sa || self.tier_active(gate.class(), b.send_tier()) == Some(b.id()))
-                    && open(b)
-            });
+        !self.atts.iter().any(|b| {
+            if !gate.usable(b) || b.send_tier() >= tier {
+                return false;
+            }
+            let Some(k) = key else {
+                return b.out().is_some_and(OutPipe::stream_open);
+            };
+            if need > 0 {
+                return self.resend_room(b, k) >= need;
+            }
+            (!active || self.active_for(gate, b.send_tier(), k) == Some(b.id()))
+                && self.stream_open_on(b, k)
+        })
+    }
+
+    pub(super) fn active_for(&self, gate: &Gate, tier: u64, key: super::StreamKey) -> Option<u64> {
+        let id = self.tier_active(gate.class(), tier)?;
+        if !self.lane_blocked_for(id, key) {
+            return Some(id);
         }
-        !views
-            .tiers()
+        let views = self.views();
+        self.atts
             .iter()
-            .take_while(|t| t.priority < tier)
-            .any(|t| {
-                if sa {
-                    open(self.atts.at(t.active))
-                } else {
-                    views.pipes(t).iter().any(|&i| open(self.atts.at(i)))
-                }
-            })
+            .filter(|a| gate.usable(a) && a.send_tier() == tier && self.stream_open_on(a, key))
+            .filter_map(|a| Some((views.owd(a.out()?, self.now), a.id())))
+            .min()
+            .map(|(_, id)| id)
     }
 
     /// Whether the tier of an attachment's outbound pipe is saturated now.
@@ -737,7 +820,6 @@ impl SessionCore {
         let backlog = self.waiting_data();
         // The moment each eligible tier became eligible (the age test of
         // the tiers after the most-preferred one).
-        let mut since = std::mem::take(&mut self.mp_mut().tiers_mut().wait);
         let mut seen = std::mem::take(&mut self.mp_mut().tiers_mut().seen);
         seen.clear();
         if class.is_some() {
@@ -746,6 +828,7 @@ impl SessionCore {
                 t.saturated
             });
         }
+        let mut since = std::mem::take(&mut self.mp_mut().tiers_mut().wait);
         since.retain(|&(p, _)| seen.iter().any(|&(q, _)| q == p));
         for &(p, _) in &seen {
             if !since.iter().any(|w| w.0 == p) {
@@ -795,17 +878,20 @@ impl SessionCore {
                 None => {}
             }
         }
-        reports.retain(|r| {
-            if seen.iter().any(|&(p, _)| p == r.priority) {
+        reports.retain_mut(|r| {
+            if seen.iter().any(|&(p, _)| p == r.priority) || now < r.at + SATURATION_EVENTS {
                 return true;
             }
-            if r.saturated {
-                self.events.push_back(CoreEvent::TierSaturation {
-                    priority: r.priority,
-                    saturated: false,
-                });
+            if !r.saturated {
+                return false;
             }
-            false
+            r.saturated = false;
+            r.at = now;
+            self.push_event(CoreEvent::TierSaturation {
+                priority: r.priority,
+                saturated: false,
+            });
+            true
         });
         self.mp_mut().tiers_mut().reports = reports;
     }
@@ -832,7 +918,8 @@ impl SessionCore {
             .filter(|r| {
                 mp.seen
                     .iter()
-                    .any(|&(p, s)| p == r.priority && s != r.saturated)
+                    .find(|&&(p, _)| p == r.priority)
+                    .is_none_or(|&(_, s)| s != r.saturated)
             })
             .map(|r| r.at + SATURATION_EVENTS);
         waits.chain(reports).filter(|&t| t > now).min()
@@ -947,7 +1034,7 @@ impl SessionCore {
         if let Change::Set(l) = &u.liveness {
             l.validate().map_err(PipeError::InvalidOptions)?;
         }
-        if let Change::Set(Some(b)) = &u.quality_band {
+        if let Change::Set(b) = &u.quality_band {
             b.validate().map_err(PipeError::InvalidOptions)?;
         }
         if matches!(u.probation, Change::Set(Some(Cap::Fixed(d))) if d.is_zero()) {
@@ -1047,43 +1134,34 @@ impl SessionCore {
         Some(o)
     }
 
-    /// `RevalidatePipes` / `Revalidate`: the named
-    /// live outbound pipe, or every one, sends a `PIPE_PING` at once (within
-    /// the `PIPE_PING` limit, longest waiting first) and awaits revalidation
-    /// until its acknowledged position reaches it. A pipe already awaiting
-    /// revalidation, or one that is suspect,
-    /// draining or gone, is left as it is.
-    pub fn revalidate_pipes(
-        &mut self,
-        pipe: Option<PipeId>,
-        now: Instant,
-    ) -> Result<(), PipeError> {
+    /// The outbound pipe `pipe` sends a `PIPE_PING` at once (within the
+    /// `PIPE_PING` limit, longest waiting first) and awaits revalidation until
+    /// its acknowledged position reaches it. A pipe already awaiting
+    /// revalidation, or one that is suspect, draining or gone, is left as it
+    /// is.
+    pub fn revalidate_pipe(&mut self, pipe: PipeId, now: Instant) -> Result<(), PipeError> {
         self.tick(now);
         if self.mp.is_none() {
             return Err(PipeError::NotNegotiated);
         }
-        let named = match pipe {
-            Some(p) => {
-                let i = self.att_index(p.0).ok_or(PipeError::UnknownPipe)?;
-                i..i + 1
-            }
-            None => 0..self.atts.len(),
-        };
-        let mut started = false;
-        for i in named {
-            if let Some(o) = self.atts.at_mut(i).out_mut()
-                && o.revalidate(now)
-            {
-                started = true;
-                self.sync_pipe_health(self.atts.at(i).id());
-            }
-        }
-        if started {
-            // Usability changed.
-            self.advance_pick_generation();
-            self.check_standby_takeover();
+        let i = self.att_index(pipe.0).ok_or(PipeError::UnknownPipe)?;
+        if self
+            .atts
+            .at_mut(i)
+            .out_mut()
+            .is_some_and(|o| o.revalidate(now))
+        {
+            self.revalidation_started(pipe.0);
         }
         Ok(())
+    }
+
+    /// Pipe `id` awaits revalidation from now on.
+    pub(in crate::proto::session) fn revalidation_started(&mut self, id: u64) {
+        self.sync_pipe_health(id);
+        // Usability changed.
+        self.advance_pick_generation();
+        self.check_standby_takeover();
     }
 
     /// A revalidation of pipe `id` ends: its `PIPE_PING` was acknowledged,
@@ -1104,7 +1182,9 @@ impl SessionCore {
             && let Some(o) = self.atts.at_mut(i).out_mut()
             && o.cancel_probation()
         {
-            // Disabled while in probation: it ends now.
+            let base = self.backoff_base(self.atts.at(i));
+            let now = self.now;
+            self.update_history(i, |h| h.probation_ended(now, base));
             self.advance_pick_generation();
             self.check_standby_takeover();
         }
@@ -1115,18 +1195,7 @@ impl SessionCore {
     fn change_tier(&mut self, i: usize, f: impl FnOnce(&mut TierState)) {
         let before = effective(self.atts.at(i));
         let hold = self.atts.at(i).tier().hold_sources();
-        let class = |t: &TierState| {
-            (
-                t.receive_priority(),
-                t.receive_standby(),
-                t.requested_status(),
-            )
-        };
-        let previous = class(self.atts.at(i).tier());
         f(self.atts.at_mut(i).tier_mut());
-        if previous != class(self.atts.at(i).tier()) {
-            self.tuning_path_changed();
-        }
         if self.atts.at(i).tier().hold_sources() != hold {
             self.views_changed();
         }
@@ -1276,7 +1345,6 @@ impl SessionCore {
                 && class.is_some_and(|c| c.standby() && c.usable(a));
             if want != a.tier().takeover() {
                 self.atts.at_mut(i).tier_mut().set_takeover(want);
-                self.tuning_path_changed();
                 self.request_status(i);
             }
         }
@@ -1288,7 +1356,7 @@ impl SessionCore {
     /// RTT: 4 x `smoothed_rtt` for a path without history, max(1 s, 4 x
     /// `smoothed_rtt`) otherwise; `None` when probation is disabled.
     fn probation_base(&self, a: &Attachment) -> Option<Duration> {
-        let srtt = a.out()?.est().srtt;
+        let srtt = a.out()?.path_rtt();
         match a.tier().probation().or(self.config.scheduling.probation)? {
             Cap::Fixed(d) => Some(d),
             Cap::Auto if self.history(a).trouble() => Some(PROBATION_FLOOR.max(srtt * 4)),
@@ -1299,7 +1367,7 @@ impl SessionCore {
     /// The base of the 10 x base windows of the backoff: always with the
     /// 1 s floor.
     fn backoff_base(&self, a: &Attachment) -> Duration {
-        let srtt = a.out().map_or_else(Duration::default, |o| o.est().srtt);
+        let srtt = a.out().map_or_else(Duration::default, OutPipe::path_rtt);
         match a.tier().probation().or(self.config.scheduling.probation) {
             Some(Cap::Fixed(d)) => d,
             _ => PROBATION_FLOOR.max(srtt * 4),
@@ -1310,13 +1378,10 @@ impl SessionCore {
     /// min(base x 2^k, max(base, 2 x `U_max`)), with the base of now, and
     /// without the uptime cap while no uptime was observed.
     pub(in crate::proto::session) fn probation_end(&self, a: &Attachment) -> Option<Instant> {
-        let (started, k) = a.out()?.probation()?;
+        let (started, k, uptime) = a.out()?.probation()?;
         let base = self.probation_base(a)?;
         let backoff = base.checked_mul(1 << k);
-        let cap = self
-            .history(a)
-            .u_max()
-            .map(|u| base.max(u.saturating_mul(2)));
+        let cap = uptime.map(|u| base.max(u.saturating_mul(2)));
         let length = match (backoff, cap) {
             (Some(b), Some(c)) => Some(b.min(c)),
             (b, c) => b.or(c),
@@ -1374,14 +1439,14 @@ impl SessionCore {
         if self.atts.at(i).out().is_none() {
             return;
         }
-        let k = self.update_history(i, History::next_k);
-        let a = self.atts.at(i);
-        let enabled = self.probation_base(a).is_some();
-        // An ACTIVE period that begins once the path has history counts
-        // for the uptime cap.
-        let counted = self.history(a).trouble();
+        let history = self.update_history(i, |h| h.begin(now));
+        let enabled = self.probation_base(self.atts.at(i)).is_some();
         if let Some(o) = self.atts.at_mut(i).out_mut() {
-            o.start_probation(k, enabled, counted, now);
+            o.start_probation(history, enabled, now);
+        }
+        if !enabled {
+            let base = self.backoff_base(self.atts.at(i));
+            self.update_history(i, |h| h.probation_ended(now, base));
         }
     }
 
@@ -1452,7 +1517,7 @@ impl SessionCore {
             if own {
                 o.history_mut().decay(!busy, now);
             }
-            let every = o.est().srtt.max(PROBATION_PROBE);
+            let every = o.path_rtt().max(PROBATION_PROBE);
             o.probation_probe(every, now);
         }
         // The fate groups: quiet while no pipe of the group is suspect or
@@ -1474,7 +1539,7 @@ impl SessionCore {
 
     /// Forgets the probation history of fate groups that no attachment
     /// uses any more once it no longer matters (a suspicion would start
-    /// over at k = 0), and keeps at most the attachment envelope such groups (the
+    /// over at k = 0), and keeps at most the attachment limit such groups (the
     /// most recent), so that a peer cycling through fate groups cannot
     /// grow the state.
     fn prune_fate_history(&mut self, now: Instant) {
@@ -1527,52 +1592,8 @@ impl SessionCore {
     ) -> Option<Instant> {
         let o = a.out().filter(|o| o.is_live())?;
         let end = self.probation_end(a)?;
-        let probe = o.next_probation_probe(o.est().srtt.max(PROBATION_PROBE), now);
+        let probe = o.next_probation_probe(o.path_rtt().max(PROBATION_PROBE), now);
         Some(end.min(probe))
-    }
-
-    // ---- spread-round-robin ------------------------------------------------------------
-
-    /// Whether a pipe is a candidate of `spread-round-robin` and
-    /// `spread-rate-weighted` at an opportunity in `tier`: eligible, in
-    /// the tier, and writable.
-    fn rr_candidate(gate: &Gate, tier: u64, a: &Attachment) -> bool {
-        gate.admits(a) && a.send_tier() == tier && a.out().is_some_and(OutPipe::stream_open)
-    }
-
-    /// Every candidate of the tier has weight 0: then all count as 1.
-    pub(in crate::proto::session) fn weights_all_zero(&self, gate: &Gate, tier: u64) -> bool {
-        !self
-            .atts
-            .iter()
-            .any(|a| Self::rr_candidate(gate, tier, a) && a.tier().weight() > 0)
-    }
-
-    /// A candidate's weight; `None` for a pipe that is no candidate (a
-    /// weight of 0 excludes a pipe unless every candidate has it).
-    pub(in crate::proto::session) fn candidate_weight(
-        gate: &Gate,
-        tier: u64,
-        a: &Attachment,
-        all_zero: bool,
-    ) -> Option<u64> {
-        let w = if all_zero { 1 } else { a.tier().weight() };
-        (Self::rr_candidate(gate, tier, a) && w > 0).then_some(w)
-    }
-
-    /// The candidates of `spread-round-robin` and `spread-rate-weighted`
-    /// at an opportunity in `tier`, with their weights.
-    pub(in crate::proto::session) fn weighted_candidates(
-        &self,
-        gate: &Gate,
-        tier: u64,
-    ) -> impl Iterator<Item = (&Attachment, &OutPipe, u64)> + '_ {
-        let gate = *gate;
-        let all_zero = self.weights_all_zero(&gate, tier);
-        self.atts.iter().filter_map(move |a| {
-            let w = Self::candidate_weight(&gate, tier, a, all_zero)?;
-            Some((a, a.out()?, w))
-        })
     }
 }
 
@@ -1590,7 +1611,7 @@ fn effective(a: &Attachment) -> (u64, bool, u64) {
 /// | `send_priority`, `send_standby` | follow the peer's latest request, else 0 and available | this value, which wins over the peer's request |
 /// | `receive_priority`, `receive_standby` | request 0 and available again | request this value |
 /// | `weight` | 1 | this value (0 excludes the pipe) |
-/// | `probation`, `liveness`, `quality_band` | follow the session's | this value (`probation` and `quality_band` `None`: off for this pipe) |
+/// | `probation`, `liveness`, `quality_band` | follow the session's | this value (`probation` `None`: off for this pipe) |
 ///
 /// A changed request for the peer's outbound direction is sent as one
 /// `PIPE_STATUS`, only when it differs from the request in force.
@@ -1630,7 +1651,6 @@ pub struct PipeUpdate {
     pub probation: Change<Option<Cap<Duration>>>,
     /// The pipe's own liveness settings, as a whole.
     pub liveness: Change<PipeLiveness>,
-    /// The pipe's own quality band ([`QualityBand`](crate::QualityBand));
-    /// `Set(None)` turns its reports off whatever the session's band is.
-    pub quality_band: Change<Option<crate::QualityBand>>,
+    /// The pipe's own quality band ([`QualityBand`](crate::QualityBand)).
+    pub quality_band: Change<crate::QualityBand>,
 }

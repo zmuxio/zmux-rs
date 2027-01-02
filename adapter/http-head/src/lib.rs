@@ -1,5 +1,6 @@
 //! Request-head handling for the HTTP and WebSocket adapters.
 
+use std::io;
 use std::net::SocketAddr;
 
 use http::{Extensions, HeaderMap, Method, Version};
@@ -61,11 +62,54 @@ pub fn tokens<'a>(headers: &'a HeaderMap, name: &str) -> impl Iterator<Item = &'
         .map(str::trim)
 }
 
+/// The fields that frame a message or belong to one connection.
+const MESSAGE_FIELDS: [&str; 11] = [
+    "host",
+    "content-length",
+    "transfer-encoding",
+    "connection",
+    "keep-alive",
+    "proxy-connection",
+    "upgrade",
+    "te",
+    "trailer",
+    "expect",
+    "early-data",
+];
+
+/// Adds the application's `extra` fields to the `headers` a carrier set on
+/// its request.
+///
+/// # Errors
+///
+/// `InvalidInput`, naming the field, for one that the carrier's request
+/// already has, one of `reserved`, and one that frames the message or
+/// belongs to the connection.
+pub fn add_headers(
+    headers: &mut HeaderMap,
+    extra: &HeaderMap,
+    reserved: &[&str],
+) -> io::Result<()> {
+    for name in extra.keys() {
+        if headers.contains_key(name)
+            || reserved.contains(&name.as_str())
+            || MESSAGE_FIELDS.contains(&name.as_str())
+        {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("the carrier sets the request header {name} itself"),
+            ));
+        }
+    }
+    headers.extend(extra.clone());
+    Ok(())
+}
+
 /// The request was forwarded from TLS early data and requires a 425 response.
 #[derive(Debug, Clone, Copy)]
 pub struct TooEarly;
 
-/// Checks a carrier head before taking a source slot. The peer is the
+/// Checks a carrier head before taking a slot. The peer is the
 /// address of the trusted proxy, if one is present.
 ///
 /// # Errors
@@ -134,6 +178,24 @@ impl InputCheck {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn added_headers_never_replace_the_carriers_own() {
+        let mut own = HeaderMap::new();
+        own.insert("content-type", "application/octet-stream".parse().unwrap());
+        let mut extra = HeaderMap::new();
+        extra.append("x-key", "1".parse().unwrap());
+        extra.append("x-key", "2".parse().unwrap());
+        add_headers(&mut own, &extra, &["x-pair"]).unwrap();
+        assert_eq!(own.get_all("x-key").iter().count(), 2);
+        for name in ["content-type", "x-pair", "host", "content-length"] {
+            let extra = HeaderMap::from_iter([(name.parse().unwrap(), "v".parse().unwrap())]);
+            let e = add_headers(&mut own, &extra, &["x-pair"]).unwrap_err();
+            assert_eq!(e.kind(), io::ErrorKind::InvalidInput);
+            assert!(e.to_string().ends_with(&format!("{name} itself")), "{e}");
+        }
+        assert_eq!(own.keys_len(), 2);
+    }
 
     #[test]
     fn opening_requires_the_fields_of_its_transport() {

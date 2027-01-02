@@ -263,7 +263,7 @@ pub fn refund<L: Limiter + ?Sized>(limiter: Option<&L>, n: u64) {
 /// `datagram_limiter`). Datagram limiting polices and never
 /// shapes: a datagram passes when the direction's limiter grants its whole
 /// payload without waiting (`try_acquire(n, n)`), and is otherwise dropped
-/// and counted (`datagrams_dropped_limit`): on send before it is queued, on
+/// and counted (`dropped_by_receive_limiter`, `send_drops`): on send before it is queued, on
 /// receive before it is queued for the application, always outside the
 /// session's lock (see [`Limiter`]). A grant whose datagram is then not
 /// queued is refunded. Without a limiter (the default) nothing is called;

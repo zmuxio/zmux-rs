@@ -30,7 +30,6 @@ pub(super) const CONTROL: u64 = (size_of::<SessionCore>()
     + size_of::<super::Config>()
     + size_of::<super::Meter>()
     + 4 * size_of::<usize>()
-    + size_of::<super::tuner::Tuner>()
     + Ledger::CONTROL
     + super::pipes::Attachment::CONTROL
     + size_of::<super::mpath::Mp>()
@@ -121,10 +120,10 @@ const LOCAL: usize = 2;
 // entry, but consumes neither receive positions nor receive descriptors.
 const SEND_SLOT: u64 = super::stream::Slab::SEND as u64;
 
-// Price from the immutable offer. A single-pipe session needs neither
+// `multipath`: whether the session offered it. A single-pipe session needs neither
 // the multipath indexes nor the retained ACK, loss and copy directories.
-pub(super) fn send_price(config: &super::Config) -> u64 {
-    if config.offers_multipath() {
+pub(super) fn send_price(multipath: bool) -> u64 {
+    if multipath {
         SEND_SLOT + super::stream::Slab::MULTIPATH as u64
     } else {
         SEND_SLOT
@@ -304,7 +303,6 @@ pub(super) struct ReceiveCredit {
     // Admission work can move to the reader or loan allocator. It remains
     // unavailable to a writer for the lifetime of this endpoint.
     fixed: u64,
-    descriptor_capacity: u64,
     grant: Reservation,
     #[cfg(all(feature = "tokio", not(loom)))]
     transport: Option<Reservation>,
@@ -331,9 +329,6 @@ impl Drop for ReceiveCredit {
                 g.unspent_progress_workspace -= RECEIVE_FIXED - CONTROL - Store::BASE_COST;
                 g.carrier_committed -= self.fixed - RECEIVE_FIXED;
             });
-        self.grant
-            .domain()
-            .descriptor_capacity(self.descriptor_capacity, 0);
     }
 }
 
@@ -353,13 +348,6 @@ impl ReceiveCredit {
             return Ok(());
         }
         Err(epoch)
-    }
-
-    pub(super) fn set_descriptor_capacity(&mut self, capacity: u64) {
-        self.grant
-            .domain()
-            .descriptor_capacity(self.descriptor_capacity, capacity);
-        self.descriptor_capacity = capacity;
     }
 
     pub(super) fn admit(
@@ -408,7 +396,6 @@ impl ReceiveCredit {
         Ok((
             Self {
                 fixed,
-                descriptor_capacity: 0,
                 grant,
                 #[cfg(all(feature = "tokio", not(loom)))]
                 transport,
@@ -545,7 +532,7 @@ impl SessionCore {
             .map(|credit| credit.grant.domain())
     }
 
-    pub(super) fn memory_stats(&self, stats: &super::SessionStats) -> crate::SessionMemory {
+    pub(crate) fn memory_stats(&self) -> crate::SessionMemory {
         let Some(credit) = &self.receive_credit else {
             return crate::SessionMemory::default();
         };
@@ -587,22 +574,24 @@ impl SessionCore {
                 .saturating_sub(writes.committed),
             carrier_committed: carrier,
             carrier_backing: growth,
-            send_buffered: stats.send_buffered,
-            recv_buffered: stats.recv_buffered,
-            retained: stats.retained,
+            send_buffered: send.buffered,
+            recv_buffered: recv.buffered,
+            retained: self
+                .mp
+                .as_ref()
+                .map_or(0, |mp| mp.retained() - mp.preamble_in_flight),
             preamble_unsent: send.preamble_unsent,
             preamble_in_flight: self.mp.as_ref().map_or(0, |mp| mp.preamble_in_flight),
             flight_bytes: self.mp.as_ref().map_or(0, |mp| mp.retained()),
             outstanding_credit: recv
                 .unsettled(recv.limit_sent)
                 .saturating_sub(recv.buffered),
-            datagram_send_bytes: d.held_send_bytes() as u64,
+            datagram_send_bytes: d.held_send().bytes as u64,
             datagram_receive_bytes: d.index.total as u64,
             datagram_backing: writes.packet_roots,
             datagram_receive_entries: d.index.entries,
-            receive_descriptor_capacity: credit.descriptor_capacity,
             datagram_metadata: d.index.entries * Self::RECV_METADATA as u64
-                + (d.held_send_items() * size_of::<super::OutDatagram>()) as u64,
+                + (d.held_send().items * size_of::<super::OutDatagram>()) as u64,
             capsule_backing: d.capsule_bytes as u64,
             loaned: writes.loaned,
         }
@@ -757,11 +746,11 @@ impl SessionCore {
         }
         let credit = self.receive_credit.as_ref()?;
         let cost = if dir == super::Dir::Uni {
-            send_price(&self.config)
+            send_price(self.multipath_offered())
         } else if credit.directions.reusable() == 0 {
-            direction_price(send_price(&self.config))
+            direction_price(send_price(self.multipath_offered()))
         } else {
-            private_price(send_price(&self.config))
+            private_price(send_price(self.multipath_offered()))
         };
         Some((epoch, cost))
     }
@@ -770,20 +759,20 @@ impl SessionCore {
         self.receive_credit.as_ref().is_some_and(|credit| {
             if dir == super::Dir::Uni {
                 return self.streams.slot_counts().0 == 0
-                    && self.impossible_grant(send_price(&self.config));
+                    && self.impossible_grant(send_price(self.multipath_offered()));
             }
             // A live local slot can be independently returned and reused.
             credit.directions.slots[LOCAL] == 0
                 && self.impossible_grant(if credit.directions.reusable() == 0 {
-                    direction_price(send_price(&self.config))
+                    direction_price(send_price(self.multipath_offered()))
                 } else {
-                    private_price(send_price(&self.config))
+                    private_price(send_price(self.multipath_offered()))
                 })
         })
     }
 
     pub(super) fn reserve_local_slot(&mut self, dir: super::Dir) -> bool {
-        let cost = send_price(&self.config);
+        let cost = send_price(self.multipath_offered());
         self.receive_credit.as_mut().is_none_or(|credit| match dir {
             super::Dir::Bidi => credit.open_direction(cost),
             super::Dir::Uni => credit
@@ -794,7 +783,7 @@ impl SessionCore {
 
     /// Extends the receive commitment before granting more peer slots.
     pub(super) fn reserve_peer_directions(&mut self, [bidi, uni]: [u64; 2]) -> bool {
-        let cost = send_price(&self.config);
+        let cost = send_price(self.multipath_offered());
         self.receive_credit.as_mut().is_none_or(|credit| {
             let old = credit.directions.slots;
             credit
@@ -829,7 +818,7 @@ impl SessionCore {
         let target = target
             .min(super::config::MAX_STREAM_CREDIT.saturating_sub(remote.discarded))
             .max(older);
-        let cost = send_price(&self.config);
+        let cost = send_price(self.multipath_offered());
         let limit = self.receive_credit.as_mut().map_or(target, |credit| {
             let epoch = credit.grant.release_epoch();
             #[cfg(all(any(feature = "tokio", feature = "blocking"), not(loom)))]
@@ -848,7 +837,7 @@ impl SessionCore {
     }
 
     pub(super) fn release_local_slot(&mut self, dir: super::Dir) {
-        let cost = send_price(&self.config);
+        let cost = send_price(self.multipath_offered());
         if let Some(credit) = &mut self.receive_credit {
             let release =
                 (dir == super::Dir::Bidi).then(|| (LOCAL, credit.directions.slots[LOCAL] - 1));
@@ -859,7 +848,7 @@ impl SessionCore {
     }
 
     pub(super) fn release_peer_receive(&mut self, d: usize) {
-        let cost = send_price(&self.config);
+        let cost = send_price(self.multipath_offered());
         if let Some(credit) = &mut self.receive_credit {
             let keep = self.streams.committed_peer_direction(d);
             credit
@@ -976,9 +965,9 @@ impl SessionCore {
             let mut need = u64::MAX;
             if self.memory_opener || credit.streams_blocked_at.iter().any(Option::is_some) {
                 need = if credit.directions.reusable() > 0 {
-                    private_price(send_price(&self.config))
+                    private_price(send_price(self.multipath_offered()))
                 } else {
-                    direction_price(send_price(&self.config))
+                    direction_price(send_price(self.multipath_offered()))
                 };
             }
             if credit.blocked_at.is_some() {
@@ -1930,13 +1919,13 @@ mod tests {
         )
         .unwrap();
         let advertised = 2 * MIN_INITIAL;
-        core.grow_session_window(advertised, None);
+        core.grow_session_window(advertised);
         let (generation, _) = core.take_window_increase().unwrap();
         core.answer_window_increase(generation, true);
         let granted = core.reserve_receive_credit(advertised);
         assert_eq!(granted, advertised);
         core.streams.max_data_written(granted);
-        core.grow_session_window(2 * advertised, None);
+        core.grow_session_window(2 * advertised);
         let (stale, _) = core.take_window_increase().unwrap();
 
         ledger.set_limit(Some(ledger.snapshot().used));
@@ -2141,7 +2130,7 @@ mod turnover {
             budget.set_limit(Some(limit));
             let origin = core.now;
             if !fixed {
-                core.grow_session_window(WINDOW, None);
+                core.grow_session_window(WINDOW);
                 assert_eq!(core.streams.recv_flow().window, WINDOW);
                 core.streams.max_data_written(WINDOW);
                 core.streams.max_data_settled(false);
@@ -2156,7 +2145,7 @@ mod turnover {
                 let now = origin + Duration::from_millis(100 * round);
                 core.tick(now);
                 if !fixed {
-                    core.grow_session_window(WINDOW + 1, None);
+                    core.grow_session_window(WINDOW + 1);
                 }
                 assert_eq!(core.streams.recv_flow().window, WINDOW);
                 let frame = crate::proto::frame::Stream {
@@ -2170,7 +2159,7 @@ mod turnover {
                 core.on_stream(frame, 0x08, now, None).unwrap();
                 assert_eq!(core.streams.recv_flow().held, 0);
                 assert!(core.max_data_ready());
-                let wanted = core.session_credit_value(now);
+                let wanted = core.session_credit_value();
                 let credit = core.reserve_receive_credit(wanted);
                 assert_eq!(credit, WINDOW + round * RECORD);
                 assert_eq!(limit - budget.used(), 1);
@@ -2214,7 +2203,7 @@ mod turnover {
             + turn
             + 1;
         budget.set_limit(Some(limit));
-        small.grow_session_window(WINDOW, None);
+        small.grow_session_window(WINDOW);
         assert_eq!(small.streams.recv_flow().window, WINDOW);
         assert_eq!(limit - budget.used(), Store::DIRECTION_COST + turn + 1);
         large.credit_received(RECORD, RECORD, 0);
@@ -2231,10 +2220,10 @@ mod turnover {
             - Store::cost(WINDOW)
             + 1;
         budget.set_limit(Some(new_limit));
-        small.grow_session_window(WINDOW + 1, None);
+        small.grow_session_window(WINDOW + 1);
         assert_eq!(small.streams.recv_flow().window, WINDOW + 1);
         large.reclaim_receive_space(true);
-        small.grow_session_window(WINDOW + 1 + 16382, None);
+        small.grow_session_window(WINDOW + 1 + 16382);
         assert_eq!(small.streams.recv_flow().window, WINDOW + 1 + 16382);
         assert_eq!(budget.snapshot().sequence, 0);
     }
@@ -2260,9 +2249,9 @@ mod turnover {
         let target = INITIAL + 7;
         let allowance = Store::cost(target + cap) - Store::cost(INITIAL);
         limit.store(i64::try_from(allowance).unwrap(), Ordering::Relaxed);
-        core.grow_session_window(WINDOW, None);
+        core.grow_session_window(WINDOW);
         assert_eq!(core.window_growth(), 0);
-        core.grow_session_window(target, None);
+        core.grow_session_window(target);
         assert_eq!(core.streams.recv_flow().held, 0);
         assert_eq!(core.streams.recv_flow().released, paid);
         assert_eq!(core.streams.recv_flow().window, target);
@@ -2282,20 +2271,17 @@ mod turnover {
         let mut cfg = config();
         cfg.hooks.allow_connection_window_increase = Some(WindowIncrease::new(|_| true));
         let mut core = receiver(&budget, cfg, RECORD);
-        core.streams
-            .session_tuner()
-            .prepare_trial(INITIAL, core.now);
         let entry = budget.used();
         let limit =
             entry + Store::DIRECTION_COST + Store::cost(WINDOW + RECORD) - Store::cost(INITIAL) + 1;
         budget.set_limit(Some(limit));
-        core.grow_session_window(WINDOW + 1, None);
+        core.grow_session_window(WINDOW + 1);
         assert!(core.take_window_increase().is_none());
-        core.grow_session_window(WINDOW, Some(super::super::credit::TrialOwner::Session));
+        core.grow_session_window(WINDOW);
         budget.set_limit(Some(limit - 1));
         assert!(core.take_window_increase().is_none());
         budget.set_limit(Some(limit));
-        core.grow_session_window(WINDOW, Some(super::super::credit::TrialOwner::Session));
+        core.grow_session_window(WINDOW);
         let (generation, delta) = core.take_window_increase().unwrap();
         assert_eq!(delta, WINDOW - INITIAL);
         // Leave room for turnover but no optional positions until retry.
@@ -2307,11 +2293,9 @@ mod turnover {
         assert_eq!(core.window_growth(), 0);
         assert!(core.take_window_increase().is_none());
         assert_eq!(budget.used(), entry);
-        assert!(!core.streams.recv_flow().tuner.validating());
         assert!(core.growth_wait().is_some());
         budget.set_limit(Some(limit));
         core.tick(core.now);
-        assert!(core.streams.recv_flow().tuner.validating());
         assert_eq!(core.window_growth(), delta);
         assert_eq!(budget.snapshot().sequence, 0);
     }

@@ -173,6 +173,7 @@ impl Rig {
             cum: pos,
             round: self.round,
             round_end,
+            held: false,
             floor: MAD,
             topology: self.topology,
             generation: self.generation,
@@ -555,6 +556,7 @@ fn a_coarse_advance_discards_the_open_window() {
         cum,
         round,
         round_end,
+        held: false,
         floor: MAD,
         topology: 0,
         generation: 0,
@@ -719,7 +721,9 @@ mod session {
     /// data, and what the session's credit and local limits make of them.
     #[test]
     fn the_load_of_a_closing_window() {
-        use DeliveryLoad::{ApplicationLimited, Backlogged, CreditLimited, Unknown};
+        use DeliveryLoad::{
+            ApplicationLimited, Backlogged, CreditLimited, LocallyLimited, Unknown,
+        };
         let mut s = rig();
         let waiting = s.streams.send_flow().buffered;
         assert!(waiting > 0, "the fixture's stream has data written");
@@ -730,41 +734,30 @@ mod session {
             (Limits::RESTRICTED, true, Unknown),
             (Limits::CREDIT, true, CreditLimited),
             (Limits::BUBBLE, true, Unknown),
+            (Limits::LOCAL, true, LocallyLimited),
+            (Limits::LOCAL | Limits::BUBBLE, true, Unknown),
+            (Limits::LOCAL | Limits::CREDIT, true, CreditLimited),
             (Limits::BUBBLE | Limits::CREDIT, true, CreditLimited),
         ];
         for (limits, carried, want) in waits {
             assert_eq!(
-                s.delivery_load(0, limits, carried),
+                s.delivery_load(limits, carried),
                 want,
                 "{limits:?} {carried}"
             );
         }
         // Nothing waits: the bubble counts.
         s.streams.send_flow_mut().buffered = 0;
-        assert_eq!(s.delivery_load(0, Limits::BUBBLE, true), ApplicationLimited);
+        assert_eq!(s.delivery_load(Limits::BUBBLE, true), ApplicationLimited);
         assert_eq!(
-            s.delivery_load(0, Limits::BUBBLE | Limits::CREDIT, true),
+            s.delivery_load(Limits::BUBBLE | Limits::CREDIT, true),
             CreditLimited
         );
         // Exhausted session credit with data waiting outranks the limits.
         s.streams.send_flow_mut().buffered = waiting;
         let flow = s.streams.send_flow_mut();
         flow.used = flow.max;
-        assert_eq!(s.delivery_load(0, Limits::NONE, true), CreditLimited);
-        s.streams.send_flow_mut().used = 0;
-        // The pipe's own rate bound is a local limit, so is pacing.
-        s.out_mut(0).unwrap().est_mut().set_rate_lo(Some(1000));
-        assert_eq!(
-            s.delivery_load(0, Limits::NONE, true),
-            DeliveryLoad::LocallyLimited
-        );
-        s.out_mut(0).unwrap().est_mut().set_rate_lo(None);
-        Arc::make_mut(&mut s.config).test_hooks.unpaced = false;
-        assert!(s.paced(s.out_ref(0).unwrap()));
-        assert_eq!(
-            s.delivery_load(0, Limits::NONE, true),
-            DeliveryLoad::LocallyLimited
-        );
+        assert_eq!(s.delivery_load(Limits::NONE, true), CreditLimited);
     }
 
     /// Redundant copies neither prove nor disprove a backlog: the frames of a
@@ -783,6 +776,7 @@ mod session {
             len: 100,
             fin: false,
             copy,
+            trial: false,
         };
         let log = s.mp_mut().batch_mut();
         log.txlog.push((0, frame(0, false)));
@@ -815,7 +809,7 @@ mod session {
                 paced: true,
             });
             out.batch_sent(0, 1000, 1, Some(1000), 0);
-            out.mp_batch_sent(0, true, None, at);
+            out.mp_batch_sent(0, true, None, at, &[]);
         }
     }
 
@@ -892,14 +886,14 @@ mod session {
             .ack_delivery()
             .expect("a window");
         let now = s.now;
-        assert!(s.out_mut(0).unwrap().suspect(now));
+        assert!(s.out_mut(0).unwrap().suspect(now, now));
         let mut recovered = None;
         for k in 1..80u64 {
             let at = now + times(MS * 5, k);
             s.tick(at);
             let out = s.out_mut(0).unwrap();
             out.batch_sent(0, 1000, 1, Some(1000), 0);
-            out.mp_batch_sent(0, true, None, at);
+            out.mp_batch_sent(0, true, None, at, &[]);
             let pos = (out.acked() + 1000).min(out.sent_on(0));
             let active = out.public_state() == crate::OutboundState::Active;
             s.process_ack(0, 0, pos, Duration::ZERO, None, at);
@@ -936,13 +930,13 @@ fn bubbles_keep_the_last_moment_of_each_kind() {
     // acknowledgement of everything or of all but the newest bytes.
     for run in 0..4_u32.pow(STEPS) {
         let mut bubbles = Bubbles::default();
-        let (mut app, mut credit) = (None, None);
+        let (mut app, mut credit) = (0, 0);
         let (mut sent, mut left) = (0_u64, run);
         let (mut last, mut acked) = (0, 0);
         for _ in 0..STEPS {
             match left % 4 {
                 kind @ (0 | 1) => {
-                    *if kind == 1 { &mut credit } else { &mut app } = Some(sent);
+                    *if kind == 1 { &mut credit } else { &mut app } = sent;
                     bubbles.end(sent, kind == 1);
                     last = sent;
                     sent += 10;
@@ -950,21 +944,18 @@ fn bubbles_keep_the_last_moment_of_each_kind() {
                 behind => {
                     let pos = sent.saturating_sub((behind - 2).into());
                     let pos = pos.saturating_sub(u64::from(behind == 3) * 14);
-                    app = app.filter(|&at| pos < at);
-                    credit = credit.filter(|&at| pos < at);
-                    bubbles.acked(pos);
-                    acked = pos;
+                    acked = acked.max(pos);
                 }
             }
             left /= 4;
             let mut limits = Limits::NONE;
-            if app.is_some() {
+            if acked < app {
                 limits |= Limits::BUBBLE;
             }
-            if credit.is_some() {
+            if acked < credit {
                 limits |= Limits::CREDIT;
             }
-            assert_eq!(bubbles.limits(), limits, "run {run}");
+            assert_eq!(bubbles.limits(acked), limits, "run {run}");
             assert_eq!(bubbles.hold(acked), acked <= last, "run {run}");
         }
     }

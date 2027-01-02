@@ -11,6 +11,7 @@ const FRAMES: u64 = 6;
 const JOIN_DECISION: u64 = 7;
 const PROOF: u64 = 8;
 const KEY_SHARE: u64 = 9;
+const REPLACES: u64 = 10;
 
 /// A varint inside a payload: value and encoded length. Running out comes before
 /// non-shortest.
@@ -124,6 +125,15 @@ impl JoinPipe {
     }
 }
 
+/// The replaces item: exactly one Pipe ID.
+fn parse_replaces(value: &[u8]) -> Result<u64, Error> {
+    let (id, used) = get_item_varint(value)?;
+    if used != value.len() {
+        return Err(Error::TlvTruncated);
+    }
+    Ok(id)
+}
+
 fn check_known_value(kind: u64, value: &[u8]) -> Result<(), Error> {
     match kind {
         CREDENTIALS => parse_credential(value).map(|_| ()),
@@ -134,6 +144,7 @@ fn check_known_value(kind: u64, value: &[u8]) -> Result<(), Error> {
             _ => Err(Error::BadField),
         },
         KEY_SHARE => get_item_varint(value).map(|_| ()),
+        REPLACES => parse_replaces(value).map(|_| ()),
         _ => Ok(()),
     }
 }
@@ -262,6 +273,12 @@ impl Payload {
         Some((group, &value[used..]))
     }
 
+    /// The attachment a Join Hello offers to give up for the new one.
+    #[must_use]
+    pub fn replaces(&self) -> Option<u64> {
+        parse_replaces(self.value(REPLACES)?).ok()
+    }
+
     /// The join decision: `true` accepts.
     #[must_use]
     pub fn join_accepted(&self) -> Option<bool> {
@@ -338,10 +355,23 @@ pub struct CredentialEntry<'a> {
     pub credential: &'a [u8],
 }
 
-pub(super) const JOIN_HELLO_KNOWN: &[u64] = &[JOIN_PIPE, FRAMES, KEY_SHARE];
+pub(super) const JOIN_HELLO_KNOWN: &[u64] = &[JOIN_PIPE, FRAMES, KEY_SHARE, REPLACES];
 pub(super) const JOIN_REPLY_KNOWN: &[u64] = &[FRAMES, JOIN_DECISION, KEY_SHARE];
-/// The type of the key share item, the last of a Hello's and a Reply's known types.
+/// The type of the key share item.
 pub(super) const KEY_SHARE_ITEM: u64 = KEY_SHARE;
+
+/// Where the key share item goes among the encoded items of `payload`, which
+/// come in type order.
+pub(super) fn key_share_position(payload: &[u8]) -> usize {
+    let mut rest = payload;
+    while let Ok((kind, _, after)) = next_item(rest) {
+        if kind > KEY_SHARE {
+            break;
+        }
+        rest = after;
+    }
+    payload.len() - rest.len()
+}
 pub(super) const JOIN_HELLO_REQUIRED: u64 = JOIN_PIPE;
 pub(super) const JOIN_REPLY_REQUIRED: u64 = JOIN_DECISION;
 
@@ -358,6 +388,22 @@ mod tests {
         assert!(!JoinPipe::status_held(&pipe(1)));
         assert!(JoinPipe::decode(&pipe(1)).unwrap().standby);
         assert_eq!(JoinPipe::decode(&pipe(3)), Err(Error::BadField));
+    }
+
+    #[test]
+    fn replaces_is_one_shortest_pipe_id() {
+        let parse = |value: &[u8]| {
+            let raw = encode_payload(&[(REPLACES, value)]);
+            Payload::validate(raw, JOIN_HELLO_KNOWN).map(|p| p.replaces())
+        };
+        assert_eq!(parse(&[0]), Ok(Some(0)));
+        assert_eq!(parse(&[0x40, 0x40]), Ok(Some(64)));
+        for truncated in [&[][..], &[0x40], &[2, 0]] {
+            assert_eq!(parse(truncated), Err(Error::TlvTruncated));
+        }
+        assert_eq!(parse(&[0x40, 2]), Err(Error::TlvNonMinimal));
+        let given = encode_payload(&[(JOIN_PIPE, &[2, 2, 0, 0, 0][..]), (REPLACES, &[4][..])]);
+        assert_eq!(key_share_position(&given), 7);
     }
 
     /// An unknown even type in Join Reply: a receiver skips it and a sender

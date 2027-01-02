@@ -506,10 +506,19 @@ struct Incoming {
     stop: RequestStop,
 }
 
+pub(crate) type Draining = futures_util::future::Shared<tokio::sync::oneshot::Receiver<()>>;
+
 impl Connection {
+    pub(crate) fn client(conn: quinn::Connection, owns_close: bool, draining: Draining) -> Self {
+        let mut client = Self::new(conn, owns_close);
+        client.streams.draining = Some(draining);
+        client
+    }
+
     pub(crate) fn serving(conn: quinn::Connection, stop: RequestStop) -> Self {
         Self {
             streams: BoundedOpen {
+                draining: None,
                 inner: h3_quinn::Connection::new(conn.clone()),
                 owns_close: true,
             },
@@ -524,6 +533,7 @@ impl Connection {
     pub(crate) fn new(conn: quinn::Connection, owns_close: bool) -> Self {
         Self {
             streams: BoundedOpen {
+                draining: None,
                 inner: h3_quinn::Connection::new(conn),
                 owns_close,
             },
@@ -605,6 +615,7 @@ impl<B: Buf> quic::Connection<B> for Connection {
         BoundedOpen {
             inner: quic::Connection::<B>::opener(&self.streams.inner),
             owns_close: self.streams.owns_close,
+            draining: self.streams.draining.clone(),
         }
     }
 }
@@ -635,6 +646,7 @@ impl<B: Buf> quic::OpenStreams<B> for Connection {
 /// h3-quinn's stream opener with bounded receiving halves.
 #[derive(Clone)]
 pub(crate) struct BoundedOpen<T> {
+    draining: Option<Draining>,
     inner: T,
     owns_close: bool,
 }
@@ -663,6 +675,16 @@ where
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<Self::BidiStream, StreamErrorIncoming>> {
+        // A GOAWAY can arrive while QUIC stream credit is exhausted.
+        if let Some(draining) = &mut self.draining
+            && let Poll::Ready(result) = Pin::new(draining).poll(cx)
+        {
+            let error: Box<dyn std::error::Error + Send + Sync> = match result {
+                Ok(()) => Box::new(super::GoAway),
+                Err(error) => Box::new(error),
+            };
+            return Poll::Ready(Err(StreamErrorIncoming::Unknown(error)));
+        }
         quic::OpenStreams::<B>::poll_open_bidi(&mut self.inner, cx).map_ok(BidiStream::new)
     }
 

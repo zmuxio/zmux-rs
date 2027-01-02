@@ -195,7 +195,7 @@ fn a_held_join_counts_once_and_wakes_with_the_key() {
             .test_begin_join(extra_a, &zmux::PipeOptions::default())
             .unwrap();
         watchdog(60, "held", async {
-            while server.stats().join_pending == 0 {
+            while server.diagnostics().joins.waited_for_keys == 0 {
                 tokio::task::yield_now().await;
             }
         })
@@ -207,14 +207,14 @@ fn a_held_join_counts_once_and_wakes_with_the_key() {
         )
         .await
         .unwrap();
-        assert_eq!(server.stats().join_pending, 1);
+        assert_eq!(server.diagnostics().joins.waited_for_keys, 1);
         server.security().set_join_secret(&key).unwrap();
         watchdog(60, "joined", joined).await.unwrap().unwrap();
         watchdog(60, "confirmed", pipe.wait_attached())
             .await
             .unwrap();
-        assert_eq!(server.observation().pipe_stats().len(), 2);
-        assert_eq!(server.stats().join_pending, 1);
+        assert_eq!(server.snapshot().pipes.len(), 2);
+        assert_eq!(server.diagnostics().joins.waited_for_keys, 1);
         assert_eq!(listener.stats().joins, 1);
     });
 }
@@ -589,7 +589,7 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
     use zmux::{ClockDomain, RetryAdmission};
 
     let cache = CarrierCache::default();
-    let mut events = cache.subscribe_cooldown();
+    let mut events = cache.subscribe_cooldown(zmux::control::DEFAULT_COOLDOWN_BACKLOG);
     let clock = ClockDomain::default();
     let init = clock.now();
     let after = init + Duration::from_secs(5);
@@ -601,7 +601,7 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
             async move {
                 assert!(at >= after);
                 let authenticated: std::io::Error =
-                    CarrierRetryAfter::new(Duration::from_mins(2)).into();
+                    CarrierRetryAfter::new(Duration::from_secs(120)).into();
                 Err(std::io::Error::other(authenticated))
             }
         }),
@@ -651,12 +651,19 @@ async fn controller_bootstrap_waits_for_dial_after_and_records_authenticated_ref
 
     let mut options =
         zmux::control::ControllerOptions::new("bootstrap-dial-after-deadline", vec![candidate]);
-    let after = clock.now() + Duration::from_hours(1);
+    let after = clock.now() + Duration::from_secs(3600);
     options.dial_after.insert("dial-after".into(), after);
     let controller = zmux::control::SessionController::new(options).unwrap();
-    assert!(
-        matches!(controller.open(Config::default(), zmux::control::SessionTarget::default()).await,
-        Err(ControllerError::DialAfter(next)) if next == after)
+    let opened = controller
+        .open(Config::default(), zmux::control::SessionTarget::default())
+        .await;
+    let Err(ControllerError::Bootstrap(error)) = opened else {
+        panic!("opened before the host's time");
+    };
+    let waiting = error.waiting.expect("the candidate waited");
+    assert_eq!(
+        (waiting.reason, waiting.retry_at),
+        (zmux::control::ControllerBlock::DialAfter, after)
     );
 }
 

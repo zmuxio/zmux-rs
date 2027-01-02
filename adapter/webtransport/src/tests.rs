@@ -14,6 +14,29 @@ pub(crate) mod common;
 #[path = "../../test-support/transfer.rs"]
 mod streams;
 
+#[test]
+fn distinct_connect_sessions_share_the_quic_failure_on_both_halves() {
+    use zmux::CarrierConnId;
+    let physical = CarrierConnId::multiplexed();
+    let sessions = [std::sync::Arc::new(()), std::sync::Arc::new(())];
+    let sources = sessions.each_ref().map(|session| {
+        super::transport(
+            PipeIo::new(tokio::io::duplex(32).0),
+            CarrierConnId::new(session),
+            physical.clone(),
+        )
+        .record_sources()
+    });
+    physical.connection_failed(std::io::ErrorKind::BrokenPipe);
+    for pair in sources {
+        for half in [pair.send, pair.receive] {
+            let report = half.connection.unwrap().failure_report(None).unwrap();
+            assert_eq!(report.connection, physical);
+            assert_eq!(report.round.get(), 1);
+        }
+    }
+}
+
 /// The main pipe runs in memory. Only the actual WebTransport lanes go
 /// through the relay, so withholding their ACK cannot block session close.
 #[tokio::test]
@@ -67,10 +90,10 @@ async fn closed_waits_for_the_webtransport_lane_ack() {
         );
         let (cs, ss) = (cs.unwrap(), ss.unwrap());
         streams::transfer(&cs, &ss, 3, 512 << 10).await;
-        assert!(cs.observation().pipe_stats()[0].lanes_out > 1);
+        assert!(cs.pipes()[0].lanes().send.len() > 1);
         let pipe = cs.pipe(PipeId::new(0)).unwrap();
         gate.send(true).unwrap();
-        cs.close(zmux::VarInt::ZERO, b"").await;
+        let _ = cs.close(zmux::VarInt::ZERO, b"").await;
         cs.closed().await;
         pending_ack.await.unwrap();
         let mut closed = std::pin::pin!(pipe.closed());

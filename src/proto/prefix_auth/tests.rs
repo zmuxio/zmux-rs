@@ -217,7 +217,10 @@ async fn run(
         other => panic!("unknown form {other}"),
     }
     let time = PrefixDeadline::new(ClockDomain::default(), None);
-    match verifier.redeem(&info, &prefix, time, Box::new(())).await {
+    match verifier
+        .redeem::<crate::driver::tokio::Tokio>(&info, &prefix, time, Box::new(()))
+        .await
+    {
         Some((skip, principal)) => {
             assert_eq!(prefix[skip..], bytes(&attempt.expect_remaining_hex));
             assert_eq!(principal, bound.then(|| array(&vector.id)));
@@ -635,7 +638,7 @@ async fn first_message_missing_receipt_is_resolved_with_the_original_commit_id()
         bad[32] ^= 1;
         assert!(
             verifier
-                .redeem(&info, &bad, fresh(), Box::new(()))
+                .redeem::<crate::driver::tokio::Tokio>(&info, &bad, fresh(), Box::new(()))
                 .await
                 .is_none()
         );
@@ -645,7 +648,7 @@ async fn first_message_missing_receipt_is_resolved_with_the_original_commit_id()
         bad[48] ^= 1;
         assert!(
             verifier
-                .redeem(&info, &bad, fresh(), Box::new(()))
+                .redeem::<crate::driver::tokio::Tokio>(&info, &bad, fresh(), Box::new(()))
                 .await
                 .is_none()
         );
@@ -654,10 +657,11 @@ async fn first_message_missing_receipt_is_resolved_with_the_original_commit_id()
         assert_eq!(store.claims.load(Ordering::Relaxed), 0);
 
         let original = fresh();
-        let work =
-            tokio::spawn(
-                async move { verifier.redeem(&info, &token, original, Box::new(())).await },
-            );
+        let work = tokio::spawn(async move {
+            verifier
+                .redeem::<crate::driver::tokio::Tokio>(&info, &token, original, Box::new(()))
+                .await
+        });
         let (first, attempt) = started.recv().await.unwrap();
         if pending_receipt {
             work.abort();

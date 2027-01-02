@@ -172,7 +172,7 @@ fn carrier_ends_mid_batch(eof: bool) {
     // A failed carrier from halves keeps its reader until the peer ends it
     // (nothing interrupts a generic read): the server closes rather than
     // waiting for its idle timeout.
-    server.close(zmux::VarInt::ZERO, b"");
+    let _ = server.close(zmux::VarInt::ZERO, b"");
     server.closing().unwrap();
     let _ = server_task.join();
 }
@@ -347,7 +347,7 @@ fn multipath_pipe_loss_during_traffic() {
         for (_, job) in jobs {
             job.join().unwrap();
         }
-        client.close(zmux::VarInt::ZERO, b"");
+        let _ = client.close(zmux::VarInt::ZERO, b"");
         client.closing().unwrap();
         rt.shutdown_timeout(Duration::from_secs(5));
     });
@@ -439,7 +439,7 @@ fn idle_readers_resume_with_a_new_buffer() {
             .expect("the reader resumed with its small buffer");
         assert!(warming.join().unwrap());
         assert!(echo_once(&client, 300 * 1024 + 7, 2));
-        client.close(zmux::VarInt::ZERO, b"");
+        let _ = client.close(zmux::VarInt::ZERO, b"");
         let _ = server.closing();
         task.join().unwrap();
     });

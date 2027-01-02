@@ -62,8 +62,14 @@ fn pool_shrink_contract() {
         });
         let mut dials = BTreeMap::new();
         for id in 0..case.dialing {
-            let (stop, _) = oneshot::channel();
-            dials.insert(id, Dial { stop, growth: true });
+            dials.insert(
+                id,
+                Dial::<()> {
+                    work: pending().boxed().shared(),
+                    waiters: BTreeMap::new(),
+                    growth: true,
+                },
+            );
         }
         let decision = ConnectionDecision {
             count: Some(case.decision.count),
@@ -126,9 +132,7 @@ async fn shrink_cancels_growth_and_preserves_demand_and_existing_pipes() {
     assert_eq!(pool.view().dialing, 1);
     let (cancelled, _) = inner.lock().apply(count(1), Instant::now(), inner.limits);
     assert_eq!(cancelled.len(), 1);
-    for dial in cancelled {
-        dial.stop.send(()).unwrap();
-    }
+    drop(cancelled);
     assert_eq!(pool.view().dialing, 0);
     assert!(demand.as_mut().poll(&mut cx).is_pending());
 
@@ -217,14 +221,12 @@ async fn leases_bind_bootstrap_and_join_pipes_across_sessions() {
             .unwrap();
         joined.wait_joined().await.unwrap();
         loop {
-            let capacity = first_peer.membership().capacity();
+            let changed = first_peer.membership().changed();
+            let capacity = first_peer.snapshot().capacity;
             if capacity.peer_attachments >= 2 {
                 break;
             }
-            first_peer
-                .membership()
-                .capacity_changed(capacity.observed)
-                .await;
+            changed.await;
         }
 
         for pipe in [
@@ -232,7 +234,7 @@ async fn leases_bind_bootstrap_and_join_pipes_across_sessions() {
             second.pipe(PipeId::new(0)).unwrap(),
             joined,
         ] {
-            assert_eq!(pipe.stats().unwrap().fate_group, group);
+            assert_eq!(pipe.diagnostics().fate_group, group);
             assert_eq!(pipe.options().own_liveness(), liveness);
         }
         assert_eq!(pool.view().members.len(), 1);
@@ -293,4 +295,301 @@ async fn a_held_policy_leaves_leases_free_and_rechecks_on_release() {
     })
     .await
     .unwrap();
+}
+
+type DialResults<T> = tokio::sync::mpsc::UnboundedReceiver<oneshot::Sender<io::Result<T>>>;
+
+fn held_dials<T: PoolConnection>(limits: PoolLimits) -> (CarrierPool<T>, DialResults<T>) {
+    let (started, dials) = tokio::sync::mpsc::unbounded_channel();
+    let pool = CarrierPool::new(
+        limits,
+        move || {
+            let (send, recv) = oneshot::channel();
+            started.send(send).unwrap();
+            async move { recv.await.unwrap() }
+        },
+        |_| {},
+    );
+    (pool, dials)
+}
+
+#[tokio::test(start_paused = true)]
+async fn cold_demand_reserves_only_available_slots() {
+    for (requests, lifetime, target, expected) in [
+        (8, None, None, 1),
+        (9, None, None, 2),
+        (24, None, None, 3),
+        (8, Some(3), None, 3),
+        (8, None, Some(2), 2),
+    ] {
+        let (pool, mut dials) = held_dials(PoolLimits {
+            lifetime_pipes: lifetime.and_then(NonZeroUsize::new),
+            ..PoolLimits::default()
+        });
+        if let Some(target) = target {
+            pool.0.pool.lock().decision = count(target);
+        }
+        let mut gets: Vec<_> = (0..requests).map(|_| Box::pin(pool.get())).collect();
+        for get in &mut gets {
+            assert!(
+                get.as_mut()
+                    .poll(&mut std::task::Context::from_waker(Waker::noop()))
+                    .is_pending()
+            );
+        }
+        assert_eq!(dials.len(), expected);
+        for id in 0..expected {
+            dials.try_recv().unwrap().send(Ok(id)).unwrap();
+        }
+        let mut leases = Vec::new();
+        for get in gets {
+            leases.push(get.await.unwrap());
+        }
+        let members = pool.view().members;
+        assert_eq!(members.len(), expected);
+        for member in &members {
+            assert_eq!(
+                member.pipes,
+                leases
+                    .iter()
+                    .filter(|l| l.fate_group() == member.fate_group)
+                    .count()
+            );
+        }
+        assert!(dials.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn shared_demand_survives_one_timeout_and_stops_on_last_drop_or_shutdown() {
+    let (pool, mut dials) = held_dials::<()>(PoolLimits::default());
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let mut first = Box::pin(tokio::time::timeout(Duration::from_millis(10), pool.get()));
+    let mut second = Box::pin(tokio::time::timeout(Duration::from_secs(1), pool.get()));
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    assert!(second.as_mut().poll(&mut cx).is_pending());
+    let dial = dials.try_recv().unwrap();
+    assert!(first.await.is_err());
+    dial.send(Ok(())).unwrap();
+    let lease = second.await.unwrap().unwrap();
+    assert!(dials.is_empty());
+    lease.retire();
+    drop(lease);
+    for shutdown in [false, true] {
+        let mut a = Box::pin(pool.get());
+        let mut b = Box::pin(pool.get());
+        assert!(a.as_mut().poll(&mut cx).is_pending());
+        assert!(b.as_mut().poll(&mut cx).is_pending());
+        let dial = dials.try_recv().unwrap();
+        drop(b);
+        assert!(!dial.is_closed());
+        if shutdown {
+            pool.shutdown();
+            assert_eq!(a.await.unwrap_err().kind(), io::ErrorKind::BrokenPipe);
+        } else {
+            drop(a);
+        }
+        assert!(dial.is_closed());
+        assert!(pool.0.pool.lock().dials.is_empty());
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn failed_demand_releases_every_reservation() {
+    let (pool, mut dials) = held_dials::<()>(PoolLimits::default());
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let mut a = Box::pin(pool.get());
+    let mut b = Box::pin(pool.get());
+    assert!(a.as_mut().poll(&mut cx).is_pending());
+    assert!(b.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(dials.len(), 1);
+    dials
+        .try_recv()
+        .unwrap()
+        .send(Err(io::ErrorKind::ConnectionRefused.into()))
+        .unwrap();
+    for waiter in [a, b] {
+        assert_eq!(
+            waiter.await.unwrap_err().kind(),
+            io::ErrorKind::ConnectionRefused
+        );
+    }
+    let mut retry = Box::pin(pool.get());
+    assert!(retry.as_mut().poll(&mut cx).is_pending());
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    retry.await.unwrap();
+}
+
+#[tokio::test(start_paused = true)]
+async fn cancellation_reopens_one_pending_slot_and_unclaimed_leases_drain() {
+    let (pool, mut dials) = held_dials::<()>(PoolLimits::default());
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let mut gets = Vec::new();
+    for i in 0..9 {
+        if i == 8 {
+            drop(gets.remove(0));
+        }
+        let mut get = Box::pin(pool.get());
+        assert!(get.as_mut().poll(&mut cx).is_pending());
+        gets.push(get);
+    }
+    assert_eq!(dials.len(), 1);
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    let lease = gets.pop().unwrap().await.unwrap();
+    assert_eq!(pool.view().members[0].pipes, 8);
+    pool.shutdown();
+    drop(gets);
+    assert_eq!(pool.view().members[0].pipes, 1);
+    drop(lease);
+    assert!(pool.view().members.is_empty());
+}
+
+struct Physical {
+    end: tokio::sync::watch::Sender<bool>,
+    observed: tokio::sync::Notify,
+}
+
+impl Physical {
+    fn new(closed: bool) -> Self {
+        Self {
+            end: tokio::sync::watch::channel(closed).0,
+            observed: tokio::sync::Notify::new(),
+        }
+    }
+}
+
+impl PoolConnection for Physical {
+    fn is_closed(&self) -> bool {
+        *self.end.borrow()
+    }
+
+    async fn unavailable(&self) {
+        let _ = self.end.subscribe().wait_for(|ended| *ended).await;
+        self.observed.notify_one();
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_before_publication_gets_no_lease() {
+    let pool = CarrierPool::new(
+        PoolLimits::default(),
+        || async { Ok(Physical::new(true)) },
+        |_| {},
+    );
+    assert_eq!(
+        pool.get().await.unwrap_err().kind(),
+        io::ErrorKind::NotConnected
+    );
+    assert!(pool.view().members.is_empty());
+}
+
+#[tokio::test(start_paused = true)]
+async fn ended_members_leave_the_view_and_wake_policy_before_release() {
+    let pool = CarrierPool::new(
+        PoolLimits::default(),
+        || async { Ok(Physical::new(false)) },
+        |_| {},
+    );
+    let first = pool.get().await.unwrap();
+    pool.0.pool.lock().look = false;
+    first.connection().end.send_replace(true);
+    assert!(pool.view().members.is_empty());
+    first.connection().observed.notified().await;
+    assert!(pool.0.pool.lock().look);
+    let second = pool.get().await.unwrap();
+    assert_ne!(first.fate_group(), second.fate_group());
+    assert_eq!(pool.view().members.len(), 1);
+}
+
+macro_rules! inert_connection {
+    ($connection:ty) => {
+        impl PoolConnection for $connection {
+            fn is_closed(&self) -> bool {
+                false
+            }
+            async fn unavailable(&self) {
+                pending().await
+            }
+        }
+    };
+}
+inert_connection!(());
+inert_connection!(usize);
+inert_connection!(u64);
+
+impl PoolConnection for crate::Listener {
+    fn is_closed(&self) -> bool {
+        self.adapter().is_closed()
+    }
+    async fn unavailable(&self) {
+        self.adapter().closed().await;
+    }
+}
+
+#[tokio::test(start_paused = true)]
+async fn full_members_can_share_an_outstanding_growth_dial() {
+    let (pool, mut dials) = held_dials::<()>(PoolLimits {
+        concurrent_pipes: NonZeroUsize::new(2).unwrap(),
+        ..PoolLimits::default()
+    });
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let mut first = Box::pin(pool.get());
+    assert!(first.as_mut().poll(&mut cx).is_pending());
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    let first = first.await.unwrap();
+    pool.0.pool.lock().decision = count(2);
+    let mut growth = Box::pin(pool.get());
+    assert!(growth.as_mut().poll(&mut cx).is_pending());
+    let second = pool.get().await.unwrap();
+    assert_eq!(first.fate_group(), second.fate_group());
+    let mut demand = Box::pin(pool.get());
+    assert!(demand.as_mut().poll(&mut cx).is_pending());
+    assert_eq!(dials.len(), 1);
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    let growth = growth.await.unwrap();
+    let demand = demand.await.unwrap();
+    assert_eq!(growth.fate_group(), demand.fate_group());
+}
+
+#[tokio::test(start_paused = true)]
+async fn shrink_considers_all_reserved_leases_before_delivery() {
+    let (pool, mut dials) = held_dials::<()>(PoolLimits {
+        concurrent_pipes: NonZeroUsize::new(2).unwrap(),
+        ..PoolLimits::default()
+    });
+    let mut cx = std::task::Context::from_waker(Waker::noop());
+    let mut gets: Vec<_> = (0..4).map(|_| Box::pin(pool.get())).collect();
+    for get in &mut gets {
+        assert!(get.as_mut().poll(&mut cx).is_pending());
+    }
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    let first = gets.remove(0).await.unwrap();
+    drop(gets.remove(0).await.unwrap());
+    pool.0.pool.lock().decision = count(1);
+    dials.try_recv().unwrap().send(Ok(())).unwrap();
+    let second = gets.remove(0).await.unwrap();
+    assert_eq!(
+        pool.view()
+            .members
+            .iter()
+            .find(|m| m.fate_group == second.fate_group())
+            .unwrap()
+            .pipes,
+        2
+    );
+    assert!(
+        !pool
+            .view()
+            .members
+            .iter()
+            .find(|m| m.fate_group == first.fate_group())
+            .unwrap()
+            .usable
+    );
+    assert_eq!(
+        gets.remove(0).await.unwrap().fate_group(),
+        second.fate_group()
+    );
+    drop(first);
+    assert_eq!(pool.view().members.len(), 1);
 }

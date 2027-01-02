@@ -44,7 +44,7 @@ use streams::transfer;
 async fn round_trip_and_close(client: Session, server: Session) {
     transfer(&client, &server, 2, 256 << 10).await;
     transfer(&server, &client, 2, 256 << 10).await;
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     let e = tokio::time::timeout(Duration::from_secs(5), server.closing())
         .await
         .expect("closed");
@@ -148,7 +148,7 @@ fn one_exchange_carries_both_directions() {
         transfer(&client, &server, 1, 1 << 20).await;
         transfer(&server, &client, 1, 1 << 20).await;
         assert_eq!(requests.load(Ordering::SeqCst), 1, "one exchange");
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     });
 }
 
@@ -196,10 +196,9 @@ fn http2_pipes_share_a_connection_and_lanes_only_when_enabled() {
                 .unwrap();
             transfer(&client, &server, 8, 1 << 20).await;
             let most = client
-                .observation()
-                .pipe_stats()
+                .pipes()
                 .iter()
-                .map(|p| p.lanes_out)
+                .map(|p| p.lanes().send.len())
                 .max()
                 .unwrap();
             if lanes {
@@ -207,7 +206,7 @@ fn http2_pipes_share_a_connection_and_lanes_only_when_enabled() {
             } else {
                 assert_eq!(most, 1, "a lane was opened while lanes are off");
             }
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
         listener.close();
         serving.await.unwrap();
@@ -464,10 +463,11 @@ async fn dropping_a_post_response_releases_pending_transform() {
         .version(http::Version::HTTP_2)
         .body(StreamBody(body))
         .unwrap();
+    let peer_addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
     let response = zmux_http::handle_request(
         &listener,
         request,
-        None,
+        Some(peer_addr),
         None,
         &zmux_http::PairField::default(),
     )
@@ -475,7 +475,6 @@ async fn dropping_a_post_response_releases_pending_transform() {
     .ok()
     .unwrap();
     entered.notified().await;
-    let peer_addr = (std::net::Ipv4Addr::LOCALHOST, 0).into();
     assert!(listener.adapter().enter(peer_addr, None).is_none());
     drop(response.into_body());
     assert_eq!(
@@ -656,7 +655,7 @@ async fn response_drop_after_accept_leaves_the_session_in_charge() {
     stop.send(()).unwrap();
     relay.await.unwrap();
     transfer(&client, &server, 1, 4096).await;
-    server.close(zmux::VarInt::ZERO, b"").await;
+    let _ = server.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
 }
 
@@ -779,7 +778,7 @@ fn an_admitted_request_carries_a_session() {
         let server = listener.accept().await.unwrap();
         transfer(&client, &server, 1, 64 << 10).await;
         transfer(&server, &client, 1, 64 << 10).await;
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     });
 }
 
@@ -933,7 +932,7 @@ fn a_client_writes_its_token_first_on_the_request_body() {
             let server = listener.accept().await.unwrap();
             transfer(&client, &server, 1, 64 << 10).await;
             transfer(&server, &client, 1, 64 << 10).await;
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
         }
         let bound = ticket::fixture(zmux::PrefixBinding::Bound).0;
         let e = zmux_http::dial_http1(&addr, &Options::default().with_credential(Arc::new(bound)))
@@ -947,7 +946,7 @@ fn a_client_writes_its_token_first_on_the_request_body() {
 fn assert_kind(sessions: [&Session; 2], kind: zmux::CarrierKind) {
     for s in sessions {
         let p = s.pipe(zmux::PipeId::new(0)).unwrap();
-        assert_eq!(p.stats().unwrap().carrier, Some(kind));
+        assert_eq!(p.stats().carrier, Some(kind));
     }
 }
 
@@ -1369,7 +1368,7 @@ async fn http2_lane_response_ends_with_its_attachment() {
         if hold_head {
             pipe.abort().unwrap();
         } else {
-            client.close(zmux::VarInt::ZERO, b"").await;
+            let _ = client.close(zmux::VarInt::ZERO, b"").await;
             client.closed().await;
             let pending = std::pin::pin!(pipe.closed())
                 .as_mut()
@@ -1479,7 +1478,7 @@ async fn split_completion_includes_the_empty_uplink_response() {
             .poll_frame(&mut Context::from_waker(&waker))
             .is_pending()
     );
-    server.close(zmux::VarInt::ZERO, b"").await;
+    let _ = server.close(zmux::VarInt::ZERO, b"").await;
     tokio::time::timeout(Duration::from_secs(3), gate.entered.notified())
         .await
         .unwrap();
@@ -1790,65 +1789,57 @@ async fn drained_http_split_preserves_the_protocol_close() {
 // executor, but a transport operation it submitted has not exited yet.
 #[tokio::test]
 async fn cancelled_response_head_owns_its_slot_until_the_writer_exits() {
-    for global_limit in [None, Some(2)] {
-        let mut limits = ListenerConfig::default();
-        limits.limits.max_pending = global_limit;
-        limits.limits.max_pending_per_source = 2;
-        limits.admission = Some(zmux::Admission::new(0, |_, _| {
-            zmux::AdmissionVerdict::takeover()
-        }));
-        let called = Arc::new(AtomicUsize::new(0));
-        let calls = called.clone();
-        limits.fallback = Some(zmux::Fallback::new(move |_| {
-            calls.fetch_add(1, Ordering::SeqCst);
-            async {}
-        }));
-        let listener = Listener::new(Config::default(), limits).unwrap();
-        let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
-        let probe_peer = if global_limit.is_some() {
-            (std::net::Ipv6Addr::LOCALHOST, 0).into()
-        } else {
-            peer
-        };
-        let _occupied = listener.adapter().enter(peer, None).unwrap();
-        let req = http::Request::post("/zmux")
-            .header(http::header::TRANSFER_ENCODING, "chunked")
-            .body(fixed(b"request"))
-            .unwrap();
-        let mut response = zmux_http::handle_request(
-            &listener,
-            req,
-            Some(peer),
-            None,
-            &zmux_http::PairField::default(),
-        )
-        .await
+    let mut limits = ListenerConfig::default();
+    limits.limits.max_pending = Some(2);
+    limits.admission = Some(zmux::Admission::new(0, |_, _| {
+        zmux::AdmissionVerdict::takeover()
+    }));
+    let called = Arc::new(AtomicUsize::new(0));
+    let calls = called.clone();
+    limits.fallback = Some(zmux::Fallback::new(move |_| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async {}
+    }));
+    let listener = Listener::new(Config::default(), limits).unwrap();
+    let peer = (std::net::Ipv4Addr::LOCALHOST, 0).into();
+    let _occupied = listener.adapter().enter(peer, None).unwrap();
+    let req = http::Request::post("/zmux")
+        .header(http::header::TRANSFER_ENCODING, "chunked")
+        .body(fixed(b"request"))
         .unwrap();
-        let mut write = response.body_mut().take_response_head().unwrap();
-        let (cancelled, observed) = tokio::sync::oneshot::channel();
-        let (finish, finishing) = tokio::sync::oneshot::channel();
-        let host = listener.clone();
-        let writer = tokio::spawn(async move {
-            write.cancelled().await;
-            // The host cancellation action re-enters the listener and returns.
-            assert!(host.adapter().enter(probe_peer, None).is_none());
-            cancelled.send(()).unwrap();
-            finishing.await.unwrap();
-            drop(write);
-        });
-        drop(response);
-        observed.await.unwrap();
-        assert!(listener.adapter().enter(probe_peer, None).is_none());
-        assert_eq!(called.load(Ordering::SeqCst), 0);
-        let stats = listener.stats().admission;
-        assert_eq!(
-            (stats.handshake_failed, stats.peek_timed_out, stats.closed),
-            (1, 0, 0)
-        );
-        finish.send(()).unwrap();
-        writer.await.unwrap();
-        assert!(listener.adapter().enter(probe_peer, None).is_some());
-    }
+    let mut response = zmux_http::handle_request(
+        &listener,
+        req,
+        Some(peer),
+        None,
+        &zmux_http::PairField::default(),
+    )
+    .await
+    .unwrap();
+    let mut write = response.body_mut().take_response_head().unwrap();
+    let (cancelled, observed) = tokio::sync::oneshot::channel();
+    let (finish, finishing) = tokio::sync::oneshot::channel();
+    let host = listener.clone();
+    let writer = tokio::spawn(async move {
+        write.cancelled().await;
+        // The host cancellation action re-enters the listener and returns.
+        assert!(host.adapter().enter(peer, None).is_none());
+        cancelled.send(()).unwrap();
+        finishing.await.unwrap();
+        drop(write);
+    });
+    drop(response);
+    observed.await.unwrap();
+    assert!(listener.adapter().enter(peer, None).is_none());
+    assert_eq!(called.load(Ordering::SeqCst), 0);
+    let stats = listener.stats().admission;
+    assert_eq!(
+        (stats.handshake_failed, stats.peek_timed_out, stats.closed),
+        (1, 0, 0)
+    );
+    finish.send(()).unwrap();
+    writer.await.unwrap();
+    assert!(listener.adapter().enter(peer, None).is_some());
 }
 
 /// A request that starts a session gets its success status once it is

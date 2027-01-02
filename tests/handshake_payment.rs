@@ -110,7 +110,7 @@ async fn a_join_redeems_the_handshake_of_each_end() {
         assert_eq!(paid(&server), 33);
 
         assert_eq!(join(ends, light(1), light(1)).await, (true, Ok(())));
-        client.close(zmux::VarInt::ZERO, b"").await;
+        let _ = client.close(zmux::VarInt::ZERO, b"").await;
     })
     .await
     .expect("in time");

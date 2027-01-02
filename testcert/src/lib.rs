@@ -13,10 +13,10 @@ use rcgen::{CertificateParams, CertifiedKey, KeyPair};
 use time::OffsetDateTime;
 
 /// How long before it is made a certificate is already valid.
-pub const VALID_BEFORE: Duration = Duration::from_hours(1);
+pub const VALID_BEFORE: Duration = Duration::from_secs(3600);
 
 /// How long after it is made a certificate stays valid.
-pub const VALID_AFTER: Duration = Duration::from_hours(30 * 24);
+pub const VALID_AFTER: Duration = Duration::from_secs(30 * 24 * 3600);
 
 fn at(t: SystemTime) -> OffsetDateTime {
     let secs = match t.duration_since(UNIX_EPOCH) {
@@ -54,10 +54,10 @@ mod tests {
 
     #[test]
     fn validity_starts_an_hour_before_and_ends_30_days_after() {
-        let now = UNIX_EPOCH + Duration::from_hours(24 * 365);
+        let now = UNIX_EPOCH + Duration::from_secs(365 * 24 * 3600);
         let p = params_at(vec!["localhost".to_owned()], now).unwrap();
-        assert_eq!(p.not_before, at(now - Duration::from_hours(1)));
-        assert_eq!(p.not_after, at(now + Duration::from_hours(24 * 30)));
+        assert_eq!(p.not_before, at(now - Duration::from_secs(3600)));
+        assert_eq!(p.not_after, at(now + Duration::from_secs(30 * 24 * 3600)));
         // The certificate itself is made.
         self_signed(vec!["localhost".to_owned()]).unwrap();
     }

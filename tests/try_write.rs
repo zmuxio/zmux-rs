@@ -67,7 +67,7 @@ async fn try_write_takes_what_fits_and_never_waits() {
         loop {
             let n = send.try_write(&big).unwrap();
             total += n;
-            if n == 0 && send.stats().bytes_sent >= window as u64 {
+            if n == 0 && send.stats().send.unwrap().bytes_sent >= window as u64 {
                 break;
             }
             let room = tokio::time::timeout(Duration::from_secs(5), send.wait_writable())
@@ -103,6 +103,7 @@ async fn try_write_takes_what_fits_and_never_waits() {
         assert!(room > 0);
         let n = send.try_write(&big).unwrap();
         assert!(n >= room.min(big.len()), "takes the room it was ready with");
+        while send.try_write(&big).unwrap() > 0 {}
 
         sr.stop(VarInt::from_u32(5)).unwrap();
         let ended = poll_fn(|cx| send.poll_writable(cx)).await;
@@ -393,7 +394,7 @@ async fn readable_is_ok_at_every_end_of_the_receiving_part() {
         assert_eq!(recv.read(&mut b).await.unwrap(), Some(1));
         let mut w = Box::pin(recv.wait_readable());
         assert!(w.as_mut().poll(&mut cx).is_pending());
-        client.close(VarInt::ZERO, b"").await;
+        let _ = client.close(VarInt::ZERO, b"").await;
         tokio::time::timeout(Duration::from_secs(5), w)
             .await
             .unwrap();

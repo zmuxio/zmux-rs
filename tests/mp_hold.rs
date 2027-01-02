@@ -184,8 +184,8 @@ impl Net {
     }
 
     fn held(&self, side: usize, pipe: u64) -> (bool, bool, bool) {
-        let i = self.ends[side].pipe_info(PipeId::new(pipe)).unwrap();
-        (i.held, i.held_by.local, i.held_by.peer)
+        let i = self.ends[side].pipe_stats(PipeId::new(pipe)).unwrap();
+        (i.held_by.any(), i.held_by.local, i.held_by.peer)
     }
 }
 
@@ -403,7 +403,7 @@ fn a_held_join_has_status_2_and_no_first_batch() {
     let l = &n.links[&id];
     assert!(l.a.only_keepalive(id), "{:?}", l.a);
     assert!(l.b.only_keepalive(id), "{:?}", l.b);
-    assert_eq!(n.ends[B].stats().join_batch_dropped, 0);
+    assert_eq!(n.ends[B].diagnostics().joins.frames_dropped, 0);
 }
 
 #[test]
@@ -418,7 +418,7 @@ fn frames_in_flight_when_the_hold_takes_effect_are_processed_and_counted() {
     assert!(n.links[&2].b.stream > 0, "B put data on pipe 2");
     n.hold(A, 2, true).unwrap();
     n.run_for(300);
-    assert!(n.ends[A].stats().held_arrivals > 0);
+    assert!(n.ends[A].diagnostics().frames_on_held_pipes > 0);
     assert!(n.alive());
 }
 
@@ -473,32 +473,39 @@ fn a_hold_settles_once_the_peer_applied_it() {
     n.run_for(300);
     assert!(n.settled(A, 2).unwrap());
     assert_eq!(n.settled_events(A, 2), 1);
-    assert!(n.ends[A].pipe_info(PipeId::new(2)).unwrap().hold_settled);
+    assert!(
+        n.ends[A]
+            .pipe_diagnostics(PipeId::new(2))
+            .unwrap()
+            .hold_settled
+    );
     // Only the local hold settles: B holds nothing of its own.
     assert!(matches!(n.settled(B, 2), Err(PipeError::NotHeld)));
-    assert!(!n.ends[B].pipe_info(PipeId::new(2)).unwrap().hold_settled);
+    assert!(
+        !n.ends[B]
+            .pipe_diagnostics(PipeId::new(2))
+            .unwrap()
+            .hold_settled
+    );
 }
 
 #[test]
 fn a_pipe_reports_its_latest_rtt_sample_and_its_age() {
     let mut n = two_pipes(|_| {});
-    let info = n.ends[A].pipe_info(PipeId::new(2)).unwrap();
+    let info = n.ends[A].pipe_stats(PipeId::new(2)).unwrap();
     assert!(
-        info.latest_rtt.is_some(),
+        info.rtt.latest.get().is_some(),
         "pipe 2 carried acknowledged data"
     );
-    let age = info.since_last_rtt.expect("an age with the sample");
+    let measured = info.rtt.latest.at();
+    assert!(measured.is_some_and(|at| at <= info.at));
     assert_eq!(info.member, n.ends[A].member_for_pipe(PipeId::new(2)));
     // The age is on the session clock: a quiet second later it is older.
     n.hold(A, 2, true).unwrap();
     n.run_for(50);
-    let later = n.ends[A].pipe_info(PipeId::new(2)).unwrap();
-    assert!(later.latest_rtt.is_some());
-    assert!(
-        later
-            .since_last_rtt
-            .is_some_and(|d| d <= age + Duration::from_secs(1))
-    );
+    let later = n.ends[A].pipe_stats(PipeId::new(2)).unwrap();
+    assert!(later.rtt.latest.get().is_some());
+    assert!(later.rtt.latest.at() >= measured);
 }
 
 #[test]

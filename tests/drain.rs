@@ -61,7 +61,7 @@ async fn a_drain_that_never_ends_is_dropped_at_its_limit() {
         .await
         .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     wait_gone(&held).await;
@@ -125,7 +125,7 @@ async fn a_carrier_whose_end_failed_drops_its_drain_unrun() {
         .await
         .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     tokio::time::timeout(Duration::from_millis(100), wait_gone(&held))
         .await
@@ -166,7 +166,7 @@ async fn a_drain_that_ends_releases_at_once() {
         .await
         .unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     wait_gone(&held).await;
@@ -197,7 +197,7 @@ async fn pipe_closed_waits_for_its_carrier_drain() {
         .unwrap();
     let _server = server.await.unwrap().unwrap();
     let pipe = client.pipe(zmux::PipeId::new(0)).unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     draining.await.unwrap();
     let mut closed = std::pin::pin!(pipe.closed());
     assert!(
@@ -225,12 +225,12 @@ async fn joined_drains_each_keep_their_limit() {
         Config::default(),
     ));
     let (clock, domain) = clock::ManualClock::domain(Duration::ZERO);
-    clock.advance(Duration::from_hours(1));
+    clock.advance(Duration::from_secs(3600));
     let mut config = Config::default();
     config.runtime.clock_domain = domain;
     let client = Session::start(a, zmux::Role::Client, config).await.unwrap();
     let server = server.await.unwrap().unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     let ended = Instant::now();
     tokio::time::timeout(LIMIT, wait_gone(&short))
@@ -337,7 +337,7 @@ async fn a_joined_carriers_unused_half_arms_its_drain() {
         )
         .await
         .unwrap();
-    client.close(zmux::VarInt::ZERO, b"").await;
+    let _ = client.close(zmux::VarInt::ZERO, b"").await;
     client.closed().await;
     tokio::time::timeout(Duration::from_secs(5), wait_gone(&held))
         .await

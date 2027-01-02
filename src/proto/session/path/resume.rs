@@ -59,7 +59,8 @@ impl Suspension {
 impl SessionCore {
     // ---- the SUSPENDED state --------------------------------------------------------
 
-    /// Enters SUSPENDED: no live pipe in a direction, resume in use.
+    /// Enters SUSPENDED: no live pipe in a direction, or none that delivers
+    /// until the idle timeout, with resume in use.
     pub(in crate::proto::session) fn suspend(&mut self, now: Instant) {
         if self.state >= State::Closing || self.state == State::Suspended {
             return;
@@ -77,17 +78,16 @@ impl SessionCore {
         self.push_event(CoreEvent::Suspended);
     }
 
-    /// Leaves SUSPENDED once an ACTIVE outbound pipe and an OPEN inbound
-    /// pipe exist.
+    /// Leaves SUSPENDED once an outbound pipe is ACTIVE and awaits no proof
+    /// of a delivery, and an inbound pipe is OPEN.
     pub(in crate::proto::session) fn check_resume(&mut self, now: Instant) {
         if self.state != State::Suspended {
             return;
         }
         // A held pipe serves neither direction.
         let active_out = self.atts.iter().filter(|a| !a.held()).any(|a| {
-            a.out().is_some_and(|o| {
-                o.state() == crate::proto::session::OutState::Active && !o.out_closed()
-            })
+            a.out()
+                .is_some_and(|o| o.takes_new_data() && !o.awaiting_proof())
         });
         let open_in = self.atts.iter().filter(|a| !a.held()).any(|a| {
             a.inp()
@@ -111,7 +111,6 @@ impl SessionCore {
         if let Some(t) = since {
             self.mp_mut().counters.suspended_time += now.saturating_duration_since(t);
         }
-        self.tuning_path_changed();
         self.restart_idle(now);
         self.push_event(CoreEvent::Resumed);
         self.hold_resumed();
